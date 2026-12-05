@@ -1,6 +1,6 @@
 # Prospecção de barbearias e odontologia em Macapá
 
-**15 barbearias e 15 locais de odontologia.** Horários do Google Maps conferidos no sábado, 05/12, às **17h15**.
+**15 barbearias e 15 locais de odontologia.** Horários do Google Maps conferidos no sábado, 05/12/2026, às **17h16**.
 
 **Saída** — Av. Antônio Coelho de Carvalho, 301, Central.
 
@@ -8,7 +8,7 @@
 
 **14 paradas** · **6.026 m** · **1 h 21 min a pé**.
 
-Ordem calculada para sair por volta das **17h18**, com **5 min por visita**. As clínicas da rota vêm primeiro porque fecham às **18h**.
+Ordem calculada para sair por volta das **17h19**, com **5 min por visita**. As clínicas da rota vêm primeiro porque fecham às **18h**.
 
 ### 1. [Oral Trat Odontologia Especializada](https://www.google.com/maps?cid=2256600570239701295)
 
@@ -20,91 +20,91 @@ Ordem calculada para sair por volta das **17h18**, com **5 min por visita**. As 
 ### 2. [Supreme Odontologia Integrada](https://www.google.com/maps?cid=15279078830833668313)
 
 - **Endereço** — Entrada pela - Rua Jovino Dinoá, Av. Pedro Baião, 2456 - Sala 1-0-4 - Centro, Macapá - AP, 68900-116.
-- **A pé** — [637 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0313675%2C-51.0568061&destination=0.0299901%2C-51.0607738&travelmode=walking) desde a parada anterior.
+- **A pé** — [637 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0313675%2C-51.0568061&destination=0.0299901%2C-51.0607738&travelmode=walking) desde a parada anterior. Da saída, [995 m · 13 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0299901%2C-51.0607738&travelmode=walking).
 - **Aberto até 18h** · Odontologia · **Nota 5,0** (1 avaliação) · (96) 98120-8249.
 - **Motivo** — O Google e o guia mostram telefones diferentes. Vale pôr o contato correto e mostrar a entrada.
 
 ### 3. [Lajes Barber Club](https://www.google.com/maps?cid=12854769094244513270)
 
 - **Endereço** — R. Leopoldo Machado, 2447 - Centro, Macapá - AP, 68900-067.
-- **A pé** — [230 m · 3 min](https://www.google.com/maps/dir/?api=1&origin=0.0299901%2C-51.0607738&destination=0.0302814%2C-51.0624787&travelmode=walking) desde a parada anterior.
+- **A pé** — [230 m · 3 min](https://www.google.com/maps/dir/?api=1&origin=0.0299901%2C-51.0607738&destination=0.0302814%2C-51.0624787&travelmode=walking) desde a parada anterior. Da saída, [1.164 m · 16 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0302814%2C-51.0624787&travelmode=walking).
 - **Aberto até 21h** · Barbearia · **Nota 5,0** (7 avaliações) · (96) 98120-5711.
 - **Motivo** — O link abre o WhatsApp sem mostrar serviços. A ficha pode orientar a escolha antes da mensagem.
 
 ### 4. [Bárbaros Barbearia](https://www.google.com/maps?cid=15519016302064634715)
 
 - **Endereço** — Av. Diógenes Silva, 731 A - Trem, Macapá - AP, 68901-120.
-- **A pé** — [613 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0302814%2C-51.0624787&destination=0.0251233%2C-51.0623395&travelmode=walking) desde a parada anterior.
+- **A pé** — [613 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0302814%2C-51.0624787&destination=0.0251233%2C-51.0623395&travelmode=walking) desde a parada anterior. Da saída, [1.647 m · 22 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0251233%2C-51.0623395&travelmode=walking).
 - **Aberto até 19h30** · Barbearia · **Nota 4,8** (59 avaliações) · (96) 98806-8671.
 - **Motivo** — O Google e o [Solutudo](https://www.solutudo.com.br/empresas/ap/macapa/barbearias) mostram endereços diferentes. Vale alinhar o endereço e colocar uma foto da entrada.
 
 ### 5. [Studio Barber](https://www.google.com/maps?cid=16617876049839934866)
 
 - **Endereço** — R. Leopoldo Machado, 2432 - Centro, Macapá - AP, 68900-067.
-- **A pé** — [632 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0251233%2C-51.0623395&destination=0.0304248%2C-51.0627141&travelmode=walking) desde a parada anterior.
+- **A pé** — [632 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0251233%2C-51.0623395&destination=0.0304248%2C-51.0627141&travelmode=walking) desde a parada anterior. Da saída, [1.154 m · 15 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0304248%2C-51.0627141&travelmode=walking).
 - **Aberto até 19h** · Barbearia · **Nota 4,8** (47 avaliações) · (96) 98126-4136 / WhatsApp (96) 98126-1430.
 - **Motivo** — O telefone do Maps é diferente do número que abre no WhatsApp. Vale acertar o contato de reservas.
 
 ### 6. [Empire Barbearia](https://www.google.com/maps?cid=3718527997333913826)
 
 - **Endereço** — Av. Ataíde Teive, 1097c - Trem, Macapá - AP, 68900-065.
-- **A pé** — [69 m · 1 min](https://www.google.com/maps/dir/?api=1&origin=0.0304248%2C-51.0627141&destination=0.0304814%2C-51.0622620&travelmode=walking) desde a parada anterior.
+- **A pé** — [69 m · 1 min](https://www.google.com/maps/dir/?api=1&origin=0.0304248%2C-51.0627141&destination=0.0304814%2C-51.0622620&travelmode=walking) desde a parada anterior. Da saída, [1.086 m · 14 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0304814%2C-51.0622620&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 4,8** (44 avaliações) · telefone ausente na ficha.
 - **Motivo** — A ficha tem avaliações e fotos, mas falta o telefone e um link para marcar horário.
 
 ### 7. [Barbearia Casa dos Lobos](https://www.google.com/maps?cid=4020308490560274512)
 
 - **Endereço** — R. Leopoldo Machado, 2334 - Trem, Macapá - AP, 68900-067.
-- **A pé** — [172 m · 2 min](https://www.google.com/maps/dir/?api=1&origin=0.0304814%2C-51.0622620&destination=0.0311847%2C-51.0630388&travelmode=walking) desde a parada anterior.
+- **A pé** — [172 m · 2 min](https://www.google.com/maps/dir/?api=1&origin=0.0304814%2C-51.0622620&destination=0.0311847%2C-51.0630388&travelmode=walking) desde a parada anterior. Da saída, [1.121 m · 15 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0311847%2C-51.0630388&travelmode=walking).
 - **Aberto até 22h** · Barbearia · **Nota 4,1** (56 avaliações) · (96) 99913-1110.
 - **Motivo** — O link passa por uma tela de acesso. Falta indicar na ficha a loja e o piso do shopping.
 
 ### 8. [Ponto do Corte Barbearia](https://www.google.com/maps?cid=199951445646952677)
 
 - **Endereço** — Av. Antônio Coelho de Carvalho, 910 - Central, Macapá - AP, 68900-015.
-- **A pé** — [508 m · 7 min](https://www.google.com/maps/dir/?api=1&origin=0.0311847%2C-51.0630388&destination=0.0321794%2C-51.0591605&travelmode=walking) desde a parada anterior.
+- **A pé** — [508 m · 7 min](https://www.google.com/maps/dir/?api=1&origin=0.0311847%2C-51.0630388&destination=0.0321794%2C-51.0591605&travelmode=walking) desde a parada anterior. Da saída, [652 m · 9 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0321794%2C-51.0591605&travelmode=walking).
 - **Aberto até 19h pelo horário mais curto publicado** · Barbearia · **Nota 4,7** (24 avaliações) · (96) 99177-0601.
 - **Motivo** — Google e guia mostram horários diferentes no sábado. Falta um link de atendimento na ficha.
 
 ### 9. [Club da Barba](https://www.google.com/maps?cid=4261767685610754614)
 
 - **Endereço** — R. Gen. Rondon, 1914 - Central, Macapá - AP, 68900-082.
-- **A pé** — [796 m · 11 min](https://www.google.com/maps/dir/?api=1&origin=0.0321794%2C-51.0591605&destination=0.0351901%2C-51.0553986&travelmode=walking) desde a parada anterior.
+- **A pé** — [796 m · 11 min](https://www.google.com/maps/dir/?api=1&origin=0.0321794%2C-51.0591605&destination=0.0351901%2C-51.0553986&travelmode=walking) desde a parada anterior. Da saída, [665 m · 9 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0351901%2C-51.0553986&travelmode=walking).
 - **Aberto até 19h** · Barbearia · **Nota 4,4** (149 avaliações) · (96) 98428-7588.
 - **Motivo** — O link da ficha leva a uma tela de acesso. Dá para publicar um link direto para reservar.
 
 ### 10. [Barbearia Dom Francesco](https://www.google.com/maps?cid=957707858446221525)
 
 - **Endereço** — Av. Profa. Cora de Carvalho, 661 - Central, Macapá - AP, 68900-040.
-- **A pé** — [68 m · 1 min](https://www.google.com/maps/dir/?api=1&origin=0.0351901%2C-51.0553986&destination=0.0351731%2C-51.0547912&travelmode=walking) desde a parada anterior.
+- **A pé** — [68 m · 1 min](https://www.google.com/maps/dir/?api=1&origin=0.0351901%2C-51.0553986&destination=0.0351731%2C-51.0547912&travelmode=walking) desde a parada anterior. Da saída, [596 m · 8 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0351731%2C-51.0547912&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 5,0** (57 avaliações) · (96) 98431-9517.
 - **Motivo** — Clientes mencionam que é preciso marcar antes. A ficha poderia levar direto ao agendamento.
 
 ### 11. [Barbearia Rayran](https://www.google.com/maps?cid=10105617177140280868)
 
 - **Endereço** — Av. Pres. Vargas, 341 - Central, Macapá - AP, 68900-070.
-- **A pé** — [411 m · 6 min](https://www.google.com/maps/dir/?api=1&origin=0.0351731%2C-51.0547912&destination=0.0372761%2C-51.0526723&travelmode=walking) desde a parada anterior.
+- **A pé** — [411 m · 6 min](https://www.google.com/maps/dir/?api=1&origin=0.0351731%2C-51.0547912&destination=0.0372761%2C-51.0526723&travelmode=walking) desde a parada anterior. Da saída, [664 m · 9 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0372761%2C-51.0526723&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 4,9** (108 avaliações) · (96) 98101-5501.
 - **Motivo** — O Google mostra duas barbearias com o mesmo endereço e telefone. Vale conferir qual nome está em uso.
 
 ### 12. [Barbearia 348](https://www.google.com/maps?cid=3154179192684471547)
 
 - **Endereço** — Av. Antônio Coelho de Carvalho, 348 - Central, Macapá - AP, 68900-015.
-- **A pé** — [723 m · 10 min](https://www.google.com/maps/dir/?api=1&origin=0.0372761%2C-51.0526723&destination=0.0318432%2C-51.0542039&travelmode=walking) desde a parada anterior.
+- **A pé** — [723 m · 10 min](https://www.google.com/maps/dir/?api=1&origin=0.0372761%2C-51.0526723&destination=0.0318432%2C-51.0542039&travelmode=walking) desde a parada anterior. Da saída, [99 m · 1 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0318432%2C-51.0542039&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 5,0** (57 avaliações) · (96) 99111-4444.
 - **Motivo** — O horário no Google difere do publicado em outro guia. Dá para acertar o horário e manter a agenda atual.
 
 ### 13. [Barbearia Filadélfia](https://www.google.com/maps?cid=3595621658831383267)
 
 - **Endereço** — R. Gen. Rondon, 2151 A - Central, Macapá - AP, 68900-082.
-- **A pé** — [287 m · 4 min](https://www.google.com/maps/dir/?api=1&origin=0.0318432%2C-51.0542039&destination=0.0330770%2C-51.0552249&travelmode=walking) desde a parada anterior.
+- **A pé** — [287 m · 4 min](https://www.google.com/maps/dir/?api=1&origin=0.0318432%2C-51.0542039&destination=0.0330770%2C-51.0552249&travelmode=walking) desde a parada anterior. Da saída, [385 m · 5 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0330770%2C-51.0552249&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 4,8** (69 avaliações) · (96) 98433-2634.
 - **Motivo** — Já tem agenda on-line. Dá para destacar no Google os cortes e serviços que hoje aparecem na agenda.
 
 ### 14. [E.R Studio de Cuidados Masculinos (Barbearia)](https://www.google.com/maps?cid=10773344592548889147)
 
 - **Endereço** — R. Odilardo Silva, 1992 - Centro, Macapá - AP, 68900-151.
-- **A pé** — [424 m · 6 min](https://www.google.com/maps/dir/?api=1&origin=0.0330770%2C-51.0552249&destination=0.0340876%2C-51.0584626&travelmode=walking) desde a parada anterior.
+- **A pé** — [424 m · 6 min](https://www.google.com/maps/dir/?api=1&origin=0.0330770%2C-51.0552249&destination=0.0340876%2C-51.0584626&travelmode=walking) desde a parada anterior. Da saída, [811 m · 11 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0340876%2C-51.0584626&travelmode=walking).
 - **Aberto até 20h** · Barbearia · **Nota 5,0** (30 avaliações) · telefone ausente na ficha.
 - **Motivo** — A ficha tem avaliações, mas não mostra telefone nem link para marcar horário.
 
