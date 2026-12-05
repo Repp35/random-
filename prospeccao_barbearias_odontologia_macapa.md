@@ -6,6 +6,39 @@
 
 **Rota completa** — **6.382 m** e **~1 h 26 min** de caminhada, do nº 301 até a última parada, fora o tempo de visita e o retorno.
 
+## Visitas agora — sábado, 05/12/2026
+
+Conferência às **17h08 em Macapá**. O Google Maps indicava **15 estabelecimentos dentro do horário**, **12 fechados** e **3 sem horário publicado**. Os horários são os informados nas fichas. A abertura na porta e a disponibilidade da recepção dependem de confirmação com o estabelecimento.
+
+As clínicas com horário vigente eram **Oral Trat, Supreme e Kadosh**, com fechamento publicado às **18h**. A rota abaixo passa primeiro pela odontologia.
+
+Percurso previsto a partir do nº 301 às **17h12**, com **5 min por visita**. Caminhada de **4.413 m** em **~59 min**, sem retorno. Chegadas estimadas com base nesse horário de saída.
+
+| Ordem agora | Parada no roteiro completo | Trecho a pé | Chegada estimada | Fecha às |
+| --- | --- | --- | --- | --- |
+| 1 | **20. Oral Trat Odontologia Especializada** | [457 m · ~6 min](https://www.google.com/maps/dir/?api=1&origin=0.0314107%2C-51.0536788&destination=0.0313675%2C-51.0568061&travelmode=walking) | 17h19 | 18h00 |
+| 2 | **23. Supreme Odontologia Integrada** | [637 m · ~8 min](https://www.google.com/maps/dir/?api=1&origin=0.0313675%2C-51.0568061&destination=0.0299901%2C-51.0607738&travelmode=walking) | 17h32 | 18h00 |
+| 3 | **26. Lajes Barber Club** | [230 m · ~3 min](https://www.google.com/maps/dir/?api=1&origin=0.0299901%2C-51.0607738&destination=0.0302814%2C-51.0624787&travelmode=walking) | 17h40 | 21h00 |
+| 4 | **28. Studio Barber** | [86 m · ~1 min](https://www.google.com/maps/dir/?api=1&origin=0.0302814%2C-51.0624787&destination=0.0304248%2C-51.0627141&travelmode=walking) | 17h46 | 19h00 |
+| 5 | **25. Empire Barbearia** | [69 m · ~1 min](https://www.google.com/maps/dir/?api=1&origin=0.0304248%2C-51.0627141&destination=0.0304814%2C-51.0622620&travelmode=walking) | 17h52 | 20h00 |
+| 6 | **29. Barbearia Casa dos Lobos** | [172 m · ~2 min](https://www.google.com/maps/dir/?api=1&origin=0.0304814%2C-51.0622620&destination=0.0311847%2C-51.0630388&travelmode=walking) | 18h00 | 22h00 |
+| 7 | **18. Ponto do Corte Barbearia-AP** | [508 m · ~7 min](https://www.google.com/maps/dir/?api=1&origin=0.0311847%2C-51.0630388&destination=0.0321794%2C-51.0591605&travelmode=walking) | 18h11 | 20h00 |
+| 8 | **17. E.R Studio de Cuidados Masculinos** | [320 m · ~4 min](https://www.google.com/maps/dir/?api=1&origin=0.0321794%2C-51.0591605&destination=0.0340876%2C-51.0584626&travelmode=walking) | 18h21 | 20h00 |
+| 9 | **15. Club da Barba** | [485 m · ~7 min](https://www.google.com/maps/dir/?api=1&origin=0.0340876%2C-51.0584626&destination=0.0351901%2C-51.0553986&travelmode=walking) | 18h32 | 19h00 |
+| 10 | **14. Barbearia Dom Francesco** | [68 m · ~1 min](https://www.google.com/maps/dir/?api=1&origin=0.0351901%2C-51.0553986&destination=0.0351731%2C-51.0547912&travelmode=walking) | 18h38 | 20h00 |
+| 11 | **3. Barbearia Filadélfia** | [297 m · ~4 min](https://www.google.com/maps/dir/?api=1&origin=0.0351731%2C-51.0547912&destination=0.0330770%2C-51.0552249&travelmode=walking) | 18h47 | 20h00 |
+| 12 | **2. Barbearia 348** | [287 m · ~4 min](https://www.google.com/maps/dir/?api=1&origin=0.0330770%2C-51.0552249&destination=0.0318432%2C-51.0542039&travelmode=walking) | 18h56 | 20h00 |
+| 13 | **5. Studio RK** | [208 m · ~3 min](https://www.google.com/maps/dir/?api=1&origin=0.0318432%2C-51.0542039&destination=0.0321874%2C-51.0538023&travelmode=walking) | 19h04 | 21h00 |
+| 14 | **9. Barbearia Rayran** | [591 m · ~8 min](https://www.google.com/maps/dir/?api=1&origin=0.0321874%2C-51.0538023&destination=0.0372761%2C-51.0526723&travelmode=walking) | 19h17 | 20h00 |
+
+**Fechados no momento da consulta** — 6. Consultório Odontológico Volte a Sorrir, 8. Clínica Dr. Franci — Unidade Cândido Mendes, 10. Cruzalta Odontologia, 12. OdontoMed Brasil, 13. D'Vales Barbearia, 16. Clínica J. Barreto, 19. Clínica Odontológica Clinesp, 21. Dentista Dinelza Pedrado, 22. Dra Milena Santos, 24. Innovare Odontologia, 27. Odonto Advance — Dr. Décio Bisognin e equipe, 30. Consultório Dra. Wilma Souza.
+
+**Horário indisponível, confirme antes de sair** — 1. Barbearia Franklin, 4. Barbearia Barbare, 7. Clínica Belorriso.
+
+**Fora do percurso desta tarde pela janela de fechamento** — 11. OdontoClinic Kadosh.
+
+Para uma saída mais tarde, confira a hora de fechamento de cada parada antes de seguir.
+
 <details>
 <summary>Como a lista foi elaborada</summary>
 
@@ -43,6 +76,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=6369477510289098435)
 - **Telefone e WhatsApp** — (96) 98115-2692 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — -338, Av. Antônio Coelho de Carvalho, 204 - Santa Rita, Macapá - AP, 68901-280
+- **Horário de sábado no Maps** — Horário indisponível.
 - **Nota** — 4,2
 - **Avaliações** — 18
 - **Motivo** — A ficha reúne 18 avaliações, mas o endereço começa com “-338” e informa 204 na mesma linha. O Trend Barber publica o nº 204 sem o prefixo. O cartão também deixa o campo de site vazio.
@@ -62,6 +96,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=3154179192684471547)
 - **Telefone e WhatsApp** — (96) 99111-4444 (Maps e agenda oficial. WhatsApp divulgado no Local Brazil).
 - **Endereço** — Av. Antônio Coelho de Carvalho, 348 - Central, Macapá - AP, 68900-015
+- **Horário de sábado no Maps** — 09:00–20:00.
 - **Nota** — 5,0
 - **Avaliações** — 57
 - **Motivo** — A barbearia já usa agendamento on-line e tem 57 avaliações. O Maps indica fechamento às 18h na segunda e às 19h na terça. O Local Brazil publica 19h e 20h, respectivamente, para esses dias.
@@ -81,6 +116,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=3595621658831383267)
 - **Telefone e WhatsApp** — (96) 98433-2634 (telefone no Maps e WhatsApp divulgado no Local Brazil).
 - **Endereço** — R. Gen. Rondon, 2151 A - Central, Macapá - AP, 68900-082
+- **Horário de sábado no Maps** — 08:00–20:00.
 - **Nota** — 4,8
 - **Avaliações** — 69
 - **Motivo** — A ficha já reúne 69 avaliações e encaminha ao MinhaAgenda. A agenda abre uma lista detalhada de serviços, durações e preços. Há espaço para exibir parte dessas informações na própria ficha, antes do clique.
@@ -100,6 +136,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=3479965528363431823)
 - **Telefone e WhatsApp** — O Maps exibe “+55 991390494”, sem DDD identificável. WhatsApp sem confirmação.
 - **Endereço** — Av. Coaraci Nunes, 409b - Central, Macapá - AP, 68900-010
+- **Horário de sábado no Maps** — Horário indisponível.
 - **Nota** — 4,3
 - **Avaliações** — 13
 - **Motivo** — O Maps mostra 13 avaliações e tem um telefone sem DDD identificável. O cartão também deixa horário e website sem informação. O Planeta Brasileiro ainda aponta para uma página de Facebook.
@@ -119,6 +156,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=10177544052701084098)
 - **Telefone e WhatsApp** — (96) 99105-8662 (telefone no Maps e WhatsApp divulgado no Glow Royal).
 - **Endereço** — Av. Coaraci Nunes, 321 - Centro, Macapá - AP, 68900-010
+- **Horário de sábado no Maps** — 09:00–21:00.
 - **Nota** — 5,0
 - **Avaliações** — 25
 - **Motivo** — O estúdio tem 25 avaliações e já cadastra um agregador de links no Maps. O acesso ao endereço do agregador respondeu HTTP 403 no teste de 05/12.
@@ -138,6 +176,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=1840396571373570830)
 - **Telefone e WhatsApp** — (96) 99145-2031 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — Av: Coaracy Nunes, 150 - Centro, Macapá - AP, 68900-010
+- **Horário de sábado no Maps** — 08:00–13:00.
 - **Nota** — 5,0
 - **Avaliações** — 4
 - **Motivo** — O consultório da Coaracy Nunes tem ficha própria e telefone. O campo Website está vazio. Há perfis de nome semelhante na Cândido Mendes, o que dificulta identificar a unidade pela marca sozinha.
@@ -157,6 +196,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=5332376334260337818)
 - **Telefone e WhatsApp** — (96) 98408-5992 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — R. São José, 2070 - Sl 01 - Central, Macapá - AP, 68900-110
+- **Horário de sábado no Maps** — Horário indisponível.
 - **Nota** — 5,0
 - **Avaliações** — 53
 - **Motivo** — A clínica tem 53 avaliações e já cadastrou uma página para marcar consulta. No navegador, o destino mostrou uma mensagem de falha e um botão de retorno ao Codental. Os metadados usam o nome genérico “MEU CONSULTORIO”.
@@ -176,6 +216,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=2044038569707940695)
 - **Telefone e WhatsApp** — (96) 98146-5569 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — R. Cândido Mendes, 1033 - Central, Macapá - AP, 68900-740
+- **Horário de sábado no Maps** — 08:30–13:00.
 - **Nota** — 5,0
 - **Avaliações** — 2
 - **Motivo** — A ficha tem o nome concatenado “Clinica odontológicoDr.franci”. O Bendito Guia identifica o mesmo nº 1033 e o mesmo telefone como “Dentista do Trabalhador — Unidade Cândido Mendes”.
@@ -195,6 +236,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=10105617177140280868)
 - **Telefone e WhatsApp** — (96) 98101-5501 (telefone no Maps e WhatsApp indicado no Santo Guia).
 - **Endereço** — Av. Pres. Vargas, 341 - Central, Macapá - AP, 68900-070
+- **Horário de sábado no Maps** — 09:00–20:00.
 - **Nota** — 4,9
 - **Avaliações** — 108
 - **Motivo** — A ficha atual tem 108 avaliações, mas outra ficha do Maps, “The Black Barbershop”, repete o nº 341 e o telefone. A presença de dois nomes para o mesmo contato pode confundir quem procura a barbearia.
@@ -214,6 +256,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=9353454731294790144)
 - **Telefone e WhatsApp** — (96) 99968-8413 (Maps) e (96) 3217-9205 (Solutudo). WhatsApp sem confirmação.
 - **Endereço** — R. Tiradentes, 511 - Lado esquerdo - Centro, Macapá - AP, 68900-098
+- **Horário de sábado no Maps** — Fechado.
 - **Nota** — 5,0
 - **Avaliações** — 2
 - **Motivo** — O Maps leva ao Facebook e informa um celular. O Solutudo publica outro número no mesmo endereço. O teste do Facebook terminou na tela de acesso com erro.
@@ -233,6 +276,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=1091416023741852847)
 - **Telefone e WhatsApp** — (96) 98402-2552 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — Av. Coriolano Jucá, 382 - Centro, Macapá - AP, 68900-101
+- **Horário de sábado no Maps** — 08:00–18:00.
 - **Nota** — 5,0
 - **Avaliações** — 3
 - **Motivo** — A clínica já incluiu um link no Maps, mas o domínio cadastrado exibiu uma página de construção. O Maps coloca a clínica no nº 382 e o cadastro da empresa indica nº 386 na mesma avenida.
@@ -252,6 +296,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=15896817717067335843)
 - **Telefone e WhatsApp** — (96) 99173-2479 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — R. Tiradentes, N° 604 - Centro, Macapá - AP, 68900-098
+- **Horário de sábado no Maps** — 08:00–14:00.
 - **Nota** — 4,7
 - **Avaliações** — 15
 - **Motivo** — A ficha tem 15 avaliações e um endereço próprio para atendimento, mas o botão Website envia o visitante a uma página que respondeu HTTP 500.
@@ -271,6 +316,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=3181169831558089203)
 - **Telefone e WhatsApp** — (96) 99138-3022 (Locais do Brasil). Campo de telefone vazio no Maps. WhatsApp sem confirmação.
 - **Endereço** — Av. Profa. Cora de Carvalho, 510 - Central, Macapá - AP, 68900-040
+- **Horário de sábado no Maps** — 08:00–14:00.
 - **Nota** — 5,0
 - **Avaliações** — 24
 - **Motivo** — A ficha tem 24 avaliações, mas o cartão do Maps deixa telefone e website em branco. O Locais do Brasil divulga o telefone e um horário diferente. No sábado, por exemplo, o Maps informa fechamento às 14h e o guia às 18h.
@@ -290,6 +336,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=957707858446221525)
 - **Telefone e WhatsApp** — (96) 98431-9517 (telefone no Maps e WhatsApp divulgado no Local Brazil).
 - **Endereço** — Av. Profa. Cora de Carvalho, 661 - Central, Macapá - AP, 68900-040
+- **Horário de sábado no Maps** — 09:00–20:00.
 - **Nota** — 5,0
 - **Avaliações** — 57
 - **Motivo** — A ficha tem 57 avaliações e telefone. Comentários reproduzidos em um guia mencionam a necessidade de agendar com antecedência, enquanto o campo Website do Maps está vazio.
@@ -309,6 +356,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=4261767685610754614)
 - **Telefone e WhatsApp** — (96) 98428-7588 (telefone no Maps e WhatsApp divulgado no Santo Guia).
 - **Endereço** — R. Gen. Rondon, 1914 - Central, Macapá - AP, 68900-082
+- **Horário de sábado no Maps** — 09:00–19:00.
 - **Nota** — 4,4
 - **Avaliações** — 149
 - **Motivo** — A barbearia tem 149 avaliações e já usa uma ferramenta de agendamento. O link do Maps usa um redirecionador do Instagram cujo destino é a tela geral de login do AppBarber. No teste, o redirecionador abriu a página inicial do Instagram.
@@ -328,6 +376,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=5307385058836713116)
 - **Telefone e WhatsApp** — (96) 99157-3572 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — Av. Padre Júlio Maria Lombaerd, 1076 - Centro, Macapá - AP, 68900-030
+- **Horário de sábado no Maps** — 08:00–12:00.
 - **Nota** — 4,0
 - **Avaliações** — 4
 - **Motivo** — A clínica já publica um atalho de atendimento no Maps. O encurtador de contato respondeu HTTP 503 no teste, interrompendo o caminho do paciente.
@@ -347,6 +396,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=10773344592548889147)
 - **Telefone e WhatsApp** — Campo de telefone vazio no Maps. WhatsApp sem confirmação.
 - **Endereço** — R. Odilardo Silva, 1992 - Centro, Macapá - AP, 68900-151
+- **Horário de sábado no Maps** — 09:00–20:00.
 - **Nota** — 5,0
 - **Avaliações** — 30
 - **Motivo** — O estúdio tem 30 avaliações, mas o Maps deixa telefone e website sem informação. A nota alta indica uma base de clientes que já interage com a ficha.
@@ -366,6 +416,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=199951445646952677)
 - **Telefone e WhatsApp** — (96) 99177-0601 (telefone no Maps e WhatsApp divulgado no Solutudo).
 - **Endereço** — Av. Antônio Coelho de Carvalho, 910 - Central, Macapá - AP, 68900-015
+- **Horário de sábado no Maps** — 09:00–20:00.
 - **Nota** — 4,7
 - **Avaliações** — 24
 - **Motivo** — A ficha tem 24 avaliações e contato, mas o Website está vazio. O Facebook divulgado no guia exigiu login, e o outro destino indicado pelo guia abre o Outlook. O sábado termina às 20h no Maps e às 19h no guia.
@@ -385,6 +436,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=6924326131288859813)
 - **Telefone e WhatsApp** — (96) 98111-3116 (Maps). O Solutudo publica (96) 98132-2377 e (96) 98123-2888 como contatos adicionais. Confirmar canal ao visitar.
 - **Endereço** — R. Eliezer Levy, 2167 - Central, Macapá - AP, 68901-016
+- **Horário de sábado no Maps** — 08:00–12:00.
 - **Nota** — 5,0
 - **Avaliações** — 2
 - **Motivo** — O Maps publica um telefone no nº 2167 e o Solutudo reúne outros contatos para Clinesp Ltda no mesmo endereço. O cartão tem duas avaliações e o campo Website está vazio.
@@ -404,6 +456,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=2256600570239701295)
 - **Telefone e WhatsApp** — O Maps exibe “+55 31160656”, sem DDD identificável. WhatsApp sem confirmação.
 - **Endereço** — R. Eliezer Levy, 2262 - Julião Ramos, Macapá - AP, 68908-183
+- **Horário de sábado no Maps** — 08:00–18:00.
 - **Nota** — 5,0
 - **Avaliações** — 1
 - **Motivo** — O Maps publica “+55 31160656” sem DDD identificável. O Solutudo também mostra o número parcial. Quem encontra a clínica pode ficar sem um botão utilizável de ligação.
@@ -423,6 +476,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=871870668470659753)
 - **Telefone e WhatsApp** — (96) 98410-2848 (telefone no Maps e WhatsApp divulgado no site).
 - **Endereço** — Av. Henrique Galucio, 850 - Centro - Centro, Macapá - AP, 68900-082
+- **Horário de sábado no Maps** — Fechado.
 - **Nota** — 5,0
 - **Avaliações** — 41
 - **Motivo** — A ficha já tem 41 avaliações e site funcional. O endereço no Maps duplica “Centro” e a página oferece um caminho de contato pelo WhatsApp que pode ser usado de forma mais direta.
@@ -442,6 +496,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=16391512813039825922)
 - **Telefone e WhatsApp** — (96) 98114-4205 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — Av. Henrique Galucio, 1054 - Central, Macapá - AP, 68900-115
+- **Horário de sábado no Maps** — 08:00–12:00.
 - **Nota** — 5,0
 - **Avaliações** — 25
 - **Motivo** — A ficha tem 25 avaliações e aponta para uma página Wix em funcionamento, com conteúdo de ortodontia e rodapé ©2022. Há uma base existente para atualizar endereço, jornada de consulta e fotos.
@@ -461,6 +516,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=15279078830833668313)
 - **Telefone e WhatsApp** — (96) 98120-8249 (Maps). (96) 98111-7489 (telefone e WhatsApp no Solutudo).
 - **Endereço** — Entrada pela - Rua Jovino Dinoá, Av. Pedro Baião, 2456 - Sala 1-0-4 - Centro, Macapá - AP, 68900-116
+- **Horário de sábado no Maps** — 08:00–18:00.
 - **Nota** — 5,0
 - **Avaliações** — 1
 - **Motivo** — A ficha descreve a entrada pela Jovino Dinoá e informa a sala 1-0-4, mas o cartão deixa Website vazio. O contato no Maps diverge do telefone e WhatsApp do Solutudo.
@@ -480,6 +536,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=2808149555183270259)
 - **Telefone e WhatsApp** — (96) 99155-1081 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — Av. Ataíde Teive, 1081-B - 2º andar, sala 3 - Trem, Macapá - AP, 68900-095
+- **Horário de sábado no Maps** — Fechado.
 - **Nota** — 5,0
 - **Avaliações** — 65
 - **Motivo** — A ficha da clínica tem 65 avaliações. O Maps também exibe uma ficha da Dra. Renata Pamplona na mesma sala e com o mesmo telefone. O cartão da clínica deixa Website vazio.
@@ -499,6 +556,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=3718527997333913826)
 - **Telefone e WhatsApp** — Campo de telefone vazio no Maps. (96) 98110-4258 (Cylex, a confirmar). WhatsApp sem confirmação.
 - **Endereço** — Av. Ataíde Teive, 1097c - Trem, Macapá - AP, 68900-065
+- **Horário de sábado no Maps** — 10:00–20:00.
 - **Nota** — 4,8
 - **Avaliações** — 44
 - **Motivo** — A ficha tem 44 avaliações e uma galeria, mas o cartão está sem telefone ou Website. O Cylex identifica um contato para o nº 1097, a confirmar com a loja C.
@@ -518,6 +576,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=12854769094244513270)
 - **Telefone e WhatsApp** — (96) 98120-5711 (telefone e WhatsApp vinculados no Maps).
 - **Endereço** — R. Leopoldo Machado, 2447 - Centro, Macapá - AP, 68900-067
+- **Horário de sábado no Maps** — 09:00–21:00.
 - **Nota** — 5,0
 - **Avaliações** — 7
 - **Motivo** — O perfil já tem WhatsApp configurado no campo Website e o negócio divulga serviços de barbearia e estética. O destino abre a conversa no número correto, mas a tela de destino exige que o cliente pergunte por serviços e disponibilidade.
@@ -537,6 +596,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=12780941207534755972)
 - **Telefone e WhatsApp** — (96) 98404-7431 (telefone no Maps e WhatsApp divulgado no Santo Guia).
 - **Endereço** — Av. Ataíde Teive, 1217 - Centro, Macapá - AP, 68900-095
+- **Horário de sábado no Maps** — Fechado.
 - **Nota** — 4,9
 - **Avaliações** — 265
 - **Motivo** — A clínica tem 265 avaliações e um domínio próprio cadastrado. O clique em Website abriu a página padrão de hospedagem da Hostinger, sem os dados e serviços da clínica.
@@ -556,6 +616,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=16617876049839934866)
 - **Telefone e WhatsApp** — (96) 98126-4136 (telefone no Maps) e (96) 98126-1430 (WhatsApp vinculado no campo Website).
 - **Endereço** — R. Leopoldo Machado, 2432 - Centro, Macapá - AP, 68900-067
+- **Horário de sábado no Maps** — 09:00–19:00.
 - **Nota** — 4,8
 - **Avaliações** — 47
 - **Motivo** — O telefone da ficha termina em 4136, enquanto o botão Website abre o WhatsApp terminado em 1430. A descrição reproduzida no Local Brazil ainda convida para um aplicativo de agendamento.
@@ -575,6 +636,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=4020308490560274512)
 - **Telefone e WhatsApp** — (96) 99913-1110 (telefone na ficha do Maps). WhatsApp sem confirmação.
 - **Endereço** — R. Leopoldo Machado, 2334 - Trem, Macapá - AP, 68900-067
+- **Horário de sábado no Maps** — 10:00–22:00.
 - **Nota** — 4,1
 - **Avaliações** — 56
 - **Motivo** — A ficha tem 56 avaliações, mas o link encurtado encaminhou para uma tela de acesso do Canva. O Maps mostra a rua e o nº 2334, enquanto fontes externas identificam o Macapá Shopping, piso L3, ou a loja 333.
@@ -594,6 +656,7 @@
 - **Link** — [Abrir no Google Maps](https://www.google.com/maps?cid=11061604438540482564)
 - **Telefone e WhatsApp** — (96) 99147-3855 (Maps e botão de WhatsApp do Local Brazil). A descrição antiga nesse guia cita outro número.
 - **Endereço** — Av. Profa. Cora de Carvalho, 1590 - Térreo - Santa Rita, Macapá - AP, 68900-040
+- **Horário de sábado no Maps** — Fechado.
 - **Nota** — 5,0
 - **Avaliações** — 64
 - **Motivo** — O consultório tem 64 avaliações e atende com hora marcada. A descrição reproduzida pelo Local Brazil ainda informa recesso até 01/07/2025. O número escrito nesse aviso difere do telefone atual do Maps.
