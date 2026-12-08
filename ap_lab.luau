@@ -2,8 +2,8 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 150,
-  matchGap = 1 / 150,
+  clickCps = 90,
+  matchGap = 1 / 90,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.8-DirectClick-150cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.9-NativeDeflect-90cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -590,7 +590,6 @@ local minInterval, totalInterval, intervals = INF, 0, 0
 local spam = { ability = nil, cooldownAt = nil, blocked = false }
 local clash = { dirty = true, parryClock = -INF, nextResolve = 0 }
 local guard = { recovery = {}, active = {}, hooks = {} }
-local deflectHooks = {}
 local pressure = {}
 
 -- diagnostics
@@ -689,10 +688,6 @@ stop = function()
     end
   end
   table.clear(guard.hooks)
-  for object, hook in pairs(deflectHooks) do
-    if object.Deflect == hook.replacement then object.Deflect = hook.original end
-  end
-  table.clear(deflectHooks)
   for c in pairs(connections) do
     c:Disconnect()
   end
@@ -1483,56 +1478,6 @@ local function localClash(now)
 end
 
 -- match transport
--- The replacement retains native prediction, cooldown, feedback and SendPress.
--- The two native CPS admission checks are absent, including their fake-press penalty.
-local ClickInstance = {}
-ClickInstance.__index = ClickInstance
-function ClickInstance:Update(dt)
-  self.Time = max(0, self.Time - dt)
-end
-function ClickInstance:IsExpired()
-  return self.Time <= 0
-end
-local function uncappedDeflect(a)
-  local chat = child(Chat, "ChatInputBarConfiguration")
-  if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
-    return false
-  end
-  local now = clock()
-  a.LastDeflectCallAt = now
-  -- Keep click history for the native tick and pressure detector; it never gates input.
-  a.ClickInstances = a.ClickInstances or {}
-  table.insert(a.ClickInstances, setmetatable({ Time = 1 }, ClickInstance))
-  if a:IsAvailable(true) then
-    a:SetCooldown(a:GetBlockCooldown(), true)
-    M.animation:SendStatus("BlockStatus", 1)
-    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
-    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
-      radius = a.BaseDistance
-    end
-    local predicted = M.ballFeel.TryPredictParry(radius)
-    local speed = M.rep.syncData.Speed
-    local duration = window({ speed = speed })
-    if predicted then
-      a:SetCooldown(0, true)
-      a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
-      a.PendingPredictUntil = nil
-    else
-      a.PendingPredictUntil = clock() + duration
-      a.PendingPredictRange = radius
-      a.PendingPressAt = clock()
-    end
-    local distance = a:GetBallDistance() - radius
-    local feedback = false
-    if not predicted and distance > 0 then
-      feedback = speed <= 0.0001 or distance / speed > duration * 0.3
-    end
-    local remaining = a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0
-    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
-  end
-  a:SendPress(1)
-  return true
-end
 local function clientLimit()
   return CONFIG.clickCps
 end
@@ -1541,7 +1486,7 @@ local function lastClientClick(a)
   return type(clicks) == "table" and clicks[#clicks] or nil
 end
 local function clientReadyAt(a, now, limit)
-  -- CPS_LIMIT, ClickInstances and LastDeflectCallAt no longer restrict admission.
+  -- This deadline paces attempts; native Deflect controls input admission.
   return max(now, budgets.match.cadenceAt or now)
 end
 local function advanceMatchCadence(at, limit, scheduledAt)
@@ -1549,37 +1494,32 @@ local function advanceMatchCadence(at, limit, scheduledAt)
   budgets.match.cadenceAt = (scheduledAt or at) + 1 / limit
 end
 local function resolveTransport()
-  tap = child(RS, "TouchTap")
   local a = ability()
-  local ready = a ~= nil and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
-  if ready then
-    local object = type(M.deflect.DeflectAbility) == "table" and M.deflect.DeflectAbility or a
-    if not deflectHooks[object] then
-      deflectHooks[object] = { original = object.Deflect, replacement = uncappedDeflect }
-      object.Deflect = uncappedDeflect
-    end
-  end
-  D.matchTransport = "Deflect/SendPress"
-  D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
-  D.transportReady = D.localClickLimitRemoved
-  D.requestedCps, D.localCpsCap = CONFIG.clickCps, nil
-  D.clientCpsLimit = workspace:GetAttribute("CPS_LIMIT") -- informational only
+  D.matchTransport = "Deflect"
+  D.localClickLimitRemoved = false
+  D.transportReady = a ~= nil and type(a.Deflect) == "function"
+  D.requestedCps = CONFIG.clickCps
+  D.clientCpsLimit = workspace:GetAttribute("CPS_LIMIT")
+  D.localCpsCap = finite(D.clientCpsLimit) and D.clientCpsLimit or 50
   return D.transportReady
 end
 local function sendMatch(a)
   a = a or ability()
   if not a or not resolveTransport() then
-    error("Habilidade de defesa sem limite local indisponivel", 0)
+    error("Funcao Deflect indisponivel", 0)
   end
   local now = clock()
   if guard:blocked(now) or (not spam.ability and guard.recovery.miss and localCooldown(a, now) > 0) then
     D.lastPressResult = "defense-paused"
     return false
   end
-  -- Mouse input and TouchTap both call Deflect in the native client.
-  -- Its return value reports local admission synchronously.
-  local accepted = a:Deflect() == true
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
+  -- Native Deflect returns nil even when it accepts a click.
+  -- A new history entry distinguishes acceptance from its rate-limit exits.
+  local previousClick = lastClientClick(a)
+  a:Deflect()
+  local click = lastClientClick(a)
+  local accepted = click ~= nil and click ~= previousClick
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
   D.lastPressResult = accepted and "client-accepted" or "client-rejected"
   return accepted
 end
