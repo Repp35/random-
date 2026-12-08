@@ -1,5 +1,30 @@
 -- [[ auto parry lab ]]
 
+-- auto loader: resolve main to an immutable commit before running the script
+do
+  local marker = "AutoParryLabLoader:v1"
+  if (...) ~= marker then
+    local ok, chunk, sha = pcall(function()
+      local http = game:GetService("HttpService")
+      local api = "https://api.github.com/repos/Repp35/random-/commits/main"
+      local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
+      local commit = http:JSONDecode(response)
+      local revision = commit.sha
+      assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
+      local url = "https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau"
+      local source = game:HttpGet(url, true)
+      local compiled, err = loadstring(source)
+      assert(type(compiled) == "function", err or "Falha ao compilar")
+      return compiled, revision
+    end)
+    if ok then
+      print("[Auto Parry] Commit: " .. sha)
+      return chunk(marker)
+    end
+    warn("[Auto Parry] Loader: " .. tostring(chunk) .. "; usando versao local.")
+  end
+end
+
 -- configuration
 local CONFIG = {
   clickCps = 90,
