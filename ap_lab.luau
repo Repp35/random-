@@ -11,9 +11,8 @@ local CONFIG = {
   maxRadius = 16,
   rallyAge = 2,
   rallyPivot = 0.4,
-  spamCooldownSlow = 0.225,
-  spamCooldownFast = 0.1,
-  clashRadius = 24.5,
+  spamCooldownSlow = 0.450,
+  spamCooldownFast = 0.2,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
 }
@@ -445,7 +444,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "6.3-access", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "6.4-clash-clicks", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -487,7 +486,7 @@ local ping, jitter, frame = 0, 0, 1 / 60
 local lastPing, lastMaintenance, nextLoad = -INF, -INF, 0
 local loading = false
 local lockout, trainPending = 0, 0
-local ball, lastHistory, lastManual, lastAbility, lastParry
+local ball, lastHistory, lastManual, lastAbility, lastParry, lastManualClick
 local timer, timerAt = nil, INF
 local lastEval, lastSample, lastEpoch = -INF, nil, nil
 local lastTarget
@@ -1097,7 +1096,7 @@ local function readClash(now)
     clash.parryClock = finite(stamp) and now - (server() - stamp) or -INF
   end
 end
-local function localClash(now)
+local function localClash(now, reach)
   readClash(now)
   local age = now - clash.parryClock
   if age < -0.02 or age > CONFIG.clashTargetAge or (age > CONFIG.clashRecent and clash.ballTarget ~= clash.target) then
@@ -1130,7 +1129,7 @@ local function localClash(now)
     return false
   end
   local delta = root.Position - other.Position
-  return delta:Dot(delta) <= CONFIG.clashRadius * CONFIG.clashRadius
+  return delta:Dot(delta) <= reach * reach + 0.000001
 end
 
 -- match transport
@@ -1138,29 +1137,41 @@ local function clientLimit()
   local limit = workspace:GetAttribute("CPS_LIMIT")
   return max(0, math.ceil(finite(limit) and limit or 50))
 end
-local function clientReadyAt(a, now, limit)
+local function lastClientClick(a)
+  local clicks = a and a.ClickInstances
+  return type(clicks) == "table" and clicks[#clicks] or nil
+end
+local function clientReadyAt(a, now, limit, spare)
   local gap = max(CONFIG.matchGap, 0.008)
-  local at = max(ready(budgets.match, now, limit, gap), budgets.match.cadenceAt or now)
+  local capacity = limit - (spare or 0)
+  if capacity <= 0 then
+    return INF
+  end
+  local at = max(now, budgets.match.last + gap, budgets.match.cadenceAt or now)
   if finite(a.LastDeflectCallAt) then
-    at = max(at, a.LastDeflectCallAt + gap)
+    at = max(at, a.LastDeflectCallAt + gap + 0.000001)
   end
   local clicks = a.ClickInstances
-  if type(clicks) == "table" and #clicks >= limit then
-    local expiry = INF
-    for _, click in ipairs(clicks) do
-      if finite(click.Time) then
-        expiry = min(expiry, max(0, click.Time))
-      end
-    end
-    at = max(at, now + (expiry < INF and max(gap, expiry) or max(gap, frame)))
+  if type(clicks) ~= "table" then
+    return max(at, ready(budgets.match, now, capacity, gap))
   end
+  -- The game removes expired ClickInstances on its own client tick.
+  -- Do not count them as available until that tick actually removes them.
+  local needed = #clicks - capacity + 1
+  if needed > 0 then
+    local expiries = {}
+    for _, click in ipairs(clicks) do
+      expiries[#expiries + 1] = finite(click.Time) and max(0, click.Time) or frame
+    end
+    table.sort(expiries)
+    at = max(at, now + max(gap, expiries[needed] or frame))
+  end
+  D.clientClickCount, D.clientClickCapacity = #clicks, capacity
   return at
 end
 local function advanceMatchCadence(at, limit)
   if limit > 0 then
-    local b = budgets.match
-    local period = 1 / min(limit, 125)
-    b.cadenceAt = max((b.cadenceAt or at) + period, at)
+    budgets.match.cadenceAt = at + 1 / min(limit, 125)
   end
 end
 local function resolveTransport()
@@ -1175,14 +1186,31 @@ local function sendMatch(a)
     error("Habilidade de defesa indisponivel", 0)
   end
   local before = a.LastDeflectCallAt
-  local count = type(a.ClickInstances) == "table" and #a.ClickInstances or nil
-  a:Deflect()
-  lastManual, lastAbility = a.LastDeflectCallAt, a
-  D.matchTransport = "Deflect"
-  if count ~= nil and type(a.ClickInstances) == "table" then
-    return #a.ClickInstances > count
+  local clicks = a.ClickInstances
+  local count = type(clicks) == "table" and #clicks or nil
+  local limit = clientLimit()
+  local now = clock()
+  -- Recheck the native limit immediately before the actual call.
+  if limit <= 0 or (count and count >= limit) then
+    D.lastPressResult = "client-cps-full"
+    return false
   end
-  return a.LastDeflectCallAt ~= before
+  if finite(before) and now - before < 0.008 then
+    D.lastPressResult = "client-min-gap"
+    return false
+  end
+  local previous = lastClientClick(a)
+  a:Deflect()
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
+  D.matchTransport = "Deflect"
+  local accepted
+  if count ~= nil and type(a.ClickInstances) == "table" then
+    accepted = lastManualClick ~= nil and lastManualClick ~= previous
+  else
+    accepted = a.LastDeflectCallAt ~= before
+  end
+  D.lastPressResult = accepted and "client-accepted" or "client-rejected"
+  return accepted
 end
 
 -- auto spam
@@ -1191,6 +1219,7 @@ local function resetSpam()
   spam.ability, spam.cooldownAt, spam.blocked, spam.stopStamp = nil, nil, false, nil
   spam.nextAt, spam.ui, spam.uiActive, spam.uiDirty = nil, nil, nil, false
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
+  spam.partnerId = nil
   spam.nextTargetResolve = 0
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach = nil, nil, nil
@@ -1265,9 +1294,9 @@ local function spamRange(a, now)
   D.spamDistanceSq = distance2
   return distance2 <= r * r + 0.000001, r
 end
-local function farSpamTarget(now, radius, speed)
+local function farSpamTarget(now, reach)
   local id = clash.ballTarget
-  if not finite(id) or id == uid or id == 0 then
+  if not finite(id) or id == uid or id == 0 or id == spam.partnerId then
     return false
   end
   if id ~= spam.targetId then
@@ -1286,7 +1315,6 @@ local function farSpamTarget(now, radius, speed)
   if not root or not spam.targetRoot then
     return false
   end
-  local reach = radius + max(0, speed) * window({ speed = speed })
   D.spamTargetReach = reach
   local delta = spam.targetRoot.Position - root.Position
   return delta:Dot(delta) > reach * reach + 0.000001
@@ -1309,6 +1337,13 @@ local function autoSpam(a, now)
     return false
   end
   readClash(now)
+  local speed = M.rep.syncData and M.rep.syncData.Speed
+  if not finite(speed) then
+    speed = match.sample and match.sample.speed
+  end
+  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
+  speed = finite(speed) and speed or lo
+  local reach = CONFIG.maxRadius + max(0, speed) * window({ speed = speed })
   if spam.ability ~= a then
     if spam.blocked then
       if not finite(clash.stamp) or clash.stamp <= (spam.stopStamp or INF) then
@@ -1319,38 +1354,35 @@ local function autoSpam(a, now)
         return false
       end
     end
-    if not localClash(now) then
+    if not localClash(now, reach) then
       return false
     end
+    local partnerId = clash.opponentId
     resetSpam()
     spam.ability = a
+    spam.partnerId = partnerId
     D.clashDetector = "local"
   end
   D.inClash, D.spamming = true, false
-  local speed = M.rep.syncData and M.rep.syncData.Speed
-  if not finite(speed) then
-    speed = match.sample and match.sample.speed
-  end
-  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
-  speed = finite(speed) and speed or lo
+  D.spamTargetReach = reach
   local weight = clamp((speed - lo) / max(1, hi - lo), 0, 1)
   local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
   D.spamTimeoutMs = timeout * 1000
+  if farSpamTarget(now, reach) then
+    stopSpam("target-outside-radius-window")
+    return false
+  end
   if readCooldownUI(a, now) == nil then
     spam.nextAt = nil
     D.status = "aguardando cooldown da UI"
     cancel()
-    return true
+    return false
   end
   local inside, radius = spamRange(a, now)
   if inside == false then
     if spam.cooldownAt and now - spam.cooldownAt >= timeout then
       stopSpam("ui-cooldown")
-      return true
-    end
-    if farSpamTarget(now, radius, speed) then
-      stopSpam("target-outside-radius-window")
-      return true
+      return false
     end
   end
   local chat = child(Chat, "ChatInputBarConfiguration")
@@ -1373,7 +1405,10 @@ local function autoSpam(a, now)
     cancel()
     return true
   end
-  local at = clientReadyAt(a, now, limit)
+  -- Leave one native click slot for an incoming ball or manual defense
+  -- while the ball is directed elsewhere.
+  local spare = match.red == true and 0 or 1
+  local at = clientReadyAt(a, now, limit, spare)
   local deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
   if deadline <= now then
     deadline = INF
@@ -1409,7 +1444,7 @@ local function autoSpam(a, now)
   D.spamming, D.status = true, "spam de clash local"
   local current = clock()
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(clientReadyAt(a, current, limit), deadline > current and deadline or INF)
+  spam.nextAt = min(clientReadyAt(a, current, limit, spare), deadline > current and deadline or INF)
   schedule(spam.nextAt)
   return true
 end
@@ -1432,8 +1467,9 @@ local function dispatch(f, a)
   if limit == 0 then
     return
   end
-  local at = ready(b, now, limit, gap)
+  local at = now
   if training then
+    at = ready(b, now, limit, gap)
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
       return
     end
@@ -1513,12 +1549,14 @@ local function evaluate()
     f = match
     ab = ability()
     if ab ~= lastAbility then
-      lastAbility, lastManual = ab, ab and ab.LastDeflectCallAt
+      lastAbility, lastManual, lastManualClick = ab, ab and ab.LastDeflectCallAt, lastClientClick(ab)
     end
     if ab and finite(ab.LastDeflectCallAt) and ab.LastDeflectCallAt ~= lastManual then
       local t = ab.LastDeflectCallAt
-      lastManual = t
-      if t >= budgets.match.last and now - t <= 1 then
+      local click = lastClientClick(ab)
+      local accepted = type(ab.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
+      lastManual, lastManualClick = t, click
+      if accepted and t >= budgets.match.last and now - t <= 1 then
         S.manualCalls = S.manualCalls + 1
         record(budgets.match, t, true)
         advanceMatchCadence(t, clientLimit())
@@ -1691,7 +1729,7 @@ statsFunction = function(includeTrace)
   out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
   out.fastTransportReady = D.transportReady == true
   out.requestedCps, out.matchTransport = clientLimit(), D.matchTransport
-  out.clashRadius, out.clashRecent, out.clashTargetAge = CONFIG.clashRadius, CONFIG.clashRecent, CONFIG.clashTargetAge
+  out.spamTargetReach, out.clashRecent, out.clashTargetAge = D.spamTargetReach, CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
     out.trace = {}
     for i = max(1, traceIndex - 159), traceIndex do
@@ -1707,7 +1745,8 @@ local function resetMatch()
   clash.dirty, clash.stamp, clash.parryClock = true, nil, -INF
   clash.opponentId, clash.opponent, clash.character, clash.root = nil, nil, nil, nil
   match = feed()
-  lastHistory, lastManual, lastAbility, lastTarget = nil, nil, nil, nil
+  lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = nil, nil, nil, nil, nil
+  budgets.match.cadenceAt = nil
   lastEval = -INF
   cancel()
 end
