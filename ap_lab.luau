@@ -1709,7 +1709,11 @@ local function pressureEntry(a, now)
 end
 
 -- spam click engine
+local spamSignals = { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }
 local function connectionCallback(connection) return connection.Function end
+local function bindConnectionFire(connection)
+  return function() connection:Fire() end
+end
 local function resolveSpamClick(a)
   local cached = spam.input
   local now = clock()
@@ -1724,7 +1728,7 @@ local function resolveSpamClick(a)
   if button and button:IsA("GuiButton") then
     local connectionsFor = env.getconnections or getconnections
     if type(connectionsFor) == "function" then
-      for _, name in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
+      for _, name in ipairs(spamSignals) do
         local ok, list = pcall(connectionsFor, button[name])
         if ok and type(list) == "table" then
           for _, connection in ipairs(list) do
@@ -1732,7 +1736,7 @@ local function resolveSpamClick(a)
             if readable and type(callback) == "function" then
               input.callbacks[#input.callbacks + 1] = callback
             elseif type(connection.Fire) == "function" then
-              input.callbacks[#input.callbacks + 1] = connection
+              input.callbacks[#input.callbacks + 1] = bindConnectionFire(connection)
             end
           end
         end
@@ -1752,9 +1756,10 @@ local function resolveSpamClick(a)
 end
 local function fireSpamClick(input, a)
   if input.method == "gui-signals" then
-    for _, connection in ipairs(input.callbacks) do
+    local callbacks = input.callbacks
+    for i = 1, #callbacks do
       if not running or spam.ability ~= a then return end
-      if type(connection) == "function" then connection() else connection:Fire() end
+      callbacks[i]()
     end
   elseif input.method == "virtual-input" then
     local button = input.button
@@ -1771,12 +1776,11 @@ local function sendSpamClick(a)
     return false, 0
   end
   local input = resolveSpamClick(a)
-  local previous = lastClientClick(a)
-  local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
-  local count = 1
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps
-  for _ = 1, count do
-    if not running or spam.ability ~= a then break end
+  local q = a.ClickInstances
+  local before = type(q) == "table" and #q or 0
+  local previous = before > 0 and q[before] or nil
+  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
+  if running and spam.ability == a then
     fireSpamClick(input, a)
   end
   local click = lastClientClick(a)
@@ -1786,7 +1790,8 @@ local function sendSpamClick(a)
     return false, 0
   end
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
-  local after = type(a.ClickInstances) == "table" and #a.ClickInstances or before + 1
+  q = a.ClickInstances
+  local after = type(q) == "table" and #q or before + 1
   return true, max(1, after - before)
 end
 
