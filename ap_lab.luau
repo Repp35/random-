@@ -1622,7 +1622,9 @@ local function spamPreflight(a, now, timeout)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if inside and action == "stop" then
+  if action == "wait" then
+    action = "stop"
+  elseif inside and action == "stop" then
     action, reason = "queue", "full-radius"
   end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
@@ -1826,44 +1828,34 @@ local function autoSpam(a, now)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
-  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, false, CONFIG.clashPlayerDistance, timeout * 1000
+  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
   local action, reason = spamPreflight(a, now, timeout)
   if action == "stop" then
     stopSpam(reason)
     return false
   end
-  if action == "wait" then
-    D.status, spam.nextAt = "clash aguardando estado valido", nil
-    cancel()
-    if spam.cooldownAt then
-      schedule(spam.cooldownAt + timeout)
-    end
-    return true
-  end
-  if typing() or not a:IsOwnerAlive() then
-    D.status, spam.nextAt = "spam pausado", nil
-    cancel()
-    return true
+  local focused = typing()
+  if focused or not a:IsOwnerAlive() then
+    stopSpam(focused and "typing" or "owner-dead")
+    return false
   end
   if not D.transportReady and not resolveTransport() then
-    D.status, spam.nextAt = "transporte de defesa indisponivel", nil
-    cancel()
-    return true
+    stopSpam("transport-unavailable")
+    return false
   end
   local limit = CONFIG.spamCps
   D.spamCps = limit
   D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
   if limit <= 0 then
-    spam.nextAt = nil
-    cancel()
-    return true
+    stopSpam("cps-disabled")
+    return false
   end
   local at, deadline = max(now, budgets.match.cadenceAt or now), spam.cooldownAt and spam.cooldownAt + timeout or INF
   if deadline <= now then
     deadline = INF
   end
   if at > now then
-    spam.nextAt, D.status = min(at, deadline), "spam aguardando limite do cliente"
+    spam.nextAt, D.status = min(at, deadline), "spam de clash local"
     schedule(spam.nextAt)
     return true
   end
@@ -1882,11 +1874,8 @@ local function autoSpam(a, now)
       S.transportErrors = S.transportErrors + 1
       report(admitted)
     end
-    spam.nextAt = clock() + (ok and 1 / limit or 0.1)
-    budgets.match.cadenceAt = spam.nextAt
-    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
-    schedule(spam.nextAt)
-    return true
+    stopSpam(ok and "client-rejected" or "transport-error")
+    return false
   end
   local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
   record(budgets.match, sentAt, false)
@@ -2055,6 +2044,7 @@ local function evaluate()
     local protected, untilAt = guard:blocked(now)
     active = f
     if protected then
+      if spam.ability then stopSpam("ability-protection") end
       D.spamming = false
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
@@ -2144,7 +2134,7 @@ wake = function()
   local ok, e = xpcall(evaluate, debug.traceback)
   busy = false
   if not ok then
-    cancel()
+    if spam.ability then stopSpam("runtime-error") else cancel() end
     report(e)
   end
   if pending then
