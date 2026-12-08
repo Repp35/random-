@@ -2,7 +2,7 @@
 
 -- tuning
 local CONFIG = {
-  spamClicksPerFrame = 2,
+  spamClicksPerFrame = 1,
   matchRetryGap = 0.01,
   trainGap = 0.03,
   matchAge = 0.5,
@@ -1875,7 +1875,7 @@ local function autoSpam(a, now)
     record(budgets.match, sentAt, false)
     S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
     D.spamFrameClicks = D.spamFrameClicks + 1
-    D.spamming, D.status = true, "spam de 2 clicks por frame"
+    D.spamming, D.status = true, "spam de 1 click por frame"
   end
   return true
 end
