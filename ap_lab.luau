@@ -3,6 +3,8 @@
 -- configuration
 local CONFIG = {
   clickCps = 90,
+  spamCps = 50,
+  spamMultiplier = 25,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1428,7 +1430,7 @@ local function stopSpam(reason)
   bind("spamCooldown", nil)
   spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
-  spam.partnerId, spam.targetId, spam.targetPlayer = nil, nil, nil
+  spam.partnerId, spam.targetId, spam.targetPlayer, spam.input = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
@@ -1705,6 +1707,88 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
+-- spam click engine
+local function resolveSpamClick(a)
+  local cached = spam.input
+  local now = clock()
+  if cached and now < cached.expires and (cached.method == "native-fallback" or cached.button and cached.button.Parent) then
+    return cached
+  end
+  local button = path(player.PlayerGui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  if not button and a.Interface then
+    button = a.Interface.MobileUIAbilityButton or a.Interface.UIAbilityButton
+  end
+  local input = { button = button, callbacks = {}, expires = now + 0.5, method = "native-fallback" }
+  if button and button:IsA("GuiButton") then
+    local connectionsFor = env.getconnections or getconnections
+    if type(connectionsFor) == "function" then
+      for _, name in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
+        local ok, list = pcall(connectionsFor, button[name])
+        if ok and type(list) == "table" then
+          for _, connection in ipairs(list) do
+            if type(connection.Fire) == "function" then
+              input.callbacks[#input.callbacks + 1] = connection
+            end
+          end
+        end
+      end
+    end
+    if #input.callbacks > 0 then
+      input.method = "gui-signals"
+    else
+      local ok, virtual = pcall(game.GetService, game, "VirtualInputManager")
+      if ok and virtual then
+        input.method, input.virtual = "virtual-input", virtual
+      end
+    end
+  end
+  spam.input = input
+  return input
+end
+local function fireSpamClick(input, a)
+  if input.method == "gui-signals" then
+    for _, connection in ipairs(input.callbacks) do
+      if not running or spam.ability ~= a then return end
+      connection:Fire()
+    end
+  elseif input.method == "virtual-input" then
+    local button = input.button
+    local position, size = button.AbsolutePosition, button.AbsoluteSize
+    local x, y = position.X + size.X * 0.5, position.Y + size.Y * 0.5
+    input.virtual:SendMouseButtonEvent(x, y, 0, true, game, 1)
+    input.virtual:SendMouseButtonEvent(x, y, 0, false, game, 1)
+  else
+    sendMatch(a)
+  end
+end
+local function sendSpamBurst(a)
+  local input = resolveSpamClick(a)
+  local previous = lastClientClick(a)
+  local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
+  local attempts = 0
+  D.spamInputMethod = input.method
+  for _ = 1, max(1, floor(CONFIG.spamMultiplier)) do
+    if not running or spam.ability ~= a then break end
+    local ok, problem = pcall(fireSpamClick, input, a)
+    if not ok then
+      spam.input = nil
+      report(problem)
+      break
+    end
+    attempts = attempts + 1
+  end
+  D.spamBurstAttempts, D.spamNominalCps = attempts, CONFIG.spamCps * CONFIG.spamMultiplier
+  local click = lastClientClick(a)
+  local admitted = click ~= nil and click ~= previous
+  if not admitted then
+    spam.input = { method = "native-fallback", expires = clock() + 0.25 }
+    return false, 0
+  end
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
+  local after = type(a.ClickInstances) == "table" and #a.ClickInstances or before + 1
+  return true, max(1, after - before)
+end
+
 -- auto spam
 local function autoSpam(a, now)
   if not a then
@@ -1767,7 +1851,8 @@ local function autoSpam(a, now)
     cancel()
     return true
   end
-  local limit = CONFIG.clickCps
+  local limit = CONFIG.spamCps
+  D.spamCps, D.spamMultiplier = limit, CONFIG.spamMultiplier
   D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
   if limit <= 0 then
     spam.nextAt = nil
@@ -1784,7 +1869,7 @@ local function autoSpam(a, now)
     return true
   end
   local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local ok, admitted = pcall(sendMatch, a)
+  local ok, admitted, clicks = pcall(sendSpamBurst, a)
   if not ok or not admitted then
     if shot then
       release(match, shot)
@@ -1793,7 +1878,7 @@ local function autoSpam(a, now)
       S.transportErrors = S.transportErrors + 1
       report(admitted)
     end
-    spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
+    spam.nextAt = clock() + (ok and 1 / limit or 0.1)
     budgets.match.cadenceAt = spam.nextAt
     D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
     schedule(spam.nextAt)
@@ -1802,7 +1887,7 @@ local function autoSpam(a, now)
   local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
   record(budgets.match, sentAt, false)
   budgets.match.cadenceAt = sentAt + 1 / limit
-  S.calls, S.spamCalls, D.spamming, D.status = S.calls + 1, S.spamCalls + 1, true, "spam de clash local"
+  S.calls, S.spamCalls, D.spamming, D.status = S.calls + clicks, S.spamCalls + clicks, true, "spam de clash local"
   local current = clock()
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
   spam.nextAt = min(max(current, budgets.match.cadenceAt), deadline > current and deadline or INF)
