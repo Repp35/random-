@@ -1725,8 +1725,8 @@ local function connectionCallback(connection) return connection.Function end
 local function bindConnectionFire(connection)
   return function() connection:Fire() end
 end
-local function resolveSpamClick(a, state)
-  local cached = state.input
+local function resolveSpamClick(a)
+  local cached = spam.input
   local now = clock()
   if cached and now < cached.expires and (cached.method == "native-fallback" or cached.button and cached.button.Parent) then
     return cached
@@ -1762,14 +1762,14 @@ local function resolveSpamClick(a, state)
       end
     end
   end
-  state.input = input
+  spam.input = input
   return input
 end
-local function fireSpamClick(input, a, state)
+local function fireSpamClick(input, a)
   if input.method == "gui-signals" then
     local callbacks = input.callbacks
     for i = 1, #callbacks do
-      if not running or state.ability ~= a then return end
+      if not running or spam.ability ~= a then return end
       callbacks[i]()
     end
   elseif input.method == "virtual-input" then
@@ -1782,127 +1782,28 @@ local function fireSpamClick(input, a, state)
     sendMatch(a)
   end
 end
-local function sendSpamClick(a, state)
-  state = state or spam
-  if not running or state.ability ~= a then
+local function sendSpamClick(a)
+  if not running or spam.ability ~= a then
     return false, 0
   end
-  local input = resolveSpamClick(a, state)
+  local input = resolveSpamClick(a)
   local q = a.ClickInstances
   local before = type(q) == "table" and #q or 0
   local previous = before > 0 and q[before] or nil
   D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
-  if running and state.ability == a then
-    fireSpamClick(input, a, state)
+  if running and spam.ability == a then
+    fireSpamClick(input, a)
   end
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
   if not admitted then
-    state.input = { method = "native-fallback", expires = clock() + 0.25 }
+    spam.input = { method = "native-fallback", expires = clock() + 0.25 }
     return false, 0
   end
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
   q = a.ClickInstances
   local after = type(q) == "table" and #q or before + 1
   return true, max(1, after - before)
-end
-
--- manual spam UI
-do
-  local ok, err = pcall(function()
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "AutoParryLabManualSpam"
-    gui.ResetOnSpawn = false
-    gui.DisplayOrder = 10000
-    gui.Enabled = true
-    gui.IgnoreGuiInset = true
-    local button = Instance.new("TextButton")
-    button.Name = "Toggle"
-    button.AnchorPoint = Vector2.new(1, 0.5)
-    button.Position = UDim2.new(1, -24, 0.35, 0)
-    button.Visible = true
-    button.Active = true
-    button.ZIndex = 10
-    button.Size = UDim2.fromOffset(158, 46)
-    button.BackgroundColor3 = Color3.fromRGB(40, 43, 52)
-    button.BorderSizePixel = 0
-    button.TextColor3 = Color3.fromRGB(245, 245, 245)
-    button.Font = Enum.Font.GothamBold
-    button.TextSize = 14
-    button.Text = "MANUAL SPAM: OFF"
-    button.Parent = gui
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 9)
-    corner.Parent = button
-    local parent = assert(player:WaitForChild("PlayerGui", 10), "PlayerGui indisponivel")
-    local previous = parent:FindFirstChild(gui.Name)
-    if previous then previous:Destroy() end
-    gui.Parent = parent
-    D.manualSpamUI = "ready"
-
-    local enabled, elapsed, sending = false, 0, false
-    local manual = {}
-    local function setEnabled(value)
-      if value and clock() < (D.spamRearmAt or 0) then return end
-      if enabled and not value then
-        D.spamRearmAt = clock() + 0.1
-      end
-      enabled, elapsed = value, 0
-      table.clear(manual)
-      button.Text = value and "MANUAL SPAM: ON" or "MANUAL SPAM: OFF"
-      button.BackgroundColor3 = value and Color3.fromRGB(30, 125, 84) or Color3.fromRGB(40, 43, 52)
-    end
-    track(button.Activated:Connect(function()
-      setEnabled(not enabled)
-    end))
-    track(Run.Heartbeat:Connect(function(dt)
-      if not running or not enabled or sending then return end
-      if clock() < (D.spamRearmAt or 0) then return end
-      if mode ~= "match" or spam.ability or not ball or not ball.Parent or CONFIG.spamCps <= 0 then
-        elapsed = 0
-        table.clear(manual)
-        return
-      end
-      local a = ability()
-      if not a or not a:IsOwnerAlive() or guard:blocked(clock()) then
-        elapsed = 0
-        table.clear(manual)
-        return
-      end
-      if manual.ability ~= a then
-        table.clear(manual)
-        manual.ability = a
-      end
-      elapsed = min(elapsed + dt, 0.1)
-      local count = floor(elapsed * CONFIG.spamCps)
-      if count <= 0 then return end
-      elapsed = elapsed - count / CONFIG.spamCps
-      sending = true
-      for _ = 1, count do
-        if not running or not enabled or spam.ability or manual.ability ~= a then break end
-        local ok, admitted, clicks = pcall(sendSpamClick, a, manual)
-        if not ok then
-          report(admitted)
-          setEnabled(false)
-          break
-        elseif admitted then
-          S.calls, S.manualCalls = S.calls + clicks, S.manualCalls + clicks
-        end
-      end
-      sending = false
-    end))
-    local originalStop = stop
-    stop = function()
-      enabled = false
-      table.clear(manual)
-      gui:Destroy()
-      originalStop()
-    end
-  end)
-  if not ok then
-    D.manualSpamUI = tostring(err)
-    warn("[Auto Parry] Manual Spam UI: " .. tostring(err))
-  end
 end
 
 -- auto spam
