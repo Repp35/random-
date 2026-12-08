@@ -1620,22 +1620,38 @@ local function spamPreflight(a, now, timeout)
     and not (s.possessed and not s.grace)
     and (s.speed > 0 or s.grace)
     and not (ballData and ballData:GetAttribute("Frozen") == true)
-  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
-  if valid and usable and incoming and cooldown <= 0 then
-    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
-  end
-  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if inside and reason == "snapshot-gap" and usable then
-    action, reason = "queue", "full-radius"
-  elseif action == "wait" then
-    action = "stop"
-    if reason == "snapshot-gap" and not usable then
-      reason = "ball-unavailable"
+  -- Anti-miss: proximity does not authorize a new or queued server window.
+  local cooldown = localCooldown(a, now)
+  local action, reason, impact, lead = "stop", nil, nil, nil
+  local pending = (finite(a.PendingPredictUntil) and a.PendingPredictUntil > now)
+    or (finite(a.PredictedResetUntil) and a.PredictedResetUntil > now)
+    or (match.spent and match.shot and not match.shot.confirmed)
+  if not usable then
+    reason = "ball-unavailable"
+  elseif not valid then
+    reason = "anti-miss-unverified"
+  elseif not incoming then
+    reason = "anti-miss-target"
+  elseif cooldown > 0 or pending then
+    -- The server may reuse a queued press after a successful parry.
+    reason = "anti-miss-pending"
+  else
+    local w = window(s.speed, s.training)
+    local margin = max(frame * 2, 0.025) + max(0, jitter) * 2
+    lead = max(0, w + max(0, ping) - margin)
+    if w <= margin then
+      reason = "anti-miss-window"
+    else
+      impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
+      if impact ~= nil and impact <= lead then
+        action, reason = "press", "anti-miss-valid"
+      else
+        reason = "anti-miss-window"
+      end
     end
-  elseif inside and action == "stop" and reason == "unsafe-new-window" then
-    action, reason = "queue", "full-radius"
   end
+  D.spamGateWindowMs = lead and lead * 1000 or nil
+  D.spamGateCooldownMs = cooldown * 1000
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
 end
