@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.9-frame-spam-optimized", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "8.0-ability-event-parry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1488,7 +1488,10 @@ local function localClash(now)
 end
 
 -- match transport
--- The replacement retains native prediction, cooldown, feedback and SendPress.
+-- The replacement retains local prediction, cooldown and feedback.
+-- AbilityBase.SendEvent routes (ability.ID, event) through this generated remote;
+-- DeflectAbility.OnServerCreate registers event 1 for OnServerReceiveDeflect.
+local parryEvent
 -- The two native CPS admission checks are absent, including their fake-press penalty.
 local ClickInstance = {}
 ClickInstance.__index = ClickInstance
@@ -1501,6 +1504,10 @@ end
 local function deflectInput(a, predictLocal)
   local chat = child(Chat, "ChatInputBarConfiguration")
   if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
+    return false
+  end
+  if not remote(parryEvent) or a.ID ~= 1 then
+    D.lastPressResult = "ability-event-unavailable"
     return false
   end
   local now = clock()
@@ -1536,7 +1543,7 @@ local function deflectInput(a, predictLocal)
     local remaining = a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0
     M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
   end
-  a:SendPress(1)
+  parryEvent:FireServer(a.ID, 1)
   return true
 end
 local function uncappedDeflect(a)
@@ -1548,7 +1555,10 @@ local function lastClientClick(a)
 end
 local function resolveTransport()
   local a = ability()
-  local ready = a ~= nil and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
+  if not remote(parryEvent) then
+    parryEvent = path(RS, "TS/GeneratedNetworkRemotes/RE_" .. tostring(5.520474058077904e76))
+  end
+  local ready = a ~= nil and a.ID == 1 and remote(parryEvent) and M.ballFeel and M.animation and M.bindables and M.deflect
   if ready then
     local object = type(M.deflect.DeflectAbility) == "table" and M.deflect.DeflectAbility or a
     if not deflectHooks[object] then
@@ -1556,7 +1566,8 @@ local function resolveTransport()
       object.Deflect = uncappedDeflect
     end
   end
-  D.matchTransport = "Deflect-local-uncapped/SendPress"
+  D.matchTransport = "AbilityEvent:Deflect(1,1)"
+  D.matchRemote = parryEvent and parryEvent:GetFullName() or nil
   D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
   D.transportReady = D.localClickLimitRemoved
   D.requestedCps, D.localCpsCap = nil, nil
