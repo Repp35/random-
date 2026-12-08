@@ -2,8 +2,8 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 150,
-  matchGap = 1 / 150,
+  spamClicksPerFrame = 10,
+  matchRetryGap = 0.01,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.8-local-uncapped-150cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.9-frame-spam-optimized", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -549,6 +549,8 @@ local S = {
   duplicatePackets = 0,
   calls = 0,
   spamCalls = 0,
+  spamBatches = 0,
+  localPredictions = 0,
   spamStops = 0,
   manualCalls = 0,
   confirmations = 0,
@@ -579,6 +581,7 @@ local T = {
   WindowFast = 0.2,
 }
 local ping, jitter, frame = 0, 0, 1 / 60
+local frameId, spamFrame = 0, -1
 local lastPing, lastMaintenance, nextLoad = -INF, -INF, 0
 local loading = false
 local lockout, trainPending = 0, 0
@@ -1495,7 +1498,7 @@ end
 function ClickInstance:IsExpired()
   return self.Time <= 0
 end
-local function uncappedDeflect(a)
+local function deflectInput(a, predictLocal)
   local chat = child(Chat, "ChatInputBarConfiguration")
   if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
     return false
@@ -1505,7 +1508,8 @@ local function uncappedDeflect(a)
   -- Keep click history for the native tick and pressure detector; it never gates input.
   a.ClickInstances = a.ClickInstances or {}
   table.insert(a.ClickInstances, setmetatable({ Time = 1 }, ClickInstance))
-  if a:IsAvailable(true) then
+  if predictLocal and a:IsAvailable(true) then
+    S.localPredictions = S.localPredictions + 1
     a:SetCooldown(a:GetBlockCooldown(), true)
     M.animation:SendStatus("BlockStatus", 1)
     local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
@@ -1535,20 +1539,12 @@ local function uncappedDeflect(a)
   a:SendPress(1)
   return true
 end
-local function clientLimit()
-  return CONFIG.clickCps
+local function uncappedDeflect(a)
+  return deflectInput(a, true)
 end
 local function lastClientClick(a)
   local clicks = a and a.ClickInstances
   return type(clicks) == "table" and clicks[#clicks] or nil
-end
-local function clientReadyAt(a, now, limit)
-  -- CPS_LIMIT, ClickInstances and LastDeflectCallAt no longer restrict admission.
-  return max(now, budgets.match.cadenceAt or now)
-end
-local function advanceMatchCadence(at, limit)
-  -- Advance the existing clock so frame-sized batches average 150 CPS at 60 FPS too.
-  budgets.match.cadenceAt = (budgets.match.cadenceAt or at) + 1 / limit
 end
 local function resolveTransport()
   local a = ability()
@@ -1563,13 +1559,14 @@ local function resolveTransport()
   D.matchTransport = "Deflect-local-uncapped/SendPress"
   D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
   D.transportReady = D.localClickLimitRemoved
-  D.requestedCps, D.localCpsCap = CONFIG.clickCps, nil
+  D.requestedCps, D.localCpsCap = nil, nil
+  D.spamClicksPerFrame = CONFIG.spamClicksPerFrame
   D.clientCpsLimit = workspace:GetAttribute("CPS_LIMIT") -- informational only
   return D.transportReady
 end
-local function sendMatch(a)
+local function sendMatch(a, queued)
   a = a or ability()
-  if not a or not resolveTransport() then
+  if not a or (a.Deflect ~= uncappedDeflect and not resolveTransport()) then
     error("Habilidade de defesa sem limite local indisponivel", 0)
   end
   local now = clock()
@@ -1577,7 +1574,7 @@ local function sendMatch(a)
     D.lastPressResult = "defense-paused"
     return false
   end
-  local accepted = a:Deflect() == true
+  local accepted = deflectInput(a, not queued) == true
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
   D.lastPressResult = accepted and "client-accepted" or "client-rejected"
   return accepted
@@ -1588,7 +1585,6 @@ local function resetSpam()
   clash:forget()
   bind("spamCooldown", nil)
   spam.ability, spam.cooldownAt, spam.blocked, spam.stopStamp = nil, nil, false, nil
-  budgets.match.cadenceAt = nil
   spam.nextAt, spam.ui, spam.uiActive, spam.uiDirty = nil, nil, nil, false
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
   spam.partnerId = nil
@@ -1632,7 +1628,7 @@ local function readCooldownUI(a, now)
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), function()
       if running and spam.ability == a and spam.ui == node then
         observeCooldown(node, clock(), a)
-        wake()
+        if not busy then queueWake() end
       end
     end)
   end
@@ -1647,29 +1643,17 @@ local function bindDeflectCooldown(a)
     local result = table.pack(original(object, ...))
     if running and spam.ability == object then
       observeCooldown(spam.ui, clock(), object)
-      wake()
+      if not busy then queueWake() end
     end
     return table.unpack(result, 1, result.n)
   end
   local hook = { method = "SetCooldown", original = original, wrapper = wrapper }
   guard.hooks[a] = hook
   a.SetCooldown = wrapper
-  if type(a.OnClientTick) == "function" then
-    hook.tickOriginal = a.OnClientTick
-    hook.tickWrapper = function(object, ...)
-      local result = table.pack(hook.tickOriginal(object, ...))
-      if running and spam.ability == object then
-        observeCooldown(spam.ui, clock(), object)
-        wake()
-      end
-      return table.unpack(result, 1, result.n)
-    end
-    a.OnClientTick = hook.tickWrapper
-  end
 end
+
 local function stopSpam(reason)
   local at = spam.cooldownAt
-  budgets.match.cadenceAt = nil
   clash:forget()
   bind("spamCooldown", nil)
   spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
@@ -1766,10 +1750,15 @@ local function pressureEntry(a, now)
   local partner = clash.by == uid and clash.target or clash.by
   return { reason = reason, partner = finite(partner) and partner ~= uid and partner ~= 0 and partner or nil }
 end
-local function autoSpamStep(a, now)
+local function autoSpam(a, now)
   if not a then
     resetSpam()
     return false
+  end
+  -- Events may wake evaluation repeatedly in the same rendered frame.
+  -- Only Heartbeat advances this token; ten presses cannot become twenty.
+  if spam.ability == a and spamFrame == frameId then
+    return true
   end
   readClash(now)
   local speed = M.rep.syncData and M.rep.syncData.Speed
@@ -1812,7 +1801,6 @@ local function autoSpamStep(a, now)
     return false
   elseif action == "wait" then
     D.spamming, D.status = false, "clash aguardando estado valido"
-    budgets.match.cadenceAt = nil
     spam.nextAt = nil
     cancel()
     if spam.cooldownAt then
@@ -1822,85 +1810,61 @@ local function autoSpamStep(a, now)
   end
   local chat = child(Chat, "ChatInputBarConfiguration")
   if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
-    budgets.match.cadenceAt = nil
     spam.nextAt = nil
     D.status = "spam pausado"
     cancel()
     return true
   end
   if not D.transportReady and not resolveTransport() then
-    budgets.match.cadenceAt = nil
     spam.nextAt = nil
     D.status = "transporte de defesa indisponivel"
     cancel()
     return true
   end
-  local limit = clientLimit()
-  D.requestedCps, D.targetCps = limit, limit
-  if limit == 0 then
-    budgets.match.cadenceAt = nil
-    spam.nextAt = nil
-    cancel()
-    return true
-  end
-  local at = clientReadyAt(a, now, limit)
-  local deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
-  if deadline <= now then
-    deadline = INF
-  end
-  if at > now then
-    spam.nextAt = min(at, deadline)
-    D.status = "spam aguardando cadencia de 150 CPS"
-    schedule(spam.nextAt)
-    return true
-  end
-  local shot
-  if match.red == true and not match.spent then
-    shot = guard:reserve(now, server())
-  end
-  local ok, accepted = pcall(sendMatch, a)
-  if not ok or not accepted then
-    if shot then
-      release(match, shot)
+  cancel() -- No per-click timers; Heartbeat schedules the next batch.
+  spamFrame = frameId
+  D.spamFrameClicks = 0
+  S.spamBatches = S.spamBatches + 1
+  local sample, epoch = match.sample, match.epoch
+  for i = 1, CONFIG.spamClicksPerFrame do
+    now = clock()
+    if spam.ability ~= a then break end
+    local held = (finite(a.Cooldown) and a.Cooldown > 0)
+      or (finite(a.PendingPredictUntil) and a.PendingPredictUntil > now)
+      or (finite(a.PredictedResetUntil) and a.PredictedResetUntil > now)
+    -- Reuse prediction only while the current window and snapshot still apply.
+    local queued = i > 1 and held and sample == match.sample and epoch == match.epoch and not clash.dirty
+    if i > 1 and not queued then
+      action, reason = spamPreflight(a, now, timeout)
+      if action == "stop" then
+        stopSpam(reason)
+        return false
+      elseif action == "wait" then
+        D.spamming, D.status = false, "clash aguardando estado valido"
+        return true
+      end
+      sample, epoch = match.sample, match.epoch
     end
-    if not ok then
-      S.transportErrors = S.transportErrors + 1
-      report(accepted)
+    local shot
+    if match.red == true and not match.spent then
+      shot = guard:reserve(now, server())
     end
-    budgets.match.cadenceAt = nil
-    spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
-    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
-    schedule(spam.nextAt)
-    return true
-  end
-  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  record(budgets.match, sentAt, false)
-  advanceMatchCadence(sentAt, limit)
-  S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
-  D.spamming, D.status = true, "spam de clash local"
-  local current = clock()
-  deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(clientReadyAt(a, current, limit), deadline > current and deadline or INF)
-  schedule(spam.nextAt)
-  return true
-end
-
--- A frame can owe two or three clicks at 60 FPS. Each click rechecks preflight;
--- a pause, failed send or stop immediately ends the batch.
-local function autoSpam(a, now)
-  local cadence = budgets.match.cadenceAt
-  if cadence and now - cadence > 0.1 then
-    budgets.match.cadenceAt = now
-  end
-  for _ = 1, math.ceil(CONFIG.clickCps * 0.1) do
-    local calls = S.spamCalls
-    local handled = autoSpamStep(a, clock())
-    if not handled then
-      return false
-    end
-    if S.spamCalls == calls or not spam.nextAt or spam.nextAt > clock() then
+    local ok, accepted = pcall(sendMatch, a, queued)
+    if not ok or not accepted then
+      if shot then release(match, shot) end
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(accepted)
+      end
+      D.spamming = false
+      D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
       return true
     end
+    local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or now
+    record(budgets.match, sentAt, false)
+    S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
+    D.spamFrameClicks = D.spamFrameClicks + 1
+    D.spamming, D.status = true, "spam de 10 clicks por frame"
   end
   return true
 end
@@ -1917,10 +1881,10 @@ local function dispatch(f, a)
   local now = clock()
   local training = mode == "training"
   local b = budgets[mode]
-  local gap = training and CONFIG.trainGap or CONFIG.matchGap
+  local gap = training and CONFIG.trainGap or CONFIG.matchRetryGap
   local limit = workspace:GetAttribute("CPS_LIMIT")
-  limit = training and max(0, floor(finite(limit) and limit or T.DefaultCpsLimit)) or clientLimit()
-  if limit == 0 then
+  limit = training and max(0, floor(finite(limit) and limit or T.DefaultCpsLimit)) or nil
+  if training and limit == 0 then
     return
   end
   local at = now
@@ -1934,7 +1898,6 @@ local function dispatch(f, a)
     if match ~= f or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
       return
     end
-    at = max(at, clientReadyAt(a, now, limit))
   end
   if at > now then
     schedule(at)
@@ -1960,9 +1923,6 @@ local function dispatch(f, a)
   if ok then
     local sentAt = training and now or (finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or now)
     record(b, sentAt, false)
-    if not training then
-      advanceMatchCadence(sentAt, limit)
-    end
   end
   if not ok then
     release(f, shot)
@@ -2018,7 +1978,6 @@ local function evaluate()
       if accepted and t >= budgets.match.last and now - t <= 1 then
         S.manualCalls = S.manualCalls + 1
         record(budgets.match, t, true)
-        advanceMatchCadence(t, clientLimit())
         if red and not f.spent and f.sample and f.sample.targetId == uid then
           guard:reserve(t, server() - max(0, now - t))
         end
@@ -2243,7 +2202,8 @@ statsFunction = function(includeTrace)
   out.matchTargetSource, out.matchStateSource = D.matchTargetSource, D.matchStateSource
   out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
   out.fastTransportReady = D.transportReady == true
-  out.requestedCps, out.matchTransport = clientLimit(), D.matchTransport
+  out.spamClicksPerFrame, out.matchTransport = CONFIG.spamClicksPerFrame, D.matchTransport
+  out.lastSpamFrameClicks = D.spamFrameClicks
   out.localClickLimitRemoved = D.localClickLimitRemoved
   out.spamTargetReach, out.clashRecent, out.clashTargetAge = D.spamTargetReach, CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
@@ -2266,7 +2226,6 @@ local function resetMatch()
   clash.opponentId, clash.opponent, clash.character, clash.root = nil, nil, nil, nil
   match = feed()
   lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = nil, nil, nil, nil, nil
-  budgets.match.cadenceAt = nil
   lastEval = -INF
   cancel()
 end
@@ -2306,6 +2265,7 @@ for _, k in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(k):Connect(invalidateClash))
 end
 track(Run.Heartbeat:Connect(function(dt)
+  frameId = frameId + 1
   frame = frame * 0.8 + clamp(dt, 0.001, 0.1) * 0.2
   local ok, e = pcall(maintenance)
   if not ok then
