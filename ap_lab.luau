@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.0-server-pressure", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.1-window-exit", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1527,7 +1527,7 @@ local function resetSpam()
   spam.ability, spam.cooldownAt, spam.blocked, spam.stopStamp = nil, nil, false, nil
   spam.nextAt, spam.ui, spam.uiActive, spam.uiDirty = nil, nil, nil, false
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
-  spam.partnerId = nil
+  spam.partnerId, spam.contact, spam.pairUntil, spam.pairPartner = nil, nil, nil, nil
   spam.nextTargetResolve = 0
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach = nil, nil, nil
@@ -1602,30 +1602,112 @@ local function spamRange(a, now)
   D.spamDistanceSq = distance2
   return distance2 <= r * r + 0.000001, r
 end
-local function farSpamTarget(now, reach)
-  local id = clash.ballTarget
-  if not finite(id) or id == uid or id == 0 or id == spam.partnerId then
-    return false
+local function spamContinuation(a, now)
+  local target = workspace:GetAttribute("GameBallTarget")
+  local s = match.sample
+  local stamp = server()
+  local fresh = s and stamp - s.serverTime >= -0.02 and stamp - s.serverTime <= ageLimit("match")
+    and now - s.receivedAt <= max(0.12, min(frame * 3, 0.3)) and s.targetId == target
+  local ballData = child(workspace, "BallData")
+  if not finite(target) or target == 0 or not root then
+    return "no-live-target"
   end
-  if id ~= spam.targetId then
-    spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = id, nil, nil, nil
-    spam.nextTargetResolve = 0
+  if (ballData and ballData:GetAttribute("Frozen") == true) or (fresh and s.locked) then
+    return "ball-stopped"
   end
-  if not spam.targetPlayer and now >= (spam.nextTargetResolve or 0) then
-    spam.targetPlayer = Players:GetPlayerByUserId(id) or (M.practice and M.practice.Find(id))
-    spam.nextTargetResolve = now + 0.1
+  local incoming = target == uid
+  if incoming and s and s.serverTime <= (match.departureFloor or -INF) then
+    fresh = false
   end
-  local who = spam.targetPlayer
+  if incoming and fresh and s.grace then
+    return nil, true -- A server-confirmed last chance still needs inputs.
+  end
+  local ownRange = range()
+  local ownVelocity = root.AssemblyLinearVelocity
+  ownVelocity = vector(ownVelocity) and ownVelocity or ZERO
+  local horizon = fresh and ping + window(s) or nil
+  local fit
+  if incoming and fresh and horizon <= 1 then
+    fit = predict(match, stamp - s.serverTime, root.Position, ownVelocity, ownRange, horizon, H) ~= nil
+  end
+  local id = target
+  if incoming then
+    id = finite(clash.by) and clash.by ~= uid and clash.by ~= 0 and clash.target == uid and clash.by or spam.partnerId
+  end
+  if not finite(id) or id == uid or id == 0 then
+    if incoming and fit then
+      return nil, true
+    end
+    return "opponent-unavailable"
+  end
+  local c = spam.contact
+  if not c or c.id ~= id then
+    c = { id = id }
+    spam.contact = c
+  end
+  c.player = c.player or Players:GetPlayerByUserId(id) or (M.practice and M.practice.Find(id))
+  local who = c.player
   local char = who and who.Character
-  if char ~= spam.targetCharacter or not spam.targetRoot or not spam.targetRoot.Parent then
-    spam.targetCharacter, spam.targetRoot = char, child(char, "HumanoidRootPart")
+  local other = child(char, "HumanoidRootPart")
+  local hum = char and char:FindFirstChildOfClass("Humanoid")
+  local lives = who and who:GetAttribute("Lives")
+  if not other or (hum and hum.Health <= 0) or (finite(lives) and lives <= 0) then
+    if incoming and fit then
+      return nil, true
+    end
+    return "opponent-unavailable"
   end
-  if not root or not spam.targetRoot then
-    return false
+  local otherRange = who:GetAttribute("DeflectRange")
+  otherRange = finite(otherRange) and clamp(otherRange, CONFIG.radius, CONFIG.maxRadius) or CONFIG.radius
+  if otherRange > CONFIG.radius and M.deflect and M.deflect.IsCloseRally(who, otherRange) then
+    otherRange = CONFIG.radius
   end
-  D.spamTargetReach = reach
-  local delta = spam.targetRoot.Position - root.Position
-  return delta:Dot(delta) > reach * reach + 0.000001
+  local otherVelocity = other.AssemblyLinearVelocity
+  otherVelocity = vector(otherVelocity) and otherVelocity or ZERO
+  local relative = otherVelocity - ownVelocity
+  local delta = other.Position - root.Position
+  local distance = delta.Magnitude
+  -- Use both real ranges plus the native close-rally/body allowance.
+  -- A bounded one-frame band prevents small position jitter from ending a clash.
+  local reach = max(20, ownRange + otherRange + H.kill)
+  local margin = clamp(relative.Magnitude * min(frame, 0.05), 0.5, 2)
+  local contact = distance <= reach + margin
+  local outward = distance > 0.01 and relative:Dot(delta / distance) or 0
+  if c.distance and now > c.at + 0.001 and now - c.at <= 0.2 and distance - c.distance > margin then
+    outward = max(outward, (distance - c.distance) / (now - c.at))
+  end
+  if not c.distance or abs(distance - c.distance) > margin or now - c.at > 0.2 then
+    c.distance, c.at = distance, now
+  end
+  D.spamPeerDistance, D.spamPeerReach = distance, reach + margin
+  if not incoming and fresh and horizon <= 1 then
+    -- If it cannot even reach the other player's parry range in time,
+    -- it cannot return to ours within this new click's window either.
+    fit = predict(match, stamp - s.serverTime, other.Position, otherVelocity, otherRange, horizon, H) ~= nil
+  end
+  if fresh and fit == false and localCooldown(a, now) <= 0 then
+    return "outside-click-window"
+  end
+  if contact then
+    spam.partnerId = id
+    return nil, true
+  end
+  if incoming and fit then
+    return nil, false
+  end
+  local entry = clash.entry
+  local paired = (spam.pairPartner == id and now <= (spam.pairUntil or -INF))
+    or (entry and entry.partner == id and now - entry.at <= entry.lifetime)
+  -- Preserve a real fast exchange beyond touching ranges, but cut an
+  -- outward separation immediately instead of exempting the old partner.
+  if paired and outward <= 1 and distance <= max(35, reach) + margin then -- Native IsInClash uses 35.
+    spam.partnerId = id
+    return nil, true
+  end
+  if not fresh then
+    return "await-ball-state", false, true -- Hold the mode; do not click on uncertain data.
+  end
+  return "players-separated"
 end
 local function stopSpam(reason)
   local at = spam.cooldownAt
@@ -1633,10 +1715,11 @@ local function stopSpam(reason)
   bind("spamCooldown", nil)
   spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
   spam.ability, spam.blocked, spam.nextAt, spam.ui, spam.uiDirty = nil, true, nil, nil, false
+  spam.contact, spam.pairUntil, spam.pairPartner = nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
   D.spamCooldownMs = at and (clock() - at) * 1000 or 0
-  D.status = reason == "ui-cooldown" and "spam encerrado por cooldown da UI" or "spam encerrado por alvo distante"
+  D.status = "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
 end
@@ -1711,6 +1794,8 @@ local function autoSpam(a, now)
     resetSpam()
     spam.ability = a
     spam.partnerId = partnerId
+    spam.pairPartner = partnerId
+    spam.pairUntil = now + min(CONFIG.clashRecent, max(0.2, ping * 2 + frame * 2 + jitter * 2))
     D.clashDetector = demand and ("pressure:" .. demand.reason) or "confirmed-reciprocal-contact"
     if demand then
       log("spam-pressure", demand.reason)
@@ -1721,8 +1806,15 @@ local function autoSpam(a, now)
   local weight = clamp((speed - lo) / max(1, hi - lo), 0, 1)
   local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
   D.spamTimeoutMs = timeout * 1000
-  if farSpamTarget(now, reach) then
-    stopSpam("target-outside-radius-window")
+  local exitReason, continuous, hold = spamContinuation(a, now)
+  if exitReason then
+    if hold then
+      D.spamming, D.status = false, "aguardando estado da bola"
+      cancel()
+      schedule(now + max(CONFIG.matchGap, min(frame, 0.03)))
+      return true
+    end
+    stopSpam(exitReason)
     return false
   end
   if readCooldownUI(a, now) == nil then
@@ -1732,7 +1824,7 @@ local function autoSpam(a, now)
     return false
   end
   local inside, radius = spamRange(a, now)
-  if inside == false then
+  if inside == false and not continuous then
     if spam.cooldownAt and now - spam.cooldownAt >= timeout then
       stopSpam("ui-cooldown")
       return false
@@ -1932,6 +2024,9 @@ local function evaluate()
         log("match-rearm", "cooldown encerrado")
       end
       if blocked then
+        if spam.ability then
+          stopSpam("miss-lockout")
+        end
         local fierce = M.client.Abilities[19]
         local chat = child(Chat, "ChatInputBarConfiguration")
         if red and f.sample and f.sample.targetId == uid and not f.sample.locked
