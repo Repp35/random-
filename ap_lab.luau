@@ -3,7 +3,7 @@
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 30,
+  spamCps = 50,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
