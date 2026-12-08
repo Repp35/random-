@@ -5,7 +5,7 @@ local CONFIG = {
   clickCps = 90,
   spamCps = 50,
   spamMultiplier = 1,
-  spamWorkers = 1,
+  spamWorkers = 5,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1393,8 +1393,11 @@ local function observeCooldown()
 end
 local function cooldownChanged()
   if running and spam.ability then
+    local active, at = spam.uiActive, spam.cooldownAt
     observeCooldown()
-    queueWake()
+    if active ~= spam.uiActive or at ~= spam.cooldownAt then
+      queueWake()
+    end
   end
 end
 local cooldownHooks, abilityHooks = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
@@ -1777,10 +1780,14 @@ local function sendSpamClick(a)
   local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
   local count = max(1, floor(CONFIG.spamMultiplier)) * max(1, floor(CONFIG.spamWorkers))
   D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps * count
+  D.spamInputCallbacks = input.callbacks and #input.callbacks or 0
+  local batchStart = clock()
   for _ = 1, count do
     if not running or spam.ability ~= a then break end
     fireSpamClick(input, a)
   end
+  D.spamBatchMs = (clock() - batchStart) * 1000
+  D.spamBatchPeakMs = max(D.spamBatchPeakMs or 0, D.spamBatchMs)
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
   if not admitted then
@@ -2136,7 +2143,12 @@ wake = function()
     return
   end
   busy = true
+  local started = spam.ability and clock()
   local ok, e = xpcall(evaluate, debug.traceback)
+  if started then
+    D.spamEvalMs = (clock() - started) * 1000
+    D.spamEvalPeakMs = max(D.spamEvalPeakMs or 0, D.spamEvalMs)
+  end
   busy = false
   if not ok then
     if spam.ability then stopSpam("runtime-error") else cancel() end
