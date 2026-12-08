@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.2-ball-only-exit", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.5-window-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1361,7 +1361,6 @@ local function readClash(now)
 end
 local function localClash(now)
   readClash(now)
-  local reciprocal = clash.entry ~= nil
   local entry = clash.entry or clash.lastHit
   if not entry or now - entry.at > entry.lifetime or not finite(clash.stamp)
     or clash.stamp <= (clash.entryFloor or -INF) then
@@ -1369,6 +1368,23 @@ local function localClash(now)
   end
   local age = now - clash.parryClock
   if age < -0.02 or age > entry.lifetime + ping or clash.ballTarget ~= clash.target then
+    return false
+  end
+  local s, a = match.sample, ability()
+  local stamp = server()
+  if clash.by == uid or clash.target ~= uid or clash.ballTarget ~= uid or not s or s.targetId ~= uid
+    or s.locked or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)
+    or s.serverTime < clash.stamp or stamp - s.serverTime < -0.02
+    or stamp - s.serverTime > ageLimit("match") or now - s.receivedAt > max(0.12, min(frame * 3, 0.3))
+    or not a or not finite(a.LastDeflectCallAt) then
+    return false
+  end
+  -- Join a real defense the AP has already opened for THIS return. A nearby
+  -- player or an outgoing ball must never start a speculative first window.
+  local pressStamp = stamp - max(0, now - a.LastDeflectCallAt)
+  local pending = finite(a.PendingPredictUntil) and a.PendingPredictUntil > now
+  local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil > now
+  if pressStamp < clash.stamp or not (pending or predicted) then
     return false
   end
   local id = clash.by
@@ -1408,31 +1424,14 @@ local function localClash(now)
   if delta:Dot(delta) > reach * reach then
     return false
   end
-  local pos = ball and ball.Parent and ball.Transparency < 1 and ball.Position or M.rep.lastRenderPosition
-  local s = match.sample
-  if not vector(pos) and s and now - s.receivedAt <= 0.12 then
-    pos = s.position
-  end
-  if not vector(pos) then
-    return false
-  end
-  if not reciprocal then
-    -- Do not wait for a second hit when a confirmed first return is already
-    -- in our real parry range. An existing AP window already covers that leg.
-    local a = ability()
-    local offset = pos - root.Position
-    if clash.target ~= uid or match.spent or offset:Dot(offset) > ownRange * ownRange
-      or not a or localCooldown(a, now) > 0 or (finite(a.PendingPredictUntil) and a.PendingPredictUntil > now) then
-      return false
-    end
-  end
-  local segment = other.Position - root.Position
-  local length2 = segment:Dot(segment)
-  local t = length2 > 0.000001 and clamp((pos - root.Position):Dot(segment) / length2, 0, 1) or 0
-  local offset = pos - (root.Position + segment * t)
-  local corridor = max(ownRange, otherRange)
+  -- Use the server snapshot and its actual curved path, not a locally
+  -- predicted ball image that may already have been moved beside us.
+  local velocity = root.AssemblyLinearVelocity
+  velocity = vector(velocity) and velocity or ZERO
+  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
+  local hit = predict(match, stamp - s.serverTime, root.Position, velocity, ownRange, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
-  return offset:Dot(offset) <= corridor * corridor
+  return hit ~= nil and hit <= lead
 end
 
 -- match transport
@@ -1681,32 +1680,11 @@ local function pressureEntry(a, now)
     or now - s.receivedAt > max(0.12, min(frame * 3, 0.3)) then
     return
   end
-  local reason
   local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
-  if s.serverTime <= pressStamp then
+  if not s.grace or s.serverTime <= pressStamp then
     return
   end
-  if s.grace then
-    -- The server has ALREADY found lethal contact without a valid parry.
-    -- Grace is a last-chance input deadline, not a predicted future arrival.
-    reason = "server-grace"
-  else
-    local returned = pressure.returned
-    local lostTurn = returned and returned.key == pressure.key and ((pressure.ownHits or 0) > 0 or (f.shot and f.shot.confirmed))
-      and f.spent and f.shot and f.shot.stamp < returned.stamp and s.serverTime >= returned.stamp
-      and (not finite(a.LastDeflectCallAt) or abs(a.LastDeflectCallAt - f.shot.at) < CONFIG.matchGap * 0.5)
-    local drained = (pressure.ownHits or 0) >= 2 and pressure.ownAt and now - pressure.ownAt <= CONFIG.clashRecent
-      and finite(clash.stamp) and clash.by ~= uid and clash.target == uid and s.serverTime >= clash.stamp
-    if (lostTurn or drained) and not s.possessed and s.direction:Dot(root.Position - s.position) >= 0
-      and spamRange(a, now) == true then
-      -- Real flights/parries have consumed the existing input while the AP
-      -- has not supplied another. Merely waiting for the AP does not qualify.
-      reason = lostTurn and "missed-return" or "inputs-consumed"
-    end
-  end
-  if not reason then
-    return
-  end
+  local reason = "server-grace"
   local partner = clash.by == uid and clash.target or clash.by
   return { reason = reason, partner = finite(partner) and partner ~= uid and partner ~= 0 and partner or nil }
 end
@@ -1897,6 +1875,9 @@ local function dispatch(f, a)
   D.status = "defesa acionada"
   log("press", mode)
   cancel()
+  if not training then
+    queueWake() -- Re-evaluate admission immediately after the real AP click.
+  end
 end
 
 -- evaluation
@@ -2245,5 +2226,3 @@ requestModules()
 print("[Auto Parry] Iniciado.")
 
 return stop
-
-
