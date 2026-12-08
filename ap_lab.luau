@@ -2,8 +2,8 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 50,
-  matchGap = 1 / 50,
+  clickCps = 150,
+  matchGap = 1 / 150,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.7-TouchTap-50cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.8-DirectClick-150cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1544,14 +1544,14 @@ local function clientReadyAt(a, now, limit)
   -- CPS_LIMIT, ClickInstances and LastDeflectCallAt no longer restrict admission.
   return max(now, budgets.match.cadenceAt or now)
 end
-local function advanceMatchCadence(at, limit)
-  -- Only pace clicks; native CPS and click-history checks do not gate input.
-  budgets.match.cadenceAt = at + 1 / limit
+local function advanceMatchCadence(at, limit, scheduledAt)
+  -- Retain the scheduled deadline when emitting clicks due between frames.
+  budgets.match.cadenceAt = (scheduledAt or at) + 1 / limit
 end
 local function resolveTransport()
   tap = child(RS, "TouchTap")
   local a = ability()
-  local ready = tap ~= nil and tap:IsA("BindableEvent") and a ~= nil and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
+  local ready = a ~= nil and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
   if ready then
     local object = type(M.deflect.DeflectAbility) == "table" and M.deflect.DeflectAbility or a
     if not deflectHooks[object] then
@@ -1559,7 +1559,7 @@ local function resolveTransport()
       object.Deflect = uncappedDeflect
     end
   end
-  D.matchTransport = "TouchTap"
+  D.matchTransport = "Deflect/SendPress"
   D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
   D.transportReady = D.localClickLimitRemoved
   D.requestedCps, D.localCpsCap = CONFIG.clickCps, nil
@@ -1576,8 +1576,9 @@ local function sendMatch(a)
     D.lastPressResult = "defense-paused"
     return false
   end
-  tap:Fire()
-  local accepted = true -- TouchTap dispatch succeeded; server confirmation is separate.
+  -- Mouse input and TouchTap both call Deflect in the native client.
+  -- Its return value reports local admission synchronously.
+  local accepted = a:Deflect() == true
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
   D.lastPressResult = accepted and "client-accepted" or "client-rejected"
   return accepted
@@ -1792,6 +1793,7 @@ local function autoSpam(a, now)
     end
     resetSpam()
     spam.ability = a
+    budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     spam.partnerId = partnerId
     bindDeflectCooldown(a)
     D.clashDetector = demand and ("pressure:" .. demand.reason) or "confirmed-reciprocal-contact"
@@ -1831,7 +1833,7 @@ local function autoSpam(a, now)
     return true
   end
   local limit = clientLimit()
-  D.clientCpsLimit, D.requestedCps, D.effectiveCps = limit, limit, min(limit, 125)
+  D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
   if limit == 0 then
     spam.nextAt = nil
     cancel()
@@ -1855,24 +1857,32 @@ local function autoSpam(a, now)
   if match.red == true and not match.spent then
     shot = guard:reserve(now, server())
   end
-  local ok, accepted = pcall(sendMatch, a)
-  if not ok or not accepted then
-    if shot then
-      release(match, shot)
+  -- Emit the clicks due since the previous frame while the existing gate is open.
+  -- Bound backlog after a stall, retaining fractional intervals in normal frames.
+  local dueAt = max(budgets.match.cadenceAt or now, now - 0.05)
+  local due = floor((now - dueAt) * limit + 0.000001) + 1
+  for index = 1, due do
+    local ok, accepted = pcall(sendMatch, a)
+    if not ok or not accepted then
+      if shot then
+        release(match, shot)
+      end
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(accepted)
+      end
+      spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
+      budgets.match.cadenceAt = spam.nextAt
+      D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
+      schedule(spam.nextAt)
+      return true
     end
-    if not ok then
-      S.transportErrors = S.transportErrors + 1
-      report(accepted)
-    end
-    spam.nextAt = clock() + (ok and max(CONFIG.matchGap, 0.008) or 0.1)
-    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
-    schedule(spam.nextAt)
-    return true
+    shot = nil -- A later rejected click must keep the first accepted reservation.
+    local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
+    record(budgets.match, sentAt, false)
+    advanceMatchCadence(sentAt, limit, dueAt + (index - 1) / limit)
+    S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
   end
-  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  record(budgets.match, sentAt, false)
-  advanceMatchCadence(sentAt, limit)
-  S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
   D.spamming, D.status = true, "spam de clash local"
   local current = clock()
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
