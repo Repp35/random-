@@ -4,7 +4,6 @@
 local CONFIG = {
   clickCps = 90,
   spamCps = 50,
-  spamMultiplier = 25,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1769,23 +1768,15 @@ local function fireSpamClick(input, a)
     sendMatch(a)
   end
 end
-local function sendSpamBurst(a)
+local function sendSpamClick(a)
+  if not running or spam.ability ~= a then
+    return false, 0
+  end
   local input = resolveSpamClick(a)
   local previous = lastClientClick(a)
   local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
-  local attempts = 0
-  D.spamInputMethod = input.method
-  for _ = 1, max(1, floor(CONFIG.spamMultiplier)) do
-    if not running or spam.ability ~= a then break end
-    local ok, problem = pcall(fireSpamClick, input, a)
-    if not ok then
-      spam.input = nil
-      report(problem)
-      break
-    end
-    attempts = attempts + 1
-  end
-  D.spamBurstAttempts, D.spamNominalCps = attempts, CONFIG.spamCps * CONFIG.spamMultiplier
+  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
+  fireSpamClick(input, a)
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
   if not admitted then
@@ -1860,7 +1851,7 @@ local function autoSpam(a, now)
     return true
   end
   local limit = CONFIG.spamCps
-  D.spamCps, D.spamMultiplier = limit, CONFIG.spamMultiplier
+  D.spamCps = limit
   D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
   if limit <= 0 then
     spam.nextAt = nil
@@ -1877,7 +1868,7 @@ local function autoSpam(a, now)
     return true
   end
   local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local ok, admitted, clicks = pcall(sendSpamBurst, a)
+  local ok, admitted, clicks = pcall(sendSpamClick, a)
   if not running or spam.ability ~= a then
     if shot then release(match, shot) end
     return true
@@ -1887,6 +1878,7 @@ local function autoSpam(a, now)
       release(match, shot)
     end
     if not ok then
+      spam.input = nil
       S.transportErrors = S.transportErrors + 1
       report(admitted)
     end
