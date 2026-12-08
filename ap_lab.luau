@@ -1583,7 +1583,7 @@ local function spamPreflight(a, now, timeout)
   local inside = false
   if root and other then
     local delta = root.Position - other.Position
-    local fullRadius = range() + range(spam.targetPlayer) + H.kill
+    local fullRadius = (range() + range(spam.targetPlayer) + H.kill) * 1.3
     D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
     if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
       return "stop", "player-far"
