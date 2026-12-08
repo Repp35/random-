@@ -412,9 +412,6 @@ do
         return verified ~= nil and verified.allowedIndex == index and verified.ownerUserId == uid and verified.ip == ip
       end)
       accessState.binding = ok and saved and "saved" or "unavailable"
-      if accessState.binding == "unavailable" then
-        warn("[Auto Parry] Conta liberada; vinculo local indisponivel.")
-      end
     end)
   else
     local record = readBinding()
