@@ -1664,7 +1664,7 @@ local function spamPreflight(a, now, timeout)
   -- Stop only when the predicted next contact approaches the deflection window.
   if action ~= "stop" and valid and usable and (incoming or target == spam.partnerId) then
     local w = window(s.speed, s.training)
-    local margin = min(w * 0.25, max(1 / CONFIG.spamCps, min(frame, 0.05)) + min(jitter * 2, 0.05))
+    local margin = min(w * 0.5, max(2 / CONFIG.spamCps, min(frame * 2, 0.05)) + min(jitter * 2, 0.05))
     local deadline = max(0, ping + w - margin)
     local eta
     if incoming then
