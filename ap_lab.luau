@@ -2,8 +2,8 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 90,
-  matchGap = 1 / 90,
+  clickCps = 500,
+  matchGap = 1 / 500,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.9-NativeDeflect-90cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.10-NativeDeflect-500cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
