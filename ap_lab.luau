@@ -1321,7 +1321,9 @@ local function uncappedDeflect(a)
   a:SendPress(1)
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
-    M.animation:SendStatus("BlockStatus", 1)
+    if spam.ability ~= a then
+      M.animation:SendStatus("BlockStatus", 1)
+    end
     local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
     if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
       radius = a.BaseDistance
@@ -1333,12 +1335,14 @@ local function uncappedDeflect(a)
     else
       a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock()
     end
-    local feedback = not predicted
-    if feedback then
-      local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
-      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
+    if spam.ability ~= a then
+      local feedback = not predicted
+      if feedback then
+        local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
+        feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
+      end
+      M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
     end
-    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
   end
 end
 local deflectHooks = setmetatable({}, { __mode = "k" })
