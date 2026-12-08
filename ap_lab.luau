@@ -1220,12 +1220,44 @@ local function readClash(now)
   end
 end
 local function opponent(id) return Players:GetPlayerByUserId(id) or (M.practice and M.practice.Find(id)) end
+local function liveOpponent(id, who)
+  who = who or (finite(id) and opponent(id))
+  if not who or (typeof(who) == "Instance" and who:IsA("Player") and who.Parent ~= Players) then
+    return nil, nil, "player-left"
+  end
+  local char = who.Character
+  local other = child(char, "HumanoidRootPart")
+  local hum = char and char:FindFirstChildOfClass("Humanoid")
+  local lives = data(who, "Lives", nil)
+  if (finite(lives) and lives <= 0) or (hum and hum.Health <= 0) then
+    return nil, nil, "player-death"
+  end
+  if not other or not other.Parent or not hum then
+    return nil, nil, "player-unavailable"
+  end
+  return who, other
+end
 local function fresh(s, now, stamp)
   return s and stamp - s.serverTime >= -0.02 and stamp - s.serverTime <= ageLimit("match") and now - s.receivedAt <= max(0.12, min(frame * 3, 0.3))
 end
 local function rootVelocity()
   local v = root.AssemblyLinearVelocity
   return vector(v) and v or ZERO
+end
+function guard:rescueDue(f, now)
+  local s, stamp = f.sample, server()
+  local ballData = child(workspace, "BallData")
+  local target = workspace:GetAttribute("GameBallTarget")
+  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
+    or (finite(target) and target ~= uid) or s.locked or (s.possessed and not s.grace)
+    or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
+    or not fresh(s, now, stamp) or (ballData and ballData:GetAttribute("Frozen") == true) then
+    return false
+  end
+  local lead = ping + max(frame * 2, 0.035) + min(jitter * 2, 0.05)
+  local impact = predict(f, stamp - s.serverTime, root.Position, rootVelocity(), H.kill, min(1, lead + CONFIG.step), H)
+  D.rescueImpactMs = impact and impact * 1000 or nil
+  return impact ~= nil and impact <= lead
 end
 local function localClash(now)
   readClash(now)
@@ -1408,7 +1440,7 @@ local function playerDied(who)
   end
   readClash(clock())
   stopSpam("player-death")
-  spam.stopStamp, D.spamDeathUserId = max(spam.stopStamp or -INF, server()), who.UserId
+  spam.stopStamp, D.spamDeathUserId = max(spam.stopStamp or -INF, server()), who and who.UserId or nil
 end
 
 -- ability events
@@ -1541,14 +1573,11 @@ local function spamPreflight(a, now, timeout)
     spam.ui = node
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
-  local partner = clash.by == uid and clash.target or clash.target == uid and clash.by or nil
-  if finite(partner) and partner ~= 0 and partner ~= uid then
-    spam.partnerId = partner
+  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
+  if not who then
+    return "stop", unavailable
   end
-  if spam.targetId ~= spam.partnerId or not spam.targetPlayer then
-    spam.targetId, spam.targetPlayer = spam.partnerId, spam.partnerId and opponent(spam.partnerId) or nil
-  end
-  local other = child(spam.targetPlayer and spam.targetPlayer.Character, "HumanoidRootPart")
+  spam.targetId, spam.targetPlayer = spam.partnerId, who
   local inside = false
   if root and other then
     local delta = root.Position - other.Position
@@ -1694,6 +1723,9 @@ local function autoSpam(a, now)
     end
     if standard then
       partner = clash.opponentId
+    end
+    if not liveOpponent(partner) then
+      return false
     end
     resetSpam()
     spam.ability, spam.partnerId = a, partner
@@ -1918,6 +1950,7 @@ local function evaluate()
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive()
           and fierce:IsAvailable(false)
+          and guard:rescueDue(f, now)
         then
           guard:bind()
           guard.recovery.rescueAttempted = true
@@ -2129,7 +2162,16 @@ end))
 for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallTarget" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
-for _, key in ipairs({ "CPS_LIMIT", "ClashHits", "ClashStartedAt" }) do
+local lastClashHits = workspace:GetAttribute("ClashHits")
+track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(function()
+  local hits, previous = workspace:GetAttribute("ClashHits"), lastClashHits
+  lastClashHits = hits
+  if finite(previous) and previous > 0 and finite(hits) and hits <= 0 then
+    playerDied()
+  end
+  queueWake()
+end))
+for _, key in ipairs({ "CPS_LIMIT", "ClashStartedAt" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(queueWake))
 end
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
