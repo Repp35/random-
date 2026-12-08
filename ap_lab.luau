@@ -544,7 +544,7 @@ if type(env.AutoParryLabStop) == "function" then
 end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
-local wake, bindReaders, statsFunction, stop
+local wake, bindReaders, statsFunction, stop, stopSpam
 local D = { version = "8.0-Compact", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
@@ -1074,6 +1074,10 @@ local function matchMiss()
   if mode == "match" then
     S.misses = S.misses + 1
     match.spent = true
+    guard.recovery.ability, guard.recovery.miss = ability(), true
+    D.missLockout = true
+    stopSpam("confirmed-miss")
+    spam.stopStamp = max(spam.stopStamp or -INF, server())
     wake()
   end
 end
@@ -1425,7 +1429,7 @@ local function resetSpam()
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
-local function stopSpam(reason)
+stopSpam = function(reason)
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
@@ -1564,6 +1568,9 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
+  if guard.recovery.miss then
+    return "stop", "confirmed-miss"
+  end
   readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
   local node = face and face.UIAbilityCooldown
@@ -2020,6 +2027,8 @@ local function evaluate()
       if missed then
         S.misses = S.misses + 1
         log("match-miss", "janela encerrada com cooldown ativo")
+        stopSpam("confirmed-miss")
+        spam.stopStamp = max(spam.stopStamp or -INF, server())
       end
       if rearmed then
         lastEval = -INF
