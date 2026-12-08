@@ -4,7 +4,7 @@
 local CONFIG = {
   clickCps = 90,
   spamCps = 50,
-  spamMultiplier = 5,
+  spamMultiplier = 1,
   spamWorkers = 5,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
