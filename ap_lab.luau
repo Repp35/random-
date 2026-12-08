@@ -935,10 +935,13 @@ local function ability()
     return a
   end
 end
+local function rawRange(who)
+  local radius = (who or player):GetAttribute("DeflectRange")
+  return finite(radius) and clamp(radius, CONFIG.radius, CONFIG.maxRadius) or CONFIG.radius
+end
 local function range(who)
   who = who or player
-  local radius = who:GetAttribute("DeflectRange")
-  radius = finite(radius) and clamp(radius, CONFIG.radius, CONFIG.maxRadius) or CONFIG.radius
+  local radius = rawRange(who)
   return radius > CONFIG.radius and M.deflect and M.deflect.IsCloseRally(who, radius) and CONFIG.radius or radius
 end
 local function window(speed, training)
@@ -1615,19 +1618,23 @@ local function spamPreflight(a, now, timeout)
     return "stop", unavailable
   end
   spam.targetId, spam.targetPlayer = spam.partnerId, who
-  local inside = false
+  local inside, outsideRaw = false, false
   if root and other then
     local delta = root.Position - other.Position
     local fullRadius = range() + range(spam.targetPlayer) + H.kill
+    local rawRadius = rawRange() + rawRange(spam.targetPlayer) + H.kill
+    D.spamRawRadius = rawRadius
     D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
     if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
       return "stop", "player-far"
     end
     inside = D.spamDistanceSq <= fullRadius * fullRadius
+    outsideRaw = D.spamDistanceSq > rawRadius * rawRadius
   end
   spam.inFullRadius, D.spamInFullRadius = inside, inside
+  spam.outsideRawRadius, D.spamOutsideRawRadius = outsideRaw, outsideRaw
   observeCooldown()
-  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
+  if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
   local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
@@ -1892,7 +1899,7 @@ local function autoSpam(a, now)
     stopSpam("cps-disabled")
     return false
   end
-  local at, deadline = max(now, spam.clickAt or now), spam.cooldownAt and spam.cooldownAt + timeout or INF
+  local at, deadline = max(now, spam.clickAt or now), spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
   if deadline <= now then
     deadline = INF
   end
@@ -1929,7 +1936,7 @@ local function autoSpam(a, now)
   if spam.clickAt <= current then
     spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
   end
-  deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
+  deadline = spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
   spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
   schedule(spam.nextAt)
   return true
