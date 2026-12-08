@@ -2,7 +2,7 @@
 
 -- configuration
 local CONFIG = {
-  clickCps = 125,
+  clickCps = 200,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
   trainGap = 0.03,
