@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.5-window-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.6-independent-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1370,21 +1370,12 @@ local function localClash(now)
   if age < -0.02 or age > entry.lifetime + ping or clash.ballTarget ~= clash.target then
     return false
   end
-  local s, a = match.sample, ability()
+  local s = match.sample
   local stamp = server()
   if clash.by == uid or clash.target ~= uid or clash.ballTarget ~= uid or not s or s.targetId ~= uid
     or s.locked or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)
     or s.serverTime < clash.stamp or stamp - s.serverTime < -0.02
-    or stamp - s.serverTime > ageLimit("match") or now - s.receivedAt > max(0.12, min(frame * 3, 0.3))
-    or not a or not finite(a.LastDeflectCallAt) then
-    return false
-  end
-  -- Join a real defense the AP has already opened for THIS return. A nearby
-  -- player or an outgoing ball must never start a speculative first window.
-  local pressStamp = stamp - max(0, now - a.LastDeflectCallAt)
-  local pending = finite(a.PendingPredictUntil) and a.PendingPredictUntil > now
-  local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil > now
-  if pressStamp < clash.stamp or not (pending or predicted) then
+    or stamp - s.serverTime > ageLimit("match") or now - s.receivedAt > max(0.12, min(frame * 3, 0.3)) then
     return false
   end
   local id = clash.by
