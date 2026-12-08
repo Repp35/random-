@@ -1330,6 +1330,9 @@ local function observeCooldown()
     remaining = node and node.Size.Y.Scale
   end
   spam.uiActive = cooldownInterval(spam, remaining, clock())
+  if spam.inFullRadius then
+    spam.cooldownAt = nil
+  end
   D.spamCooldownMs = spam.cooldownAt and (clock() - spam.cooldownAt) * 1000 or 0
 end
 local function cooldownChanged()
@@ -1361,7 +1364,7 @@ local function resetSpam()
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
-  D.spamDistanceSq, D.spamRadius, D.spamTargetReach = nil, nil, nil
+  D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
 local function stopSpam(reason)
   local at = spam.cooldownAt
@@ -1371,7 +1374,7 @@ local function stopSpam(reason)
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer = nil, nil, nil
   S.spamStops = S.spamStops + 1
-  D.spamming, D.inClash, D.spamStopReason = false, false, reason
+  D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
@@ -1515,10 +1518,6 @@ local function spamPreflight(a, now, timeout)
     spam.ui = node
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
-  observeCooldown()
-  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
-    return "stop", "cooldown"
-  end
   local partner = clash.by == uid and clash.target or clash.target == uid and clash.by or nil
   if finite(partner) and partner ~= 0 and partner ~= uid then
     spam.partnerId = partner
@@ -1527,12 +1526,23 @@ local function spamPreflight(a, now, timeout)
     spam.targetId, spam.targetPlayer = spam.partnerId, spam.partnerId and opponent(spam.partnerId) or nil
   end
   local other = child(spam.targetPlayer and spam.targetPlayer.Character, "HumanoidRootPart")
+  local inside = false
   if root and other then
     local delta = root.Position - other.Position
-    D.spamDistanceSq, D.spamTargetReach = delta:Dot(delta), CONFIG.clashPlayerDistance
+    local fullRadius = range() + range(spam.targetPlayer) + H.kill
+    D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
     if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
       return "stop", "player-far"
     end
+    inside = D.spamDistanceSq <= fullRadius * fullRadius
+  end
+  if spam.inFullRadius ~= inside then
+    spam.cooldownAt = nil
+  end
+  spam.inFullRadius, D.spamInFullRadius = inside, inside
+  observeCooldown()
+  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
+    return "stop", "cooldown"
   end
   local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
   local incoming = target == uid
@@ -1550,6 +1560,9 @@ local function spamPreflight(a, now, timeout)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
+  if inside and action == "stop" then
+    action, reason = "queue", "full-radius"
+  end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
 end
