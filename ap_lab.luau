@@ -11,7 +11,7 @@ local CONFIG = {
   radius = 8.5,
   maxRadius = 16,
   rallyAge = 2,
-  rallyPivot = 0.4,
+  apWindowFactor = 0.4,
   spamCooldownSlow = 0.450,
   spamCooldownFast = 0.2,
   clashRecent = 0.7,
@@ -2111,13 +2111,11 @@ local function evaluate()
   local safe = max(0, w - uncertainty)
   local early = safe
   if not s.training then
-    local normal = min(safe, max(0, w * 0.68), 0.34)
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
-    local weight = round and 1 / (1 + (round / CONFIG.rallyPivot) ^ 6) or 0
-    early = normal + (safe - normal) * weight
+    early = min(safe, max(0, w * CONFIG.apWindowFactor))
     D.roundTripMs = round and round * 1000 or nil
     D.earlyMs = early * 1000
-    D.rallyWeight = weight
+    D.rallyWeight = 0
     D.windowMs = w * 1000
     D.syncTarget = M.rep.syncData and M.rep.syncData.TargetPlayerID
     D.snapshotTarget = s.targetId
