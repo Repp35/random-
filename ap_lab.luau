@@ -5,6 +5,7 @@ local CONFIG = {
   clickCps = 90,
   spamCps = 50,
   spamMultiplier = 5,
+  spamWorkers = 5,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1774,7 +1775,7 @@ local function sendSpamClick(a)
   local input = resolveSpamClick(a)
   local previous = lastClientClick(a)
   local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
-  local count = max(1, floor(CONFIG.spamMultiplier))
+  local count = max(1, floor(CONFIG.spamMultiplier)) * max(1, floor(CONFIG.spamWorkers))
   D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps * count
   for _ = 1, count do
     if not running or spam.ability ~= a then break end
