@@ -1,10 +1,11 @@
 -- [[ auto parry lab ]]
 
 -- auto loader: resolve main to an immutable commit before running the script
+local loadedMarker, loadedCommitDate = ...
 do
-  local marker = "AutoParryLabLoader:v1"
-  if (...) ~= marker then
-    local ok, chunk, sha = pcall(function()
+  local marker = "AutoParryLabLoader:v2"
+  if loadedMarker ~= marker then
+    local ok, chunk, commitDate = pcall(function()
       local http = game:GetService("HttpService")
       local api = "https://api.github.com/repos/Repp35/random-/commits/main"
       local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
@@ -15,10 +16,11 @@ do
       local source = game:HttpGet(url, true)
       local compiled, err = loadstring(source)
       assert(type(compiled) == "function", err or "Falha ao compilar")
-      return compiled, revision
+      local date = commit.commit and commit.commit.committer and commit.commit.committer.date
+      return compiled, type(date) == "string" and date or nil
     end)
     if ok then
-      return chunk(marker)
+      return chunk(marker, commitDate)
     end
     warn("[Auto Parry] Loader: " .. tostring(chunk) .. "; usando versao local.")
   end
@@ -2364,5 +2366,16 @@ D.ready, D.phase, lastParry = true, "running", workspace:GetAttribute("LastParry
 bindTraining()
 resolveTransport()
 requestModules()
-print("[Auto Parry] Iniciado.")
+do
+  local stamp = "horario do commit indisponivel"
+  if loadedMarker == "AutoParryLabLoader:v2" and type(loadedCommitDate) == "string" then
+    stamp = loadedCommitDate
+    local ok, formatted = pcall(function()
+      local date = DateTime.fromIsoDate(loadedCommitDate)
+      return os.date("!%d/%m/%Y %H:%M:%S", date.UnixTimestamp - 3 * 3600) .. " (UTC-3)"
+    end)
+    if ok then stamp = formatted end
+  end
+  print("[Auto Parry] Iniciado. | Commit: " .. stamp)
+end
 return stop
