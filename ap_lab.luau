@@ -1804,6 +1804,99 @@ local function sendSpamClick(a, state)
   return true, max(1, after - before)
 end
 
+-- manual spam UI
+do
+  local ok, err = pcall(function()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AutoParryLabManualSpam"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 10000
+    gui.Enabled = true
+    gui.IgnoreGuiInset = true
+    local button = Instance.new("TextButton")
+    button.Name = "Toggle"
+    button.AnchorPoint = Vector2.new(1, 0.5)
+    button.Position = UDim2.new(1, -24, 0.35, 0)
+    button.Visible = true
+    button.Active = true
+    button.ZIndex = 10
+    button.Size = UDim2.fromOffset(158, 46)
+    button.BackgroundColor3 = Color3.fromRGB(40, 43, 52)
+    button.BorderSizePixel = 0
+    button.TextColor3 = Color3.fromRGB(245, 245, 245)
+    button.Font = Enum.Font.GothamBold
+    button.TextSize = 14
+    button.Text = "MANUAL SPAM: OFF"
+    button.Parent = gui
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 9)
+    corner.Parent = button
+    local parent = assert(player:WaitForChild("PlayerGui", 10), "PlayerGui indisponivel")
+    local previous = parent:FindFirstChild(gui.Name)
+    if previous then previous:Destroy() end
+    gui.Parent = parent
+    D.manualSpamUI = "ready"
+
+    local enabled, elapsed, sending = false, 0, false
+    local manual = {}
+    local function setEnabled(value)
+      enabled, elapsed = value, 0
+      table.clear(manual)
+      button.Text = value and "MANUAL SPAM: ON" or "MANUAL SPAM: OFF"
+      button.BackgroundColor3 = value and Color3.fromRGB(30, 125, 84) or Color3.fromRGB(40, 43, 52)
+    end
+    track(button.Activated:Connect(function()
+      setEnabled(not enabled)
+    end))
+    track(Run.Heartbeat:Connect(function(dt)
+      if not running or not enabled or sending then return end
+      if mode ~= "match" or spam.ability or not ball or not ball.Parent or CONFIG.spamCps <= 0 then
+        elapsed = 0
+        table.clear(manual)
+        return
+      end
+      local a = ability()
+      if not a or not a:IsOwnerAlive() or guard:blocked(clock()) then
+        elapsed = 0
+        table.clear(manual)
+        return
+      end
+      if manual.ability ~= a then
+        table.clear(manual)
+        manual.ability = a
+      end
+      elapsed = min(elapsed + dt, 0.1)
+      local count = floor(elapsed * CONFIG.spamCps)
+      if count <= 0 then return end
+      elapsed = elapsed - count / CONFIG.spamCps
+      sending = true
+      for _ = 1, count do
+        if not running or not enabled or spam.ability or manual.ability ~= a then break end
+        local ok, admitted, clicks = pcall(sendSpamClick, a, manual)
+        if not ok then
+          report(admitted)
+          setEnabled(false)
+          break
+        elseif admitted then
+          S.calls, S.manualCalls = S.calls + clicks, S.manualCalls + clicks
+        end
+      end
+      sending = false
+    end))
+    local originalStop = stop
+    stop = function()
+      enabled = false
+      table.clear(manual)
+      gui:Destroy()
+      originalStop()
+    end
+  end)
+  if not ok then
+    D.manualSpamUI = tostring(err)
+    warn("[Auto Parry] Manual Spam UI: " .. tostring(err))
+  end
+end
+
 -- auto spam
 local function autoSpam(a, now)
   if not a then
@@ -2329,84 +2422,6 @@ track(Players.PlayerRemoving:Connect(function(who)
 end))
 for _, who in ipairs(Players:GetPlayers()) do
   watchDeaths(who)
-end
-
--- manual spam UI
-do
-  local gui = Instance.new("ScreenGui")
-  gui.Name = "AutoParryLabManualSpam"
-  gui.ResetOnSpawn = false
-  gui.DisplayOrder = 20
-  local button = Instance.new("TextButton")
-  button.Name = "Toggle"
-  button.AnchorPoint = Vector2.new(1, 0)
-  button.Position = UDim2.new(1, -18, 0, 90)
-  button.Size = UDim2.fromOffset(158, 46)
-  button.BackgroundColor3 = Color3.fromRGB(40, 43, 52)
-  button.BorderSizePixel = 0
-  button.TextColor3 = Color3.fromRGB(245, 245, 245)
-  button.Font = Enum.Font.GothamBold
-  button.TextSize = 14
-  button.Text = "MANUAL SPAM: OFF"
-  button.Parent = gui
-  local corner = Instance.new("UICorner")
-  corner.CornerRadius = UDim.new(0, 9)
-  corner.Parent = button
-  gui.Parent = player:WaitForChild("PlayerGui")
-
-  local enabled, elapsed, sending = false, 0, false
-  local manual = {}
-  local function setEnabled(value)
-    enabled, elapsed = value, 0
-    table.clear(manual)
-    button.Text = value and "MANUAL SPAM: ON" or "MANUAL SPAM: OFF"
-    button.BackgroundColor3 = value and Color3.fromRGB(30, 125, 84) or Color3.fromRGB(40, 43, 52)
-  end
-  track(button.Activated:Connect(function()
-    setEnabled(not enabled)
-  end))
-  track(Run.Heartbeat:Connect(function(dt)
-    if not running or not enabled or sending then return end
-    if mode ~= "match" or spam.ability or not ball or not ball.Parent or CONFIG.spamCps <= 0 then
-      elapsed = 0
-      table.clear(manual)
-      return
-    end
-    local a = ability()
-    if not a or not a:IsOwnerAlive() or guard:blocked(clock()) then
-      elapsed = 0
-      table.clear(manual)
-      return
-    end
-    if manual.ability ~= a then
-      table.clear(manual)
-      manual.ability = a
-    end
-    elapsed = min(elapsed + dt, 0.1)
-    local count = floor(elapsed * CONFIG.spamCps)
-    if count <= 0 then return end
-    elapsed = elapsed - count / CONFIG.spamCps
-    sending = true
-    for _ = 1, count do
-      if not running or not enabled or spam.ability or manual.ability ~= a then break end
-      local ok, admitted, clicks = pcall(sendSpamClick, a, manual)
-      if not ok then
-        report(admitted)
-        setEnabled(false)
-        break
-      elseif admitted then
-        S.calls, S.manualCalls = S.calls + clicks, S.manualCalls + clicks
-      end
-    end
-    sending = false
-  end))
-  local originalStop = stop
-  stop = function()
-    enabled = false
-    table.clear(manual)
-    gui:Destroy()
-    originalStop()
-  end
 end
 
 -- startup
