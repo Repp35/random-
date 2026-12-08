@@ -2,7 +2,7 @@
 
 -- tuning
 local CONFIG = {
-  spamClicksPerFrame = 10,
+  spamClicksPerFrame = 2,
   matchRetryGap = 0.01,
   trainGap = 0.03,
   matchAge = 0.5,
@@ -1767,7 +1767,7 @@ local function autoSpam(a, now)
     return false
   end
   -- Events may wake evaluation repeatedly in the same rendered frame.
-  -- Only Heartbeat advances this token; ten presses cannot become twenty.
+  -- Only Heartbeat advances this token; a frame's presses cannot be repeated.
   if spam.ability == a and spamFrame == frameId then
     return true
   end
@@ -1875,7 +1875,7 @@ local function autoSpam(a, now)
     record(budgets.match, sentAt, false)
     S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
     D.spamFrameClicks = D.spamFrameClicks + 1
-    D.spamming, D.status = true, "spam de 10 clicks por frame"
+    D.spamming, D.status = true, "spam de 2 clicks por frame"
   end
   return true
 end
