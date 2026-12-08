@@ -2,8 +2,8 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 500,
-  matchGap = 1 / 500,
+  clickCps = 125,
+  matchGap = 0.008,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.12-HookedDeflect-500cps", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.13-HookedDeflect-8ms", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1551,9 +1551,9 @@ local function clientReadyAt(a, now, limit)
   -- Pace the requested CPS independently of native click history.
   return max(now, budgets.match.cadenceAt or now)
 end
-local function advanceMatchCadence(at, limit, scheduledAt)
-  -- Retain the scheduled deadline when emitting clicks due between frames.
-  budgets.match.cadenceAt = (scheduledAt or at) + 1 / limit
+local function advanceMatchCadence(at, limit)
+  -- Start the next interval at the actual click time.
+  budgets.match.cadenceAt = at + 1 / limit
 end
 local function resolveTransport()
   local a = ability()
@@ -1890,32 +1890,25 @@ local function autoSpam(a, now)
   if match.red == true and not match.spent then
     shot = guard:reserve(now, server())
   end
-  -- Emit the clicks due since the previous frame while the existing gate is open.
-  -- Bound backlog after a stall, retaining fractional intervals in normal frames.
-  local dueAt = max(budgets.match.cadenceAt or now, now - 0.05)
-  local due = floor((now - dueAt) * limit + 0.000001) + 1
-  for index = 1, due do
-    local ok, accepted = pcall(sendMatch, a)
-    if not ok or not accepted then
-      if shot then
-        release(match, shot)
-      end
-      if not ok then
-        S.transportErrors = S.transportErrors + 1
-        report(accepted)
-      end
-      spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
-      budgets.match.cadenceAt = spam.nextAt
-      D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
-      schedule(spam.nextAt)
-      return true
+  local ok, accepted = pcall(sendMatch, a)
+  if not ok or not accepted then
+    if shot then
+      release(match, shot)
     end
-    shot = nil -- A later rejected click must keep the first accepted reservation.
-    local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-    record(budgets.match, sentAt, false)
-    advanceMatchCadence(sentAt, limit, dueAt + (index - 1) / limit)
-    S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
+    if not ok then
+      S.transportErrors = S.transportErrors + 1
+      report(accepted)
+    end
+    spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
+    budgets.match.cadenceAt = spam.nextAt
+    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
+    schedule(spam.nextAt)
+    return true
   end
+  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
+  record(budgets.match, sentAt, false)
+  advanceMatchCadence(sentAt, limit)
+  S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
   D.spamming, D.status = true, "spam de clash local"
   local current = clock()
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
