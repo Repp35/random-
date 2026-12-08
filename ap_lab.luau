@@ -539,6 +539,12 @@ end
 if type(env.AutoParryLabStop) == "function" then
   pcall(env.AutoParryLabStop)
 end
+-- Clean up the obsolete UI from earlier versions.
+do
+  local playerGui = player:FindFirstChildOfClass("PlayerGui")
+  local obsolete = playerGui and playerGui:FindFirstChild("AutoParryLabManualSpam")
+  if obsolete then obsolete:Destroy() end
+end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
