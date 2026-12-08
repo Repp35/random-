@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.15-ButtonMouseDown", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.14-UncappedDeflect-8ms", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -590,6 +590,7 @@ local minInterval, totalInterval, intervals = INF, 0, 0
 local spam = { ability = nil, cooldownAt = nil, blocked = false }
 local clash = { dirty = true, parryClock = -INF, nextResolve = 0 }
 local guard = { recovery = {}, active = {}, hooks = {} }
+local deflectHooks = {}
 local pressure = {}
 
 -- diagnostics
@@ -688,6 +689,12 @@ stop = function()
     end
   end
   table.clear(guard.hooks)
+  for a, hook in pairs(deflectHooks) do
+    if a.Deflect == hook.replacement then
+      a.Deflect = hook.original
+    end
+  end
+  table.clear(deflectHooks)
   for c in pairs(connections) do
     c:Disconnect()
   end
@@ -1478,9 +1485,51 @@ local function localClash(now)
 end
 
 -- match transport
-local clickConnections = env.getconnections or getconnections
-local function blockButton()
-  return path(player, "PlayerGui/Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+-- Native Deflect behavior with its interval and CPS rejection branches removed.
+local ClickInstance = {}
+ClickInstance.__index = ClickInstance
+function ClickInstance:Update(dt)
+  self.Time = max(0, self.Time - dt)
+end
+function ClickInstance:IsExpired()
+  return self.Time <= 0
+end
+local function uncappedDeflect(a)
+  local chat = child(Chat, "ChatInputBarConfiguration")
+  if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
+    return
+  end
+  a.LastDeflectCallAt = clock()
+  table.insert(a.ClickInstances, setmetatable({ Time = 1 }, ClickInstance))
+  if a:IsAvailable(true) then
+    a:SetCooldown(a:GetBlockCooldown(), true)
+    M.animation:SendStatus("BlockStatus", 1)
+    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
+    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
+      radius = a.BaseDistance
+    end
+    local predicted = M.ballFeel.TryPredictParry(radius)
+    if predicted then
+      a:SetCooldown(0, true)
+      a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
+      a.PendingPredictUntil = nil
+    else
+      a.PendingPredictUntil = clock() + guard:window()
+      a.PendingPredictRange = radius
+      a.PendingPressAt = clock()
+    end
+    local feedback = not predicted
+    if feedback then
+      local speed = M.rep.syncData.Speed
+      local duration = guard:window()
+      local distance = a:GetBallDistance() - radius
+      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
+    end
+    local remaining = a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0
+    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
+  end
+  -- Delegate packet construction and sequencing to the game's sender.
+  a:SendPress(1)
 end
 local function clientLimit()
   return CONFIG.clickCps
@@ -1498,30 +1547,34 @@ local function advanceMatchCadence(at, limit)
   budgets.match.cadenceAt = at + 1 / limit
 end
 local function resolveTransport()
-  local ready = ability() ~= nil and blockButton() ~= nil and type(clickConnections) == "function"
-  D.matchTransport = "Button.MouseButton1Down"
-  D.localClickLimitRemoved = false
-  D.transportReady = ready
+  local a = ability()
+  local ready = a ~= nil and type(a.SendPress) == "function"
+    and M.ballFeel and M.animation and M.bindables and M.deflect
+  if ready and not deflectHooks[a] then
+    deflectHooks[a] = { original = rawget(a, "Deflect"), replacement = uncappedDeflect }
+    a.Deflect = uncappedDeflect
+  end
+  D.matchTransport = "Deflect"
+  D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
+  D.transportReady = D.localClickLimitRemoved
   D.requestedCps = CONFIG.clickCps
   D.clientCpsLimit = workspace:GetAttribute("CPS_LIMIT")
-  D.localCpsCap = D.clientCpsLimit
+  D.localCpsCap = nil
   return D.transportReady
 end
 local function sendMatch(a)
   a = a or ability()
   if not a or not resolveTransport() then
-    error("Botao de defesa indisponivel", 0)
+    error("Funcao Deflect indisponivel", 0)
   end
   local now = clock()
   if guard:blocked(now) or (not spam.ability and guard.recovery.miss and localCooldown(a, now) > 0) then
     D.lastPressResult = "defense-paused"
     return false
   end
-  -- Use only the button mouse-down event; native history records admission.
+  -- Deflect returns nil; a new history entry records local admission.
   local previousClick = lastClientClick(a)
-  for _, connection in pairs(clickConnections(blockButton().MouseButton1Down)) do
-    connection:Fire()
-  end
+  a:Deflect()
   local click = lastClientClick(a)
   local accepted = click ~= nil and click ~= previousClick
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
