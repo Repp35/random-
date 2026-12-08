@@ -2,7 +2,7 @@
 
 -- tuning
 local CONFIG = {
-  clickCps = 125,
+  clickCps = 1000,
   matchGap = 0.008,
   trainGap = 0.03,
   matchAge = 0.5,
