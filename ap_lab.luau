@@ -3,7 +3,9 @@
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 250,
+  spamCps = 50,
+  spamMultiplier = 5,
+  spamWorkers = 5,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1321,9 +1323,7 @@ local function uncappedDeflect(a)
   a:SendPress(1)
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
-    if spam.ability ~= a then
-      M.animation:SendStatus("BlockStatus", 1)
-    end
+    M.animation:SendStatus("BlockStatus", 1)
     local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
     if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
       radius = a.BaseDistance
@@ -1335,14 +1335,12 @@ local function uncappedDeflect(a)
     else
       a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock()
     end
-    if spam.ability ~= a then
-      local feedback = not predicted
-      if feedback then
-        local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
-        feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
-      end
-      M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
+    local feedback = not predicted
+    if feedback then
+      local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
+      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
     end
+    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
   end
 end
 local deflectHooks = setmetatable({}, { __mode = "k" })
@@ -1728,7 +1726,7 @@ local function resolveSpamClick(a)
   if button and button:IsA("GuiButton") then
     local connectionsFor = env.getconnections or getconnections
     if type(connectionsFor) == "function" then
-      for _, name in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up" }) do
+      for _, name in ipairs({ "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }) do
         local ok, list = pcall(connectionsFor, button[name])
         if ok and type(list) == "table" then
           for _, connection in ipairs(list) do
@@ -1740,7 +1738,6 @@ local function resolveSpamClick(a)
             end
           end
         end
-        if #input.callbacks > 0 then break end
       end
     end
     if #input.callbacks > 0 then
@@ -1778,23 +1775,18 @@ local function sendSpamClick(a)
   local input = resolveSpamClick(a)
   local previous = lastClientClick(a)
   local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
-  local now = clock()
-  local count = 1 + floor(min(0.1, max(0, now - (spam.clickAt or now))) * CONFIG.spamCps)
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps
+  local count = max(1, floor(CONFIG.spamMultiplier)) * max(1, floor(CONFIG.spamWorkers))
+  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps * count
   for _ = 1, count do
     if not running or spam.ability ~= a then break end
     fireSpamClick(input, a)
   end
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
-  if not admitted and running and spam.ability == a and input.method ~= "native-fallback" then
+  if not admitted then
     spam.input = { method = "native-fallback", expires = clock() + 0.25 }
-    D.spamInputMethod = "native-fallback"
-    fireSpamClick(spam.input, a)
-    click = lastClientClick(a)
-    admitted = click ~= nil and click ~= previous
+    return false, 0
   end
-  if not admitted then return false, 0 end
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
   local after = type(a.ClickInstances) == "table" and #a.ClickInstances or before + 1
   return true, max(1, after - before)
