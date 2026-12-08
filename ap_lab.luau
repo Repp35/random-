@@ -1636,6 +1636,39 @@ local function spamPreflight(a, now, timeout)
   elseif inside and action == "stop" and reason == "unsafe-new-window" then
     action, reason = "queue", "full-radius"
   end
+  -- Anti-miss only on positive evidence, independently of combined radius.
+  -- Active cooldowns and predicted resets can be normal queued parries.
+  if action ~= "stop" and valid and usable and not s.grace and localCooldown(a, now) <= 0 then
+    local w = window(s.speed, s.training)
+    local uncertainty = min(frame, 0.05) + min(jitter * 2, 0.05)
+    local deadline = max(0, ping + w)
+    local lateAt = deadline + uncertainty
+    local horizon = min(1, lateAt + max(0.06, uncertainty))
+    local eta
+    if target ~= uid and target ~= spam.partnerId and finite(target) and target ~= 0 then
+      action, reason = "stop", "anti-miss-third-target"
+    elseif incoming then
+      eta = impact
+      if eta == nil and horizon > (lead or 0) then
+        eta = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), horizon, H)
+      end
+    elseif target == spam.partnerId and other then
+      local velocity = other.AssemblyLinearVelocity
+      local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, range(who), horizon, H)
+      if outward ~= nil then
+        local gap = max(0, (root.Position - other.Position).Magnitude - range() - range(who))
+        local speed = max(1, s.speed, s.maxSpeed or 0, M.maxSpeed or 0)
+        eta = outward + gap / speed
+      end
+    end
+    if eta ~= nil and eta > lateAt then
+      action, reason = "stop", "anti-miss-late-contact"
+    end
+    D.spamAntiMissEtaMs = eta and eta * 1000 or nil
+    D.spamAntiMissWindowMs = deadline * 1000
+  else
+    D.spamAntiMissEtaMs, D.spamAntiMissWindowMs = nil, nil
+  end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
 end
