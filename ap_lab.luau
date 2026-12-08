@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.7-server-flight-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.6-independent-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -904,7 +904,7 @@ bindReaders = function()
       local ok, s = pcall(M.rep.Decode, M.rep, packet)
       if ok then
         if acceptMatch(s, name) then
-          if s.grace or pressure.returned or (s.targetId == uid and s.noSpeedFeel) then
+          if s.grace or pressure.returned then
             wake()
           else
             queueWake()
@@ -1316,9 +1316,6 @@ function pressure:sample(s, old)
   elseif s.targetId == uid then
     local hidden = old.targetId == uid and finite(old.flightTime) and finite(s.flightTime)
       and s.flightTime < old.flightTime - 0.0001
-    if old.targetId ~= uid or hidden then
-      self.returnSerial = (self.returnSerial or 0) + 1
-    end
     local departed = self.departed
     if hidden or (old.targetId ~= uid and departed and departed.key == self.key) then
       self.returned = { stamp = s.serverTime, key = self.key }
@@ -1363,34 +1360,69 @@ local function readClash(now)
   end
 end
 local function localClash(now)
+  readClash(now)
+  local entry = clash.entry or clash.lastHit
+  if not entry or now - entry.at > entry.lifetime or not finite(clash.stamp)
+    or clash.stamp <= (clash.entryFloor or -INF) then
+    return false
+  end
+  local age = now - clash.parryClock
+  if age < -0.02 or age > entry.lifetime + ping or clash.ballTarget ~= clash.target then
+    return false
+  end
   local s = match.sample
-  if not s or not root or not H or s.targetId ~= uid or s.locked or s.possessed
-    or s.noSpeedFeel ~= true or not finite(s.flightTime) or s.flightTime < 0
-    or s.speed <= 0 or s.serverTime <= (match.departureFloor or -INF) then
-    return false
-  end
   local stamp = server()
-  local age = stamp - s.serverTime
-  if age < -0.02 or age > ageLimit("match")
-    or now - s.receivedAt > max(0.12, min(frame * 3, 0.3)) then
+  if clash.by == uid or clash.target ~= uid or clash.ballTarget ~= uid or not s or s.targetId ~= uid
+    or s.locked or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)
+    or s.serverTime < clash.stamp or stamp - s.serverTime < -0.02
+    or stamp - s.serverTime > ageLimit("match") or now - s.receivedAt > max(0.12, min(frame * 3, 0.3)) then
     return false
   end
-  -- StandardBall sets SpeedFeelOn = not IsInClash(target) at flight start
-  -- and transmits its inverse as noSpeedFeel in this very snapshot.
-  -- A stale/long flight must not turn approaching a player into a clash.
-  if s.flightTime > window(s) then
+  local id = clash.by
+  if id == uid then
+    id = clash.target
+  elseif clash.target ~= uid then
     return false
   end
+  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
+    return false
+  end
+  if id ~= clash.opponentId then
+    clash.opponentId, clash.opponent, clash.character, clash.root = id, nil, nil, nil
+    clash.nextResolve = 0
+  end
+  if not clash.opponent then
+    clash.opponent = Players:GetPlayerByUserId(id) or (M.practice and M.practice.Find(id))
+  end
+  local who = clash.opponent
+  local char = who and who.Character
+  if char ~= clash.character or not clash.root or not clash.root.Parent then
+    clash.character, clash.root = char, child(char, "HumanoidRootPart")
+  end
+  local other = clash.root
+  if not other then
+    return false
+  end
+  local ownRange = range()
+  local otherRange = who:GetAttribute("DeflectRange")
+  otherRange = finite(otherRange) and clamp(otherRange, CONFIG.radius, CONFIG.maxRadius) or CONFIG.radius
+  if otherRange > CONFIG.radius and M.deflect and M.deflect.IsCloseRally(who, otherRange) then
+    otherRange = CONFIG.radius
+  end
+  -- Activation has a physical bound; speed never turns it into 100+ studs.
+  local reach = ownRange + otherRange + H.kill
+  local delta = root.Position - other.Position
+  if delta:Dot(delta) > reach * reach then
+    return false
+  end
+  -- Use the server snapshot and its actual curved path, not a locally
+  -- predicted ball image that may already have been moved beside us.
   local velocity = root.AssemblyLinearVelocity
   velocity = vector(velocity) and velocity or ZERO
   local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, age, root.Position, velocity, range(), min(1, lead + CONFIG.step), H)
-  if not hit or hit > lead then
-    return false
-  end
-  clash.opponentId = clash.target == uid and finite(clash.by) and clash.by ~= uid and clash.by or nil
-  D.spamEntryFlightMs = s.flightTime * 1000
-  return true
+  local hit = predict(match, stamp - s.serverTime, root.Position, velocity, ownRange, min(1, lead + CONFIG.step), H)
+  D.spamEntryReach = reach
+  return hit ~= nil and hit <= lead
 end
 
 -- match transport
@@ -1483,7 +1515,6 @@ local function resetSpam()
   clash:forget()
   bind("spamCooldown", nil)
   spam.ability, spam.cooldownAt, spam.blocked, spam.stopStamp = nil, nil, false, nil
-  spam.stopReturnSerial = nil
   spam.nextAt, spam.ui, spam.uiActive, spam.uiDirty = nil, nil, nil, false
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
   spam.partnerId = nil
@@ -1616,7 +1647,6 @@ local function stopSpam(reason)
   clash:forget()
   bind("spamCooldown", nil)
   spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
-  spam.stopReturnSerial = pressure.returnSerial or 0
   spam.ability, spam.blocked, spam.nextAt, spam.ui, spam.uiDirty = nil, true, nil, nil, false
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
@@ -1663,9 +1693,7 @@ local function autoSpam(a, now)
   speed = finite(speed) and speed or lo
   local reach = CONFIG.maxRadius + max(0, speed) * window({ speed = speed })
   if spam.ability ~= a then
-    local freshReturn = (pressure.returnSerial or 0) > (spam.stopReturnSerial or 0)
-    local standard = (not spam.blocked or freshReturn
-      or (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))) and localClash(now)
+    local standard = (not spam.blocked or (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))) and localClash(now)
     local demand = not standard and pressureEntry(a, now)
     if not standard and not demand then
       return false
@@ -1677,7 +1705,7 @@ local function autoSpam(a, now)
     resetSpam()
     spam.ability = a
     spam.partnerId = partnerId
-    D.clashDetector = demand and ("pressure:" .. demand.reason) or "server-clash-flight"
+    D.clashDetector = demand and ("pressure:" .. demand.reason) or "confirmed-reciprocal-contact"
     if demand then
       log("spam-pressure", demand.reason)
     end
