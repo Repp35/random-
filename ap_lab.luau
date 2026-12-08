@@ -1414,9 +1414,6 @@ local function observeCooldown()
     remaining = node and node.Size.Y.Scale
   end
   spam.uiActive = cooldownInterval(spam, remaining, clock())
-  if spam.inFullRadius then
-    spam.cooldownAt = nil
-  end
   D.spamCooldownMs = spam.cooldownAt and (clock() - spam.cooldownAt) * 1000 or 0
 end
 local function cooldownChanged()
@@ -1626,12 +1623,9 @@ local function spamPreflight(a, now, timeout)
     end
     inside = D.spamDistanceSq <= fullRadius * fullRadius
   end
-  if spam.inFullRadius ~= inside then
-    spam.cooldownAt = nil
-  end
   spam.inFullRadius, D.spamInFullRadius = inside, inside
   observeCooldown()
-  if not inside and spam.cooldownAt and now >= spam.cooldownAt + timeout then
+  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
   local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
@@ -1659,30 +1653,6 @@ local function spamPreflight(a, now, timeout)
     end
   elseif inside and action == "stop" and reason == "unsafe-new-window" then
     action, reason = "queue", "full-radius"
-  end
-  -- Stop only when the predicted next contact approaches the deflection window.
-  if action ~= "stop" and valid and usable and (incoming or target == spam.partnerId) then
-    local w = window(s.speed, s.training)
-    local margin = min(w * 0.5, max(2 / CONFIG.spamCps, min(frame * 2, 0.05)) + min(jitter * 2, 0.05))
-    local deadline = max(0, ping + w - margin)
-    local eta
-    if incoming then
-      eta = impact or predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), 1, H)
-    elseif other then
-      local velocity = other.AssemblyLinearVelocity
-      local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, range(who), 1, H)
-      if outward ~= nil then
-        local gap = max(0, (root.Position - other.Position).Magnitude - range() - range(who))
-        eta = outward + gap / max(1, s.speed)
-      end
-    end
-    if eta ~= nil and eta >= deadline then
-      action, reason = "stop", "late-contact"
-    end
-    D.spamContactMs = eta and eta * 1000 or nil
-    D.spamWindowLimitMs = deadline * 1000
-  else
-    D.spamContactMs, D.spamWindowLimitMs = nil, nil
   end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
@@ -1898,7 +1868,7 @@ local function autoSpam(a, now)
   end
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
+  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
   local action, reason = spamPreflight(a, now, timeout)
   if action == "stop" then
