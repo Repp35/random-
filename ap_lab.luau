@@ -29,7 +29,7 @@ end
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 10,
+  spamCps = 13,
   muteSwordSounds = false,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
