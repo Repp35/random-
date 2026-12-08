@@ -192,6 +192,7 @@ local function recover(f, g, a, now, w, padding)
   end
   if cd <= 0 and not blocked then
     g.started, g.deadline, g.miss = nil, nil, nil
+    g.rescueAttempted = nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
   end
@@ -498,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "6.7-clash-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "6.8-fierce-rescue", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1828,6 +1829,20 @@ local function evaluate()
         log("match-rearm", "cooldown encerrado")
       end
       if blocked then
+        local fierce = M.client.Abilities[19]
+        local chat = child(Chat, "ChatInputBarConfiguration")
+        if red and f.sample and f.sample.targetId == uid and not f.sample.locked
+          and localCooldown(ab, now) > 0 and not guard.recovery.rescueAttempted
+          and not guard:blocked(now) and not UIS:GetFocusedTextBox() and not (chat and chat.IsFocused)
+          and type(fierce) == "table" and type(fierce.ActivateAndBlock) == "function"
+          and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
+          guard:bind()
+          guard.recovery.rescueAttempted = true
+          local ok, e = pcall(fierce.ActivateAndBlock, fierce)
+          if not ok then
+            report(e)
+          end
+        end
         D.spamming, D.status = false, "miss confirmado; aguardando cooldown"
         cancel()
         schedule(at)
