@@ -540,7 +540,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.13-HookedDeflect-8ms", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.14-UncappedDeflect-8ms", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -590,8 +590,7 @@ local minInterval, totalInterval, intervals = INF, 0, 0
 local spam = { ability = nil, cooldownAt = nil, blocked = false }
 local clash = { dirty = true, parryClock = -INF, nextResolve = 0 }
 local guard = { recovery = {}, active = {}, hooks = {} }
-local deflectHooks, deflectFunctionHooks = {}, {}
-local hookDeflectFunction = env.hookfunction or env.hookfunc or hookfunction or hookfunc
+local deflectHooks = {}
 local pressure = {}
 
 -- diagnostics
@@ -696,14 +695,6 @@ stop = function()
     end
   end
   table.clear(deflectHooks)
-  for target, hook in pairs(deflectFunctionHooks) do
-    hook.active = false
-    local ok, err = pcall(hookDeflectFunction, target, hook.original)
-    if not ok then
-      D.deflectHookRestoreError = tostring(err)
-    end
-  end
-  table.clear(deflectFunctionHooks)
   for c in pairs(connections) do
     c:Disconnect()
   end
@@ -1559,37 +1550,11 @@ local function resolveTransport()
   local a = ability()
   local ready = a ~= nil and type(a.SendPress) == "function"
     and M.ballFeel and M.animation and M.bindables and M.deflect
-  if ready and a.Deflect ~= uncappedDeflect then
-    local target = a.Deflect
-    local functionHook = deflectFunctionHooks[target]
-    if type(hookDeflectFunction) == "function" and not functionHook then
-      local hook = { active = true }
-      hook.wrapper = function(object, ...)
-        if hook.active and running and object.Owner == player then
-          return uncappedDeflect(object)
-        end
-        return hook.original(object, ...)
-      end
-      local ok, original = pcall(hookDeflectFunction, target, hook.wrapper)
-      if ok and type(original) == "function" then
-        hook.original = original
-        deflectFunctionHooks[target] = hook
-        functionHook = hook
-        D.deflectHookError = nil
-      else
-        D.deflectHookError = tostring(original)
-      end
-    end
-    deflectHooks[a] = {
-      original = rawget(a, "Deflect"),
-      replacement = uncappedDeflect,
-      functionHook = functionHook,
-    }
+  if ready and not deflectHooks[a] then
+    deflectHooks[a] = { original = rawget(a, "Deflect"), replacement = uncappedDeflect }
     a.Deflect = uncappedDeflect
   end
   D.matchTransport = "Deflect"
-  local hook = a and deflectHooks[a]
-  D.deflectHookMode = hook and hook.functionHook and "hookfunction" or "method"
   D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
   D.transportReady = D.localClickLimitRemoved
   D.requestedCps = CONFIG.clickCps
