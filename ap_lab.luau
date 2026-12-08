@@ -1595,7 +1595,7 @@ local function spamPreflight(a, now, timeout)
   end
   spam.inFullRadius, D.spamInFullRadius = inside, inside
   observeCooldown()
-  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
+  if not inside and spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
   local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
@@ -1616,7 +1616,7 @@ local function spamPreflight(a, now, timeout)
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
   if action == "wait" then
     action = "stop"
-  elseif inside and action == "stop" then
+  elseif inside and action == "stop" and reason == "unsafe-new-window" then
     action, reason = "queue", "full-radius"
   end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
