@@ -193,10 +193,7 @@ local function cadenceRisk(gap, cycle, impact, window, latency, uncertainty)
   local interval = max(CONFIG.matchGap, min(window, cycle) * CONFIG.spamCadenceFactor - uncertainty)
   return gap > interval and impact <= latency + max(0, window - uncertainty), interval
 end
-local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
-  if not fresh then
-    return "wait", "snapshot-gap"
-  end
+local function pressDecision(cooldown, _fresh, incoming, usable, impact, lead)
   if not usable then
     return "wait", "ball-unavailable"
   end
@@ -1614,13 +1611,8 @@ local function spamPreflight(a, now, timeout)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if inside and reason == "snapshot-gap" and usable then
-    action, reason = "queue", "full-radius"
-  elseif action == "wait" then
+  if action == "wait" then
     action = "stop"
-    if reason == "snapshot-gap" and not usable then
-      reason = "ball-unavailable"
-    end
   elseif inside and action == "stop" and reason == "unsafe-new-window" then
     action, reason = "queue", "full-radius"
   end
