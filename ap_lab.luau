@@ -3,6 +3,7 @@
 -- configuration
 local CONFIG = {
   clickCps = 90,
+  muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
   trainGap = 0.03,
@@ -619,6 +620,25 @@ local function bind(key, object, signal, callback)
     bindings[key] = { object = object, connection = track(signal:Connect(callback)) }
   end
 end
+-- sword audio
+local savedSwordSounds = player:GetAttribute("Setting_SwordSounds")
+local function muteSwordAudio()
+  if running and CONFIG.muteSwordSounds and player:GetAttribute("Setting_SwordSounds") ~= false then
+    player:SetAttribute("Setting_SwordSounds", false)
+  end
+end
+if CONFIG.muteSwordSounds then
+  track(player:GetAttributeChangedSignal("Setting_SwordSounds"):Connect(muteSwordAudio))
+  muteSwordAudio()
+  for _, node in ipairs(workspace:GetChildren()) do
+    local sound = node:IsA("BasePart") and node:FindFirstChildOfClass("Sound")
+    if sound and sound:GetAttribute("SFXKind") == "SwordSounds" then
+      sound:Stop()
+    end
+  end
+end
+
+-- scheduling
 local function queueWake()
   if not running or queued then
     return
@@ -690,6 +710,9 @@ stop = function()
   table.clear(hooks)
   table.clear(connections)
   table.clear(bindings)
+  if CONFIG.muteSwordSounds and player:GetAttribute("Setting_SwordSounds") == false then
+    player:SetAttribute("Setting_SwordSounds", savedSwordSounds)
+  end
   D.ready, D.phase = false, "stopped"
   if env.AutoParryLabStop == stop then
     env.AutoParryLabStop = nil
