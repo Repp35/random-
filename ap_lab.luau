@@ -400,12 +400,10 @@ if ... == "__AP_TEST__" then
 end
 
 -- services
-local Players, RS, Run, UIS, Chat, Tags =
+local Players, RS, Run, Tags =
   game:GetService("Players"),
   game:GetService("ReplicatedStorage"),
   game:GetService("RunService"),
-  game:GetService("UserInputService"),
-  game:GetService("TextChatService"),
   game:GetService("CollectionService")
 local player = assert(Players.LocalPlayer, "Execute no cliente")
 local uid, env, executorEnvironment = player.UserId, _G, false
@@ -568,7 +566,7 @@ for _, key in ipairs({
   S[key] = 0
 end
 local match, feeds, areas, M = feed(), setmetatable({}, { __mode = "k" }), {}, {}
-local H, mode, area, active, root, humanoid, character, ball, block, tap, chat
+local H, mode, area, active, root, humanoid, character, ball, block, tap
 local T = {
   Tag = "TrainingArea",
   DeflectDistance = 8.5,
@@ -669,12 +667,6 @@ local function schedule(at)
     timer, timerAt, lastEval = nil, INF, -INF
     wake()
   end)
-end
-local function typing()
-  if not chat or not chat.Parent then
-    chat = child(Chat, "ChatInputBarConfiguration")
-  end
-  return UIS:GetFocusedTextBox() or (chat and chat.IsFocused)
 end
 -- Preserva retornos sem table.pack/table.unpack em cada tick da habilidade.
 local function hook(object, method, before, after)
@@ -1321,7 +1313,7 @@ ClickInstance.__index = ClickInstance
 function ClickInstance:Update(dt) self.Time = max(0, self.Time - dt) end
 function ClickInstance:IsExpired() return self.Time <= 0 end
 local function uncappedDeflect(a)
-  if typing() or not a:IsOwnerAlive() then
+  if not a:IsOwnerAlive() then
     return
   end
   a.LastDeflectCallAt = clock()
@@ -1834,9 +1826,8 @@ local function autoSpam(a, now)
     stopSpam(reason)
     return false
   end
-  local focused = typing()
-  if focused or not a:IsOwnerAlive() then
-    stopSpam(focused and "typing" or "owner-dead")
+  if not a:IsOwnerAlive() then
+    stopSpam("owner-dead")
     return false
   end
   if not D.transportReady and not resolveTransport() then
@@ -1890,7 +1881,7 @@ end
 
 -- dispatch
 local function dispatch(f, a)
-  if f.spent or f.red ~= true or not running or typing() then
+  if f.spent or f.red ~= true or not running then
     return
   end
   local now, training = clock(), mode == "training"
@@ -2022,7 +2013,6 @@ local function evaluate()
           and localCooldown(a, now) > 0
           and not guard.recovery.rescueAttempted
           and not guard:blocked(now)
-          and not typing()
           and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive()
