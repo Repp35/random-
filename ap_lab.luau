@@ -145,6 +145,62 @@ local function confirm(f, now, stamp)
   return false
 end
 
+-- A positive local cooldown is still cancellable during the parry window.
+local function localCooldown(a, now)
+  local remaining = finite(a.Cooldown) and max(0, a.Cooldown) or 0
+  if finite(a.HeldServerCooldown) and finite(a.HeldServerCooldownAt) then
+    remaining = max(remaining, a.HeldServerCooldown - max(0, now - a.HeldServerCooldownAt))
+  end
+  return remaining
+end
+local function recover(f, g, a, now, w, padding)
+  if g.ability ~= a then
+    table.clear(g)
+    g.ability = a
+  end
+  local cd = localCooldown(a, now)
+  local pending = finite(a.PendingPredictUntil) and a.PendingPredictUntil or -INF
+  local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil or -INF
+  if cd > 0 then
+    local press = finite(a.PendingPressAt) and a.PendingPressAt or -INF
+    if not g.started or (press > g.started and press <= now) then
+      local shot = f.shot
+      g.started = press > -INF and press <= now and max(press, now - 2) or (shot and shot.at or now)
+      -- The server can add 150 ms for a new player. Allow the round trip
+      -- and any native prediction hold to settle before declaring a miss.
+      g.deadline = g.started + w + 0.15 + padding
+    end
+    g.deadline = max(g.deadline, pending + padding, predicted)
+  end
+  local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
+  if missed then
+    g.miss = true
+  end
+  local blocked = g.miss == true and (cd > 0 or max(pending, predicted) > now)
+  local shot = f.shot
+  local rearmed = false
+  local nextAt
+  if f.spent and shot and not shot.confirmed then
+    local expires = max(shot.expires or (shot.at + w + 0.15 + padding), pending + padding, predicted)
+    if now >= expires and cd <= 0 then
+      release(f, shot)
+      f.epoch, f.cache = f.epoch + 1, nil
+      rearmed = true
+    else
+      nextAt = expires > now and expires or now + cd
+    end
+  end
+  if cd <= 0 and not blocked then
+    g.started, g.deadline, g.miss = nil, nil, nil
+  elseif g.deadline and g.deadline > now then
+    nextAt = min(nextAt or INF, g.deadline)
+  end
+  if blocked then
+    nextAt = max(now + cd, pending + padding, predicted)
+  end
+  return blocked, nextAt, missed, rearmed
+end
+
 -- prediction
 local function contact(a, b, r2)
   local c = a:Dot(a) - r2
@@ -278,7 +334,8 @@ end
 
 -- tests
 if ... == "__AP_TEST__" then
-  return { feed = feed, reset = reset, color = color, accept = accept, contact = contact, predict = predict, step = step }
+  return { feed = feed, reset = reset, color = color, accept = accept, contact = contact, predict = predict, step = step,
+    reserve = reserve, confirm = confirm, recover = recover, localCooldown = localCooldown }
 end
 
 -- state
@@ -441,7 +498,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "6.4-clash-clicks", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "6.5-miss-abilities", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -490,6 +547,7 @@ local lastTarget
 local minInterval, totalInterval, intervals = INF, 0, 0
 local spam = { ability = nil, cooldownAt = nil, blocked = false }
 local clash = { dirty = true, parryClock = -INF, nextResolve = 0 }
+local guard = { recovery = {}, active = {}, hooks = {} }
 
 -- diagnostics
 local function server() return workspace:GetServerTimeNow() end
@@ -578,6 +636,12 @@ stop = function()
   running, queuedWake = false, false
   D.spamming = false
   cancel()
+  for a, hook in pairs(guard.hooks) do
+    if a[hook.method] == hook.wrapper then
+      a[hook.method] = hook.original
+    end
+  end
+  table.clear(guard.hooks)
   for c in pairs(connections) do
     c:Disconnect()
   end
@@ -823,6 +887,7 @@ bindReaders = function()
   if not M.rep then
     return
   end
+  guard:bind()
   local folder = child(RS, "Remotes")
   for _, name in ipairs({ "BallSyncData", "BallSnapshot" }) do
     local r = child(folder, name) or (name == "BallSyncData" and M.rep.remote or name == "BallSnapshot" and M.rep.snapshotRemote)
@@ -1078,6 +1143,122 @@ local function window(s)
   return max(0, w)
 end
 
+function guard:padding()
+  return ping * 2 + jitter * 2 + max(frame * 2, 0.035)
+end
+function guard:window()
+  local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
+  return window({ speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16) })
+end
+function guard:reserve(at, stamp)
+  local shot = reserve(match, at, stamp)
+  shot.expires = at + self:window() + 0.15 + self:padding()
+  return shot
+end
+function guard:blocked(now)
+  local reason, nextAt
+  if data(player, "AutoParry", false) == true then
+    reason = "AutoParry"
+  end
+  for id, state in pairs(self.active) do
+    if now >= state.untilAt then
+      self.active[id] = nil
+    else
+      reason = reason or (id == 4 and "imune" or id == 19 and "deflexo feroz" or "deflexo calmo")
+      nextAt = min(nextAt or INF, state.untilAt)
+    end
+  end
+  D.abilityPause = reason
+  return reason ~= nil, nextAt
+end
+function guard:bind()
+  local abilities = M.client and M.client.Abilities
+  if not abilities then
+    return
+  end
+  for _, id in ipairs({ 4, 19, 25 }) do
+    local a = abilities[id]
+    local method = id == 4 and "ClientImmunity" or "ActivateAndBlock"
+    if type(a) == "table" and type(a[method]) == "function" and not self.hooks[a] then
+      local original = a[method]
+      local wrapper = function(object, ...)
+        if running and object:IsOwnerAlive() and object:IsAvailable(false) then
+          -- Cover the native click and network transit before server acknowledgement.
+          self.active[id] = { untilAt = clock() + self:padding() + 0.25, pending = true }
+          cancel()
+        end
+        local result = table.pack(original(object, ...))
+        if running then
+          queueWake()
+        end
+        return table.unpack(result, 1, result.n)
+      end
+      self.hooks[a] = { method = method, original = original, wrapper = wrapper }
+      a[method] = wrapper
+    end
+  end
+  local folder = path(RS, "TS/GeneratedNetworkRemotes")
+  local function listen(key, id, callback)
+    local r = child(folder, "RE_" .. tostring(id))
+    r = remote(r) and r or nil
+    bind(key, r, r and r.OnClientEvent, callback)
+  end
+  listen("abilityGuard", 5.520474058077904e76, function(id, event, remaining)
+    if id ~= 4 and id ~= 19 and id ~= 25 then
+      return
+    end
+    if event == 5.93848805167512e76 and finite(remaining) then
+      if remaining > 0 then
+        -- CalmDeflect supplies one native click, but unlike FierceDeflect
+        -- the ball code does not grant it five seconds of automatic parries.
+        local duration = id == 19 and 5 or id == 25 and self:window() or 0.25
+        if id ~= 4 or not (self.active[4] and self.active[4].confirmed) then
+          self.active[id] = { untilAt = clock() + duration, pending = id == 4 }
+        end
+      else
+        self.active[id] = nil
+      end
+    elseif event == 1.853637948345756e76 then
+      self.active[id] = nil
+    end
+    lastEval = -INF
+    queueWake()
+  end)
+  listen("immunityStart", 5.2881199306010444e76, function(owner)
+    if owner == uid then
+      self.active[4] = { untilAt = clock() + 15, confirmed = true }
+      self.seededRoot = root
+      lastEval = -INF
+      queueWake()
+    end
+  end)
+  listen("immunityEnd", 3.5970522122095045e76, function(owner)
+    if owner == uid then
+      self.active[4] = nil
+      self.seededRoot = root
+      lastEval = -INF
+      queueWake()
+    end
+  end)
+  listen("parryConfirm", 9.611859444202098e76, function()
+    if confirm(match, clock()) then
+      S.confirmations = S.confirmations + 1
+    end
+    table.clear(self.recovery)
+    queueWake()
+  end)
+  -- Also recognize immunity when the AP starts after activation.
+  if root and self.seededRoot ~= root then
+    self.seededRoot = root
+    for _, node in ipairs(root:GetChildren()) do
+      if node:GetAttribute("ImmunityVFX") == true and not node:GetAttribute("FadingOut") then
+        self.active[4] = { untilAt = clock() + 15, confirmed = true }
+        break
+      end
+    end
+  end
+end
+
 -- local clash
 local function readClash(now)
   if not clash.dirty then
@@ -1187,6 +1368,10 @@ local function sendMatch(a)
   local count = type(clicks) == "table" and #clicks or nil
   local limit = clientLimit()
   local now = clock()
+  if guard:blocked(now) or (guard.recovery.miss and localCooldown(a, now) > 0) then
+    D.lastPressResult = "defense-paused"
+    return false
+  end
   -- Recheck the native limit immediately before the actual call.
   if limit <= 0 or (count and count >= limit) then
     D.lastPressResult = "client-cps-full"
@@ -1418,7 +1603,7 @@ local function autoSpam(a, now)
   end
   local shot
   if match.red == true and not match.spent then
-    shot = reserve(match, now, server())
+    shot = guard:reserve(now, server())
   end
   local ok, accepted = pcall(sendMatch, a)
   if not ok or not accepted then
@@ -1481,7 +1666,7 @@ local function dispatch(f, a)
     schedule(at)
     return
   end
-  local shot = reserve(f, now, server())
+  local shot = training and reserve(f, now, server()) or guard:reserve(now, server())
   local ok, e
   if training then
     ok, e = pcall(tap.Fire, tap)
@@ -1558,12 +1743,52 @@ local function evaluate()
         record(budgets.match, t, true)
         advanceMatchCadence(t, clientLimit())
         if red and not f.spent and f.sample and f.sample.targetId == uid then
-          reserve(f, t, server() - max(0, now - t))
+          guard:reserve(t, server() - max(0, now - t))
         end
       end
     end
+    local recoveryAt
+    if ab then
+      local blocked, at, missed, rearmed = recover(f, guard.recovery, ab, now, guard:window(), guard:padding())
+      recoveryAt = at
+      D.missLockout = blocked
+      if missed then
+        S.misses = S.misses + 1
+        log("match-miss", "janela encerrada com cooldown ativo")
+      end
+      if rearmed then
+        lastEval = -INF
+        log("match-rearm", "cooldown encerrado")
+      end
+      if blocked then
+        D.spamming, D.status = false, "miss confirmado; aguardando cooldown"
+        cancel()
+        schedule(at)
+        active = f
+        return
+      end
+    end
+    local protected, untilAt = guard:blocked(now)
+    if protected then
+      D.spamming, D.status = false, "aguardando habilidade: " .. D.abilityPause
+      cancel()
+      if untilAt then
+        schedule(untilAt)
+      end
+      active = f
+      return
+    end
     if autoSpam(ab, now) then
       active = f
+      return
+    end
+    if f.spent then
+      active = f
+      D.status = "aguardando resultado da defesa"
+      cancel()
+      if recoveryAt then
+        schedule(recoveryAt)
+      end
       return
     end
     if red ~= true then
@@ -1681,6 +1906,8 @@ local function observeParry()
     if confirm(match, clock(), t) then
       S.confirmations = S.confirmations + 1
     end
+    match.departureFloor = max(match.departureFloor or -INF, t)
+    table.clear(guard.recovery)
   end
 end
 local function maintenance()
@@ -1739,6 +1966,10 @@ end
 -- events
 local function resetMatch()
   resetSpam()
+  table.clear(guard.recovery)
+  table.clear(guard.active)
+  guard.seededRoot = nil
+  D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock = true, nil, -INF
   clash.opponentId, clash.opponent, clash.character, clash.root = nil, nil, nil, nil
   match = feed()
@@ -1779,7 +2010,7 @@ end
 for _, k in ipairs({ "CPS_LIMIT", "ClashHits", "ClashStartedAt" }) do
   track(workspace:GetAttributeChangedSignal(k):Connect(queueWake))
 end
-for _, k in ipairs({ "Lives", "DeflectRange" }) do
+for _, k in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(k):Connect(invalidateClash))
 end
 track(Run.Heartbeat:Connect(function(dt)
@@ -1800,3 +2031,4 @@ requestModules()
 print("[Auto Parry] Iniciado.")
 
 return stop
+
