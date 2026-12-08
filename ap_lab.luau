@@ -1434,7 +1434,7 @@ stopSpam = function(reason)
   cancel()
 end
 local function playerDied(who)
-  if mode ~= "match" then
+  if mode ~= "match" or not spam.ability or not who or who.UserId ~= spam.partnerId then
     return
   end
   readClash(clock())
@@ -1559,6 +1559,9 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
+  if not ball or not ball.Parent then
+    return "stop", "ball-unavailable"
+  end
   if guard.recovery.confirmedMiss then
     return "stop", "confirmed-miss"
   end
@@ -1583,7 +1586,7 @@ local function spamPreflight(a, now, timeout)
   local inside = false
   if root and other then
     local delta = root.Position - other.Position
-    local fullRadius = (range() + range(spam.targetPlayer) + H.kill) * 1.3
+    local fullRadius = range() + range(spam.targetPlayer) + H.kill
     D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
     if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
       return "stop", "player-far"
@@ -2256,15 +2259,7 @@ end))
 for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallTarget" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
-local lastClashHits = workspace:GetAttribute("ClashHits")
-track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(function()
-  local hits, previous = workspace:GetAttribute("ClashHits"), lastClashHits
-  lastClashHits = hits
-  if finite(previous) and previous > 0 and finite(hits) and hits <= 0 then
-    playerDied()
-  end
-  queueWake()
-end))
+track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(queueWake))
 for _, key in ipairs({ "CPS_LIMIT", "ClashStartedAt" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(queueWake))
 end
