@@ -22,7 +22,7 @@ do
     if ok then
       return chunk(marker, commitDate)
     end
-    warn("[Auto Parry] Loader: " .. tostring(chunk) .. "; usando versao local.")
+    warn("[Auto Parry] Loader indisponivel; usando versao local.")
   end
 end
 
@@ -2367,15 +2367,14 @@ bindTraining()
 resolveTransport()
 requestModules()
 do
-  local stamp = "horario do commit indisponivel"
+  local stamp = "horario indisponivel"
   if loadedMarker == "AutoParryLabLoader:v2" and type(loadedCommitDate) == "string" then
-    stamp = loadedCommitDate
     local ok, formatted = pcall(function()
       local date = DateTime.fromIsoDate(loadedCommitDate)
-      return os.date("!%d/%m/%Y %H:%M:%S", date.UnixTimestamp - 3 * 3600) .. " (UTC-3)"
+      return os.date("!%H:%M:%S", date.UnixTimestamp - 3 * 3600) .. " (UTC-3)"
     end)
     if ok then stamp = formatted end
   end
-  print("[Auto Parry] Iniciado. | Commit: " .. stamp)
+  print("[Auto Parry] Iniciado. | " .. stamp)
 end
 return stop
