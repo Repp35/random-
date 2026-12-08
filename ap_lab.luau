@@ -4,6 +4,7 @@
 local CONFIG = {
   clickCps = 90,
   spamCps = 50,
+  spamMultiplier = 5,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1709,6 +1710,7 @@ local function pressureEntry(a, now)
 end
 
 -- spam click engine
+local function connectionCallback(connection) return connection.Function end
 local function resolveSpamClick(a)
   local cached = spam.input
   local now = clock()
@@ -1727,7 +1729,10 @@ local function resolveSpamClick(a)
         local ok, list = pcall(connectionsFor, button[name])
         if ok and type(list) == "table" then
           for _, connection in ipairs(list) do
-            if type(connection.Fire) == "function" then
+            local readable, callback = pcall(connectionCallback, connection)
+            if readable and type(callback) == "function" then
+              input.callbacks[#input.callbacks + 1] = callback
+            elseif type(connection.Fire) == "function" then
               input.callbacks[#input.callbacks + 1] = connection
             end
           end
@@ -1750,7 +1755,7 @@ local function fireSpamClick(input, a)
   if input.method == "gui-signals" then
     for _, connection in ipairs(input.callbacks) do
       if not running or spam.ability ~= a then return end
-      connection:Fire()
+      if type(connection) == "function" then connection() else connection:Fire() end
     end
   elseif input.method == "virtual-input" then
     local button = input.button
@@ -1769,8 +1774,12 @@ local function sendSpamClick(a)
   local input = resolveSpamClick(a)
   local previous = lastClientClick(a)
   local before = type(a.ClickInstances) == "table" and #a.ClickInstances or 0
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
-  fireSpamClick(input, a)
+  local count = max(1, floor(CONFIG.spamMultiplier))
+  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, count, CONFIG.spamCps * count
+  for _ = 1, count do
+    if not running or spam.ability ~= a then break end
+    fireSpamClick(input, a)
+  end
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
   if not admitted then
@@ -1805,7 +1814,7 @@ local function autoSpam(a, now)
       return false
     end
     resetSpam()
-    spam.ability, spam.partnerId = a, partner
+    spam.ability, spam.partnerId, spam.clickAt = a, partner, now
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
     D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
@@ -1841,7 +1850,7 @@ local function autoSpam(a, now)
     stopSpam("cps-disabled")
     return false
   end
-  local at, deadline = max(now, budgets.match.cadenceAt or now), spam.cooldownAt and spam.cooldownAt + timeout or INF
+  local at, deadline = max(now, spam.clickAt or now), spam.cooldownAt and spam.cooldownAt + timeout or INF
   if deadline <= now then
     deadline = INF
   end
@@ -1870,11 +1879,16 @@ local function autoSpam(a, now)
   end
   local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
   record(budgets.match, sentAt, false)
-  budgets.match.cadenceAt = sentAt + 1 / limit
+  budgets.match.cadenceAt = sentAt + 1 / CONFIG.clickCps
   S.calls, S.spamCalls, D.spamming, D.status = S.calls + clicks, S.spamCalls + clicks, true, "spam de clash local"
   local current = clock()
+  local interval = 1 / limit
+  spam.clickAt = (spam.clickAt or sentAt) + interval
+  if spam.clickAt <= current then
+    spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
+  end
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(max(current, budgets.match.cadenceAt), deadline > current and deadline or INF)
+  spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
   schedule(spam.nextAt)
   return true
 end
