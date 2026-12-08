@@ -1181,7 +1181,7 @@ end
 function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
-  self.ownAt, self.ownPressAt, self.ownClick = nil, nil, nil
+  self.ownAt, self.ownPressAt, self.ownClick, self.ownCycle = nil, nil, nil, nil
 end
 function clash:hit(position, by, now)
   if not finite(by) or not vector(position) then
@@ -1190,6 +1190,7 @@ function clash:hit(position, by, now)
   if by == uid then
     local a = ability()
     local q = a and a.ClickInstances
+    self.ownCycle = self.ownAt and max(CONFIG.step, now - self.ownAt) or nil
     self.ownAt, self.ownPressAt = now, a and a.LastDeflectCallAt
     self.ownClick = type(q) == "table" and q[#q] or nil
   end
@@ -1620,84 +1621,85 @@ local function spamPreflight(a, now, timeout)
 end
 -- cadence admission
 local function cadenceEntry(a, now, s, stamp, partner)
-  local ownAt, hit = clash.ownAt, clash.lastHit
-  if
-    s.grace
-    or not ownAt
-    or now < ownAt
-    or now - ownAt > CONFIG.clashTargetAge
-    or not hit
-    or hit.by ~= partner
-    or hit.at < ownAt
-    or now - hit.at > CONFIG.clashRecent
-    or not finite(partner)
-    or partner == uid
-    or partner == 0
-    or clash.by ~= partner
-    or clash.target ~= uid
-    or clash.ballTarget ~= uid
-    or not finite(clash.stamp)
-    or s.serverTime < clash.stamp
-    or (s.possessed and not s.grace)
-    or s.speed <= 0
-  then
+  local hit = clash.lastHit
+  if not finite(partner) or partner == uid or partner == 0 or not hit
+    or (hit.by ~= uid and hit.by ~= partner) or now - hit.at > CONFIG.clashRecent
+    or not finite(clash.stamp) or clash.stamp <= (clash.entryFloor or -INF)
+    or now - clash.parryClock > CONFIG.clashTargetAge then
     return
   end
-  local click = lastClientClick(a)
-  if (click and click ~= clash.ownClick) or not finite(clash.ownPressAt) or a.LastDeflectCallAt ~= clash.ownPressAt then
+  local incoming = s.targetId == uid
+  if not incoming and (s.targetId ~= partner or clash.by ~= uid or clash.target ~= partner) then
     return
   end
-  local gap = clickGap(a, now)
-  if not gap then
+  if incoming and (clash.by ~= partner or clash.target ~= uid) then
     return
   end
-  local who = clash.opponentId == partner and clash.opponent or opponent(partner)
-  local other = child(who and who.Character, "HumanoidRootPart")
-  if not other then
+  local who, other = liveOpponent(partner)
+  if not who then
     return
   end
   local delta = root.Position - other.Position
-  if delta:Dot(delta) > CONFIG.clashPlayerDistance ^ 2 then
+  local distance = delta.Magnitude
+  if distance > CONFIG.clashPlayerDistance then
     return
+  end
+  local ownRange, otherRange = range(), range(who)
+  local fullRadius = ownRange + otherRange + H.kill
+  if not incoming and distance > fullRadius then
+    return
+  end
+  local gap = clickGap(a, now) or INF
+  local cycle = max(CONFIG.step, 2 * max(0, distance - ownRange - otherRange) / max(1, s.speed))
+  if finite(clash.ownCycle) and clash.ownAt and now - clash.ownAt <= CONFIG.clashTargetAge then
+    cycle = min(cycle, clash.ownCycle)
   end
   local w = window(s.speed, false)
   local uncertainty = min(frame, 0.05) + min(jitter * 2, 0.05)
-  if gap <= max(CONFIG.matchGap, min(w, now - ownAt) * CONFIG.spamCadenceFactor - uncertainty) then
+  local interval = max(CONFIG.matchGap, min(w, cycle) * CONFIG.spamCadenceFactor - uncertainty)
+  D.spamObservedCps, D.spamRequiredCps = gap < INF and gap > 0 and 1 / gap or 0, 1 / interval
+  if gap <= interval then
     return
   end
-  local impact =
-    predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, max(0.06, ping + max(0, w - uncertainty) + CONFIG.step)), H)
-  if impact == nil then
-    return
+  local impact
+  if incoming then
+    local lead = ping + max(0, w - uncertainty)
+    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, max(0.06, lead + CONFIG.step)), H)
+    if impact == nil or (distance > fullRadius and impact > lead) then
+      return
+    end
+  else
+    local velocity = other.AssemblyLinearVelocity
+    local horizon = min(1, max(0.06, ping + w + frame * 2))
+    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange, horizon, H)
+    if outward == nil then
+      return
+    end
+    impact = outward + cycle * 0.5
+    if impact > ping + max(w, cycle) + uncertainty then
+      return
+    end
   end
-  local risk, interval = cadenceRisk(gap, now - ownAt + impact, impact, w, ping, uncertainty)
-  D.spamObservedCps, D.spamRequiredCps, D.spamCadenceImpactMs = gap > 0 and 1 / gap or 0, 1 / interval, impact * 1000
-  if risk then
-    return true, partner, "cadence-deficit"
-  end
+  D.spamCadenceImpactMs, D.spamEntryReach = impact * 1000, fullRadius
+  return true, partner, incoming and "cadence-deficit" or "predicted-return"
 end
 local function pressureEntry(a, now)
   local s, stamp = match.sample, server()
-  if
-    not s
-    or not root
-    or match.red ~= true
-    or s.targetId ~= uid
-    or s.locked
-    or guard.recovery.miss
-    or guard:blocked(now)
-    or s.serverTime <= (match.departureFloor or -INF)
-    or not fresh(s, now, stamp)
-  then
+  if not s or not root or s.locked or guard.recovery.miss or guard:blocked(now)
+    or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) or not fresh(s, now, stamp) then
     return
   end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then
     return
   end
-  local partner = clash.by == uid and clash.target or clash.by
+  local partner = clash.by == uid and clash.target or clash.target == uid and clash.by or nil
+  local incoming = s.targetId == uid
+  if incoming and s.serverTime <= (match.departureFloor or -INF) then
+    return
+  end
   local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
-  if s.grace and s.serverTime > pressStamp then
+  if incoming and s.grace and s.serverTime > pressStamp then
     return true, finite(partner) and partner ~= uid and partner ~= 0 and partner or nil, "server-grace"
   end
   return cadenceEntry(a, now, s, stamp, partner)
@@ -1714,10 +1716,8 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
-    local standard, demand, partner, reason = localClash(now), false, nil, nil
-    if not standard then
-      demand, partner, reason = pressureEntry(a, now)
-    end
+    local demand, partner, reason = pressureEntry(a, now)
+    local standard = not demand and localClash(now)
     if not standard and not demand then
       return false
     end
