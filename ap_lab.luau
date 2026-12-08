@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "7.3-strict-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.4-live-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -1332,20 +1332,7 @@ function clash:hit(position, by, now)
   if not finite(by) or not vector(position) then
     return
   end
-  local previous = self.lastHit
-  local lifetime = CONFIG.spamCooldownFast + min(jitter * 2, 0.05) + min(frame, 0.025)
-  -- Count consecutive alternating server parries with the same partner.
-  -- One return or one nearby player is not a sustained clash.
-  if previous and previous.by ~= by and (previous.by == uid or by == uid)
-    and now - previous.at <= lifetime then
-    local partner = by == uid and previous.by or by
-    local prior = self.entry
-    local hits = prior and prior.partner == partner and now - prior.at <= prior.lifetime and prior.hits + 1 or 2
-    self.entry = partner ~= 0 and { partner = partner, at = now, lifetime = lifetime, hits = hits } or nil
-  else
-    self.entry = nil
-  end
-  self.lastHit = { by = by, at = now, lifetime = lifetime }
+  self.lastHit = { by = by, at = now, position = position }
 end
 local function readClash(now)
   if not clash.dirty then
@@ -1363,9 +1350,8 @@ local function readClash(now)
 end
 local function localClash(now)
   readClash(now)
-  local entry = clash.entry
-  if not entry or entry.hits < 3 or now - entry.at > entry.lifetime or not finite(clash.stamp)
-    or clash.stamp <= (clash.entryFloor or -INF) then
+  -- Admit the current confirmed return directly; no hit count or debounce.
+  if not finite(clash.stamp) or clash.stamp <= (clash.entryFloor or -INF) then
     return false
   end
   local s = match.sample
@@ -1377,7 +1363,8 @@ local function localClash(now)
     return false
   end
   local age = now - clash.parryClock
-  if age < -0.02 or age > entry.lifetime + ping or clash.ballTarget ~= clash.target then
+  local freshness = CONFIG.spamCooldownFast + min(jitter * 2, 0.05) + min(frame, 0.025)
+  if age < -0.02 or age > freshness + ping or clash.ballTarget ~= clash.target then
     return false
   end
   local id = clash.by
@@ -1386,7 +1373,7 @@ local function localClash(now)
   elseif clash.target ~= uid then
     return false
   end
-  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
+  if not finite(id) or id == uid or not root then
     return false
   end
   if id ~= clash.opponentId then
