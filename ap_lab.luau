@@ -16,6 +16,7 @@ local CONFIG = {
   maxRadius = 16,
   rallyAge = 2,
   apWindowFactor = 0.4,
+  apSpeedDivisor = 9.5,
   spamCooldownSlow = 0.45,
   spamCooldownFast = 0.2,
   clashRecent = 0.7,
@@ -1322,6 +1323,7 @@ local function uncappedDeflect(a)
   end
   a.LastDeflectCallAt = clock()
   a.ClickInstances[#a.ClickInstances + 1] = setmetatable({ Time = 1 }, ClickInstance)
+  a:SendPress(1)
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
     M.animation:SendStatus("BlockStatus", 1)
@@ -1343,7 +1345,6 @@ local function uncappedDeflect(a)
     end
     M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
   end
-  a:SendPress(1)
 end
 local deflectHooks = setmetatable({}, { __mode = "k" })
 local function resolveTransport()
@@ -1870,6 +1871,10 @@ local function autoSpam(a, now)
   end
   local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
   local ok, admitted, clicks = pcall(sendSpamBurst, a)
+  if not running or spam.ability ~= a then
+    if shot then release(match, shot) end
+    return true
+  end
   if not ok or not admitted then
     if shot then
       release(match, shot)
@@ -2097,7 +2102,10 @@ local function evaluate()
   local early = max(0, w - uncertainty)
   if not s.training then
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
-    early = min(early, max(0, w * CONFIG.apWindowFactor))
+    local speedRadius = clamp(1 + floor(s.speed / CONFIG.apSpeedDivisor), 1, 300)
+    local speedLead = max(0, (speedRadius - radius) / max(s.speed, 1))
+    early = min(early, max(0, w * CONFIG.apWindowFactor, speedLead))
+    D.speedLeadMs = speedLead * 1000
     D.roundTripMs, D.earlyMs, D.rallyWeight, D.windowMs = round and round * 1000 or nil, early * 1000, 0, w * 1000
     D.syncTarget, D.snapshotTarget = M.rep.syncData and M.rep.syncData.TargetPlayerID, s.targetId
   end
