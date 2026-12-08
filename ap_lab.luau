@@ -1421,6 +1421,9 @@ local function resetSpam()
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
 stopSpam = function(reason)
+  if spam.ability then
+    D.spamRearmAt = clock() + 0.1
+  end
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
@@ -1840,6 +1843,10 @@ do
     local enabled, elapsed, sending = false, 0, false
     local manual = {}
     local function setEnabled(value)
+      if value and clock() < (D.spamRearmAt or 0) then return end
+      if enabled and not value then
+        D.spamRearmAt = clock() + 0.1
+      end
       enabled, elapsed = value, 0
       table.clear(manual)
       button.Text = value and "MANUAL SPAM: ON" or "MANUAL SPAM: OFF"
@@ -1850,6 +1857,7 @@ do
     end))
     track(Run.Heartbeat:Connect(function(dt)
       if not running or not enabled or sending then return end
+      if clock() < (D.spamRearmAt or 0) then return end
       if mode ~= "match" or spam.ability or not ball or not ball.Parent or CONFIG.spamCps <= 0 then
         elapsed = 0
         table.clear(manual)
@@ -1905,6 +1913,7 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
+    if now < (D.spamRearmAt or 0) then return false end
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
