@@ -1,32 +1,60 @@
--- Auto Parry Lab | Configuracao, previsao, integracao e ciclo de vida.
+-- [[ auto parry lab ]]
+
+-- configuration
 local CONFIG = {
-  clickCps = 50, matchGap = 0.008, trainGap = 0.03, matchAge = 0.5, trainAge = 0.6,
-  step = 1 / 128, radius = 8.5, maxRadius = 16, rallyAge = 2, apWindowFactor = 0.4,
-  spamCooldownSlow = 0.45, spamCooldownFast = 0.2, clashRecent = 0.7,
-  clashTargetAge = 1.75, clashPlayerDistance = 35,
+  clickCps = 50,
+  matchGap = 0.008,
+  trainGap = 0.03,
+  matchAge = 0.5,
+  trainAge = 0.6,
+  step = 1 / 128,
+  radius = 8.5,
+  maxRadius = 16,
+  rallyAge = 2,
+  apWindowFactor = 0.4,
+  spamCooldownSlow = 0.45,
+  spamCooldownFast = 0.2,
+  clashRecent = 0.7,
+  clashTargetAge = 1.75,
+  clashPlayerDistance = 35,
 }
+
+-- helpers
 local abs, min, max, clamp, floor, sqrt = math.abs, math.min, math.max, math.clamp, math.floor, math.sqrt
 local clock, INF, ZERO = os.clock, math.huge, Vector3.zero
 local function finite(n) return type(n) == "number" and n == n and abs(n) < INF end
 local function vector(v) return typeof(v) == "Vector3" and finite(v.X) and finite(v.Y) and finite(v.Z) end
 local function child(p, name) return p and p:FindFirstChild(name) end
 local function path(p, names)
-  for name in names:gmatch("[^/]+") do p = child(p, name); if not p then return end end
+  for name in names:gmatch("[^/]+") do
+    p = child(p, name)
+    if not p then
+      return
+    end
+  end
   return p
 end
 local function remote(r) return r and r.Parent and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) end
+
+-- flights
 local function feed() return { epoch = 0, floor = -INF, spent = false, shots = {} } end
 local function reset(f, reason)
-  if f.sample then f.floor = max(f.floor, f.sample.serverTime) end
+  if f.sample then
+    f.floor = max(f.floor, f.sample.serverTime)
+  end
   f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache = nil, nil, nil, nil, false, nil, nil
   f.epoch, f.shots, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, {}, nil, nil, nil, reason
 end
 local function color(f, red, now)
-  if type(red) ~= "boolean" or f.red == red then return false end
+  if type(red) ~= "boolean" or f.red == red then
+    return false
+  end
   local old = f.red
   f.red = red
   if not red then
-    if old and f.shot then f.departed = now end
+    if old and f.shot then
+      f.departed = now
+    end
     return false
   end
   local elapsed = f.departed and f.shot and now - f.shot.at
@@ -36,21 +64,41 @@ local function color(f, red, now)
   return true
 end
 local function accept(f, s, now, serverTime, maxAge)
-  if type(s) ~= "table" or not finite(s.serverTime) or not vector(s.position) or not vector(s.direction)
-    or not finite(s.speed) or s.speed < 0 or not finite(s.targetId) or s.targetId % 1 ~= 0 then
+  if
+    type(s) ~= "table"
+    or not finite(s.serverTime)
+    or not vector(s.position)
+    or not vector(s.direction)
+    or not finite(s.speed)
+    or s.speed < 0
+    or not finite(s.targetId)
+    or s.targetId % 1 ~= 0
+  then
     return false, "invalid"
   end
-  if s.training and not vector(s.velocity) then return false, "velocity" end
+  if s.training and not vector(s.velocity) then
+    return false, "velocity"
+  end
   local age, old = serverTime - s.serverTime, f.sample
-  if age < -0.02 or age > maxAge or s.serverTime <= f.floor then return false, "age" end
-  if old and s.serverTime < old.serverTime then return false, "order" end
+  if age < -0.02 or age > maxAge or s.serverTime <= f.floor then
+    return false, "age"
+  end
+  if old and s.serverTime < old.serverTime then
+    return false, "order"
+  end
   if s.seq ~= nil then
-    if not finite(s.seq) or s.seq % 1 ~= 0 or s.seq < 0 or s.seq > 65535 then return false, "seq" end
+    if not finite(s.seq) or s.seq % 1 ~= 0 or s.seq < 0 or s.seq > 65535 then
+      return false, "seq"
+    end
     if f.seq ~= nil then
       local delta = (s.seq - f.seq) % 65536
-      if delta == 0 or delta > 32768 then return false, "order" end
+      if delta == 0 or delta > 32768 then
+        return false, "order"
+      end
     end
-  elseif old and s.serverTime == old.serverTime then return false, "order" end
+  elseif old and s.serverTime == old.serverTime then
+    return false, "order"
+  end
   s = table.clone(s)
   s.receivedAt, f.seq, f.sample = now, s.seq or f.seq, s
   -- O cache e reutilizado; a identidade da amostra invalida seu conteudo.
@@ -58,14 +106,21 @@ local function accept(f, s, now, serverTime, maxAge)
 end
 local function reserve(f, now, stamp)
   local shot, q = { at = now, stamp = stamp, epoch = f.epoch }, f.shots
-  while q[1] and now - q[1].at > 2 do table.remove(q, 1) end
+  while q[1] and now - q[1].at > 2 do
+    table.remove(q, 1)
+  end
   q[#q + 1], f.shot, f.spent = shot, shot, true
   return shot
 end
 local function release(f, shot)
-  if f.shot == shot then f.shot, f.spent = nil, false end
+  if f.shot == shot then
+    f.shot, f.spent = nil, false
+  end
   for i = #f.shots, 1, -1 do
-    if f.shots[i] == shot then table.remove(f.shots, i); break end
+    if f.shots[i] == shot then
+      table.remove(f.shots, i)
+      break
+    end
   end
 end
 local function confirm(f, now, stamp)
@@ -74,13 +129,19 @@ local function confirm(f, now, stamp)
     local shot = f.shots[i]
     if now - shot.at <= 2 and (stamp and shot.stamp <= stamp + 0.02 or not stamp and not shot.confirmed) then
       selected = shot
-      if stamp then break end
+      if stamp then
+        break
+      end
     end
   end
-  if not selected or selected.confirmed then return false end
+  if not selected or selected.confirmed then
+    return false
+  end
   selected.confirmed = true
   return true
 end
+
+-- cooldown
 local function localCooldown(a, now)
   local remaining = finite(a.Cooldown) and max(0, a.Cooldown) or 0
   if finite(a.HeldServerCooldown) and finite(a.HeldServerCooldownAt) then
@@ -89,27 +150,47 @@ local function localCooldown(a, now)
   return remaining
 end
 local function cooldownInterval(state, remaining, now)
-  if not finite(remaining) then return end
+  if not finite(remaining) then
+    return
+  end
   state.cooldownAt = remaining > 0 and (state.cooldownAt or now) or nil
   return remaining > 0
 end
 local function returnFlight(f, old, s, id)
-  if not old or old.targetId ~= id or s.targetId ~= id or s.serverTime <= old.serverTime
-    or not finite(old.flightTime) or not finite(s.flightTime) or s.flightTime >= old.flightTime - 0.0001 then
+  if
+    not old
+    or old.targetId ~= id
+    or s.targetId ~= id
+    or s.serverTime <= old.serverTime
+    or not finite(old.flightTime)
+    or not finite(s.flightTime)
+    or s.flightTime >= old.flightTime - 0.0001
+  then
     return false
   end
   f.epoch, f.spent, f.shot = f.epoch + 1, false, nil
   return true
 end
 local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
-  if not fresh then return "wait", "snapshot-gap" end
-  if not usable then return "wait", "ball-unavailable" end
-  if cooldown > 0 then return "queue" end
-  if incoming and impact ~= nil and impact <= lead then return "press" end
+  if not fresh then
+    return "wait", "snapshot-gap"
+  end
+  if not usable then
+    return "wait", "ball-unavailable"
+  end
+  if cooldown > 0 then
+    return "queue"
+  end
+  if incoming and impact ~= nil and impact <= lead then
+    return "press"
+  end
   return "stop", "unsafe-new-window"
 end
 local function recover(f, g, a, now, window, padding)
-  if g.ability ~= a then table.clear(g); g.ability = a end
+  if g.ability ~= a then
+    table.clear(g)
+    g.ability = a
+  end
   local cd = localCooldown(a, now)
   local pending = finite(a.PendingPredictUntil) and a.PendingPredictUntil or -INF
   local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil or -INF
@@ -122,7 +203,9 @@ local function recover(f, g, a, now, window, padding)
     g.deadline = max(g.deadline, pending + padding, predicted)
   end
   local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
-  if missed then g.miss = true end
+  if missed then
+    g.miss = true
+  end
   local blocked, rearmed, nextAt = g.miss == true and (cd > 0 or max(pending, predicted) > now), false, nil
   local shot = f.shot
   if f.spent and shot and not shot.confirmed then
@@ -130,32 +213,45 @@ local function recover(f, g, a, now, window, padding)
     if now >= expires and cd <= 0 then
       release(f, shot)
       f.epoch, rearmed = f.epoch + 1, true
-    else nextAt = expires > now and expires or now + cd end
+    else
+      nextAt = expires > now and expires or now + cd
+    end
   end
   if cd <= 0 and not blocked then
     g.started, g.deadline, g.miss, g.rescueAttempted = nil, nil, nil, nil
-  elseif g.deadline and g.deadline > now then nextAt = min(nextAt or INF, g.deadline) end
-  if blocked then nextAt = max(now + cd, pending + padding, predicted) end
+  elseif g.deadline and g.deadline > now then
+    nextAt = min(nextAt or INF, g.deadline)
+  end
+  if blocked then
+    nextAt = max(now + cd, pending + padding, predicted)
+  end
   return blocked, nextAt, missed, rearmed
 end
 
--- Previsao: mesma integracao de 128 Hz, sem criar tabelas por avaliacao.
+-- prediction
 local function contact(a, b, radiusSq)
   local c = a:Dot(a) - radiusSq
-  if c <= 0 then return 0 end
+  if c <= 0 then
+    return 0
+  end
   local delta = b - a
   local aa, ab = delta:Dot(delta), a:Dot(delta)
-  if aa < 1e-12 or ab >= 0 then return end
+  if aa < 1e-12 or ab >= 0 then
+    return
+  end
   local discriminant = ab * ab - aa * c
-  if discriminant < 0 then return end
+  if discriminant < 0 then
+    return
+  end
   local t = (-ab - sqrt(discriminant)) / aa
-  if t >= 0 and t <= 1 then return t end
+  if t >= 0 and t <= 1 then
+    return t
+  end
 end
 local function copyMotion(to, from)
   to.p, to.d, to.speed, to.accel, to.cap = from.p, from.d, from.speed, from.accel, from.cap
   to.curve, to.curveMax, to.axis, to.flight = from.curve, from.curveMax, from.axis, from.flight
-  to.bounces, to.grace, to.oldGrace, to.possessed, to.feel =
-    from.bounces, from.grace, from.oldGrace, from.possessed, from.feel
+  to.bounces, to.grace, to.oldGrace, to.possessed, to.feel = from.bounces, from.grace, from.oldGrace, from.possessed, from.feel
 end
 local function step(q, dt, goal, h)
   local old = q.p
@@ -163,10 +259,13 @@ local function step(q, dt, goal, h)
   local distance = offset.Magnitude
   local toward, free = distance > 0.01 and offset / distance or q.d, q.possessed and not q.grace
   local feelDistance = distance
-  if free then feelDistance = nil end
+  if free then
+    feelDistance = nil
+  end
   local travel = q.speed * h.feel(feelDistance, h.kill, q.flight, q.speed, q.feel) * dt
   local p
-  if free then p = old + q.d * travel
+  if free then
+    p = old + q.d * travel
   elseif q.grace then
     p = q.oldGrace and old:Lerp(goal, min(dt * 6, 1)) or (distance <= travel and goal or old + toward * travel)
   else
@@ -179,16 +278,22 @@ local function step(q, dt, goal, h)
         q.bounces, q.d, q.axis, q.curve = q.bounces - 1, bounced, nil, 0
         q.curveMax = h.curve(p, goal, q.speed)
       end
-    else p = old + direction * travel end
+    else
+      p = old + direction * travel
+    end
   end
-  if p.Y < 0 then p = Vector3.new(p.X, 0, p.Z) end
+  if p.Y < 0 then
+    p = Vector3.new(p.X, 0, p.Z)
+  end
   p = h.bounds(p, goal)
   if not q.grace then
     local delta = p - old
     local norm = delta:Dot(delta)
     local nearest = norm > 1e-12 and old + delta * clamp((goal - old):Dot(delta) / norm, 0, 1) or old
     local separation = nearest - goal
-    if separation:Dot(separation) <= h.kill2 then p = nearest end
+    if separation:Dot(separation) <= h.kill2 then
+      p = nearest
+    end
   end
   q.p, q.speed, q.curve, q.flight = p, clamp(q.speed + q.accel * dt, 0, q.cap), min(q.curve + dt, q.curveMax), q.flight + dt
   return old, p
@@ -203,54 +308,91 @@ local function predict(f, age, own, velocity, radius, horizon, h)
     return hit and hit * horizon
   end
   local cache = f.cache
-  if not cache then cache = { state = {}, work = {} }; f.cache = cache end
+  if not cache then
+    cache = { state = {}, work = {} }
+    f.cache = cache
+  end
   local q, count, index = cache.work, floor(age / CONFIG.step), 0
   local reusable = cache.sample == s and cache.root == own and cache.helpers == h and cache.count <= count
   if reusable then
     copyMotion(q, cache.state)
     index = cache.count
   else
-    q.p, q.d, q.speed, q.accel, q.cap = s.position,
-      s.direction.Magnitude > 0.01 and s.direction.Unit or Vector3.new(0, 0, 1), s.speed, s.accel, max(s.maxSpeed, s.speed)
+    q.p, q.d, q.speed, q.accel, q.cap =
+      s.position, s.direction.Magnitude > 0.01 and s.direction.Unit or Vector3.new(0, 0, 1), s.speed, s.accel, max(s.maxSpeed, s.speed)
     q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
-    q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0,
-      s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
+    q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
   end
-  while index < count do step(q, CONFIG.step, own, h); index = index + 1 end
-  if cache.lastRoot ~= own then cache.sample = nil
+  while index < count do
+    step(q, CONFIG.step, own, h)
+    index = index + 1
+  end
+  if cache.lastRoot ~= own then
+    cache.sample = nil
   elseif count > 0 and (not reusable or cache.count ~= count) then
     copyMotion(cache.state, q)
     cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
   end
   cache.lastRoot = own
   local remainder = age - count * CONFIG.step
-  if remainder > 0.0001 then step(q, remainder, own, h) end
+  if remainder > 0.0001 then
+    step(q, remainder, own, h)
+  end
   local delta = q.p - own
-  if delta:Dot(delta) <= radiusSq then return 0 end
+  if delta:Dot(delta) <= radiusSq then
+    return 0
+  end
   local t, startRoot = 0, own
   while t < horizon - 0.000001 do
     local dt = min(CONFIG.step, horizon - t)
     local endRoot = own + velocity * min(t + dt, 0.12)
     local a, b = step(q, dt, endRoot, h)
     local hit = contact(a - startRoot, b - endRoot, radiusSq)
-    if hit then return t + dt * hit end
+    if hit then
+      return t + dt * hit
+    end
     t, startRoot = t + dt, endRoot
   end
 end
+
+-- test exports
 if ... == "__AP_TEST__" then
-  return { feed = feed, reset = reset, color = color, accept = accept, contact = contact, predict = predict, step = step,
-    reserve = reserve, confirm = confirm, recover = recover, localCooldown = localCooldown,
-    cooldownInterval = cooldownInterval, returnFlight = returnFlight, pressDecision = pressDecision }
+  return {
+    feed = feed,
+    reset = reset,
+    color = color,
+    accept = accept,
+    contact = contact,
+    predict = predict,
+    step = step,
+    reserve = reserve,
+    confirm = confirm,
+    recover = recover,
+    localCooldown = localCooldown,
+    cooldownInterval = cooldownInterval,
+    returnFlight = returnFlight,
+    pressDecision = pressDecision,
+  }
 end
 
-local Players, RS, Run, UIS, Chat, Tags = game:GetService("Players"), game:GetService("ReplicatedStorage"),
-  game:GetService("RunService"), game:GetService("UserInputService"), game:GetService("TextChatService"), game:GetService("CollectionService")
+-- services
+local Players, RS, Run, UIS, Chat, Tags =
+  game:GetService("Players"),
+  game:GetService("ReplicatedStorage"),
+  game:GetService("RunService"),
+  game:GetService("UserInputService"),
+  game:GetService("TextChatService"),
+  game:GetService("CollectionService")
 local player = assert(Players.LocalPlayer, "Execute no cliente")
 local uid, env, executorEnvironment = player.UserId, _G, false
 if type(getgenv) == "function" then
   local ok, value = pcall(getgenv)
-  if ok and type(value) == "table" then env, executorEnvironment = value, true end
+  if ok and type(value) == "table" then
+    env, executorEnvironment = value, true
+  end
 end
+
+-- access
 local accessState = { mode = "checking", binding = "none" }
 do
   local USERS = { "Renannnhh", "Charlin_alemanha", "Nixon1_l", "Naosonixo1_l", "xXdemesquitaXx", "KGie2tn236h00ZN" }
@@ -258,22 +400,39 @@ do
   local readLocal, writeLocal = env.readfile or readfile, env.writefile or writefile
   local requestHttp = env.request or env.http_request or request or http_request
   local provider = env.syn or syn
-  if type(requestHttp) ~= "function" then requestHttp = type(provider) == "table" and provider.request or nil end
+  if type(requestHttp) ~= "function" then
+    requestHttp = type(provider) == "table" and provider.request or nil
+  end
   local identify = env.identifyexecutor or env.getexecutorname or identifyexecutor or getexecutorname
   local identified, name = false, nil
-  if type(identify) == "function" then identified, name = pcall(identify) end
+  if type(identify) == "function" then
+    identified, name = pcall(identify)
+  end
   local capable, method = pcall(function() return game.HttpGet end)
-  if not executorEnvironment or not identified or type(name) ~= "string" or not name:find("%S")
-    or type(readLocal) ~= "function" or type(writeLocal) ~= "function"
-    or not (type(requestHttp) == "function" or capable and type(method) == "function") then
-    warn("[Auto Parry] Execucao encerrada: ambiente incompativel."); return
+  if
+    not executorEnvironment
+    or not identified
+    or type(name) ~= "string"
+    or not name:find("%S")
+    or type(readLocal) ~= "function"
+    or type(writeLocal) ~= "function"
+    or not (type(requestHttp) == "function" or capable and type(method) == "function")
+  then
+    warn("[Auto Parry] Execucao encerrada: ambiente incompativel.")
+    return
   end
   local function ipv4(value)
-    if type(value) ~= "string" then return end
+    if type(value) ~= "string" then
+      return
+    end
     local a, b, c, d = value:match("^%s*(%d+)%.(%d+)%.(%d+)%.(%d+)%s*$")
-    if not a then return end
+    if not a then
+      return
+    end
     a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-    if a <= 255 and b <= 255 and c <= 255 and d <= 255 then return string.format("%d.%d.%d.%d", a, b, c, d) end
+    if a <= 255 and b <= 255 and c <= 255 and d <= 255 then
+      return string.format("%d.%d.%d.%d", a, b, c, d)
+    end
   end
   local function publicIP()
     local body
@@ -281,35 +440,54 @@ do
       local ok, response = pcall(requestHttp, { Url = IP_URL, Method = "GET" })
       if ok and type(response) == "table" then
         local status = response.StatusCode or response.Status
-        if type(status) == "number" and status >= 200 and status < 300 then body = response.Body end
+        if type(status) == "number" and status >= 200 and status < 300 then
+          body = response.Body
+        end
       end
     end
     if type(body) ~= "string" then
       local ok, response = pcall(function() return game:HttpGet(IP_URL) end)
-      if ok then body = response end
+      if ok then
+        body = response
+      end
     end
-    if type(body) ~= "string" or #body > 4096 then return end
+    if type(body) ~= "string" or #body > 4096 then
+      return
+    end
     local ok, record = pcall(Http.JSONDecode, Http, body)
     return ipv4(ok and type(record) == "table" and record.ip or body)
   end
   local function readBinding()
     local ok, raw = pcall(readLocal, FILE)
-    if not ok or type(raw) ~= "string" or #raw > 4096 then return end
+    if not ok or type(raw) ~= "string" or #raw > 4096 then
+      return
+    end
     local decoded, record = pcall(Http.JSONDecode, Http, raw)
-    if not decoded or type(record) ~= "table" or record.version ~= 1 then return end
+    if not decoded or type(record) ~= "table" or record.version ~= 1 then
+      return
+    end
     local index, owner = record.allowedIndex, record.ownerUserId
-    if not finite(index) or index % 1 ~= 0 or not USERS[index] or not finite(owner) or owner % 1 ~= 0 or owner <= 0 then return end
+    if not finite(index) or index % 1 ~= 0 or not USERS[index] or not finite(owner) or owner % 1 ~= 0 or owner <= 0 then
+      return
+    end
     record.ip = ipv4(record.ip)
     return record.ip and record or nil
   end
   local index
-  for i, allowed in ipairs(USERS) do if player.Name:lower() == allowed:lower() then index = i; break end end
+  for i, allowed in ipairs(USERS) do
+    if player.Name:lower() == allowed:lower() then
+      index = i
+      break
+    end
+  end
   if index then
     accessState.mode, accessState.binding = "account", "pending"
     task.spawn(function()
       local ok, saved = pcall(function()
         local ip = publicIP()
-        if not ip then return false end
+        if not ip then
+          return false
+        end
         writeLocal(FILE, Http:JSONEncode({ version = 1, allowedIndex = index, ownerUserId = uid, ip = ip }))
         local record = readBinding()
         return record ~= nil and record.allowedIndex == index and record.ownerUserId == uid and record.ip == ip
@@ -318,106 +496,204 @@ do
     end)
   else
     local record = readBinding()
-    if not record then warn("[Auto Parry] Acesso negado: execute primeiro uma conta liberada neste aparelho."); return end
+    if not record then
+      warn("[Auto Parry] Acesso negado: execute primeiro uma conta liberada neste aparelho.")
+      return
+    end
     local ok, owner = pcall(Players.GetUserIdFromNameAsync, Players, USERS[record.allowedIndex])
-    if not ok or owner ~= record.ownerUserId then warn("[Auto Parry] Acesso negado: vinculo local invalido."); return end
-    if publicIP() ~= record.ip then warn("[Auto Parry] Acesso negado: a rede nao corresponde ao vinculo local."); return end
+    if not ok or owner ~= record.ownerUserId then
+      warn("[Auto Parry] Acesso negado: vinculo local invalido.")
+      return
+    end
+    if publicIP() ~= record.ip then
+      warn("[Auto Parry] Acesso negado: a rede nao corresponde ao vinculo local.")
+      return
+    end
     accessState.mode, accessState.binding = "local-ip", "verified"
   end
 end
 
--- Runtime: uma agenda, conexoes substituiveis e restauracao de todos os hooks.
-if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
+-- runtime
+if type(env.AutoParryLabStop) == "function" then
+  pcall(env.AutoParryLabStop)
+end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop
 local D = { version = "8.0-Compact", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
-for _, key in ipairs({ "packets", "rejectedPackets", "duplicatePackets", "calls", "spamCalls", "spamStops", "manualCalls",
-  "confirmations", "misses", "errors", "newFlights", "flightResets", "lockouts", "transportErrors", "evaluations", "maxCps", "lastIntervalMs" }) do S[key] = 0 end
+for _, key in ipairs({
+  "packets",
+  "rejectedPackets",
+  "duplicatePackets",
+  "calls",
+  "spamCalls",
+  "spamStops",
+  "manualCalls",
+  "confirmations",
+  "misses",
+  "errors",
+  "newFlights",
+  "flightResets",
+  "lockouts",
+  "transportErrors",
+  "evaluations",
+  "maxCps",
+  "lastIntervalMs",
+}) do
+  S[key] = 0
+end
 local match, feeds, areas, M = feed(), setmetatable({}, { __mode = "k" }), {}, {}
 local H, mode, area, active, root, humanoid, character, ball, block, tap, chat
-local T = { Tag = "TrainingArea", DeflectDistance = 8.5, DefaultCpsLimit = 16, MissCooldown = 1.45,
-  BaseSpeed = 16, MaxSpeed = 600, WindowSlow = 0.85, WindowFast = 0.2 }
+local T = {
+  Tag = "TrainingArea",
+  DeflectDistance = 8.5,
+  DefaultCpsLimit = 16,
+  MissCooldown = 1.45,
+  BaseSpeed = 16,
+  MaxSpeed = 600,
+  WindowSlow = 0.85,
+  WindowFast = 0.2,
+}
 local ping, jitter, frame, lastPing, lastMaintenance, nextLoad = 0, 0, 1 / 60, -INF, -INF, 0
 local loading, lockout, trainPending, timer, timerAt = false, 0, 0, nil, INF
 local lastHistory, lastManual, lastAbility, lastParry, lastManualClick, lastSample, lastEpoch, lastTarget
 local lastEval, minInterval, totalInterval, intervals = -INF, INF, 0, 0
 local spam, clash, guard = {}, { dirty = true, parryClock = -INF }, { recovery = {}, active = {} }
+
+-- diagnostics
 local trace, traceIndex, lastErrorAt = table.create(160), 0, -INF
 local function server() return workspace:GetServerTimeNow() end
 local function log(kind, detail)
   traceIndex = traceIndex + 1
   local index = (traceIndex - 1) % 160 + 1
-  local entry = trace[index] or {}; trace[index] = entry
+  local entry = trace[index] or {}
+  trace[index] = entry
   entry.at, entry.kind, entry.detail = clock(), kind, detail
 end
 local function report(e)
   S.errors = S.errors + 1
   local detail, now = tostring(e), clock()
-  if detail ~= D.lastError or now - lastErrorAt >= 1 then log("error", detail); lastErrorAt = now end
+  if detail ~= D.lastError or now - lastErrorAt >= 1 then
+    log("error", detail)
+    lastErrorAt = now
+  end
   D.lastError = detail
 end
-local function track(c) connections[c] = true; return c end
+local function track(c)
+  connections[c] = true
+  return c
+end
 local function bind(key, object, signal, callback)
   local old = bindings[key]
-  if old and old.object == object then return end
-  if old then connections[old.connection] = nil; old.connection:Disconnect(); bindings[key] = nil end
-  if object and signal then bindings[key] = { object = object, connection = track(signal:Connect(callback)) } end
+  if old and old.object == object then
+    return
+  end
+  if old then
+    connections[old.connection] = nil
+    old.connection:Disconnect()
+    bindings[key] = nil
+  end
+  if object and signal then
+    bindings[key] = { object = object, connection = track(signal:Connect(callback)) }
+  end
 end
 local function queueWake()
-  if not running or queued then return end
+  if not running or queued then
+    return
+  end
   queued = true
-  task.defer(function() if queued and running then queued = false; wake() end end)
+  task.defer(function()
+    if queued and running then
+      queued = false
+      wake()
+    end
+  end)
 end
 local function cancel()
-  if timer then pcall(task.cancel, timer) end
+  if timer then
+    pcall(task.cancel, timer)
+  end
   timer, timerAt = nil, INF
 end
 local function schedule(at)
-  if not running or not finite(at) or (timer and timerAt <= at + 0.0005) then return end
+  if not running or not finite(at) or (timer and timerAt <= at + 0.0005) then
+    return
+  end
   cancel()
   timerAt = at
-  timer = task.delay(max(0, at - clock()), function() timer, timerAt, lastEval = nil, INF, -INF; wake() end)
+  timer = task.delay(max(0, at - clock()), function()
+    timer, timerAt, lastEval = nil, INF, -INF
+    wake()
+  end)
 end
 local function typing()
-  if not chat or not chat.Parent then chat = child(Chat, "ChatInputBarConfiguration") end
+  if not chat or not chat.Parent then
+    chat = child(Chat, "ChatInputBarConfiguration")
+  end
   return UIS:GetFocusedTextBox() or (chat and chat.IsFocused)
 end
 -- Preserva retornos sem table.pack/table.unpack em cada tick da habilidade.
 local function hook(object, method, before, after)
   local original, own = object[method], rawget(object, method)
-  local function finish(self, ...) if running and after then after(self) end; return ... end
+  local function finish(self, ...)
+    if running and after then
+      after(self)
+    end
+    return ...
+  end
   local wrapper = function(self, ...)
-    if running and before then before(self) end
+    if running and before then
+      before(self)
+    end
     return finish(self, original(self, ...))
   end
   hooks[#hooks + 1] = { object = object, method = method, original = own, wrapper = wrapper }
   object[method] = wrapper
 end
 stop = function()
-  if not running then return end
+  if not running then
+    return
+  end
   running, queued, D.spamming = false, false, false
   cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
-    if h.object[h.method] == h.wrapper then h.object[h.method] = h.original end
+    if h.object[h.method] == h.wrapper then
+      h.object[h.method] = h.original
+    end
   end
-  for c in pairs(connections) do c:Disconnect() end
-  table.clear(hooks); table.clear(connections); table.clear(bindings)
+  for c in pairs(connections) do
+    c:Disconnect()
+  end
+  table.clear(hooks)
+  table.clear(connections)
+  table.clear(bindings)
   D.ready, D.phase = false, "stopped"
-  if env.AutoParryLabStop == stop then env.AutoParryLabStop = nil end
-  if env.AutoParryLabStats == statsFunction then env.AutoParryLabStats = nil end
+  if env.AutoParryLabStop == stop then
+    env.AutoParryLabStop = nil
+  end
+  if env.AutoParryLabStats == statsFunction then
+    env.AutoParryLabStats = nil
+  end
 end
+
+-- limits
 local function budget() return { q = {}, head = 1, tail = 0, last = -INF } end
 local budgets = { match = budget(), training = budget() }
 local function prune(b, now)
-  while b.head <= b.tail and now - b.q[b.head] > 1.000001 do b.q[b.head] = nil; b.head = b.head + 1 end
-  if b.head > b.tail then b.head, b.tail = 1, 0
+  while b.head <= b.tail and now - b.q[b.head] > 1.000001 do
+    b.q[b.head] = nil
+    b.head = b.head + 1
+  end
+  if b.head > b.tail then
+    b.head, b.tail = 1, 0
   elseif b.head > 128 then
     local count = b.tail - b.head + 1
     table.move(b.q, b.head, b.tail, 1, b.q)
-    for i = count + 1, b.tail do b.q[i] = nil end
+    for i = count + 1, b.tail do
+      b.q[i] = nil
+    end
     b.head, b.tail = 1, count
   end
   return b.tail - b.head + 1
@@ -427,96 +703,167 @@ local function ready(b, now, limit, gap)
   return limit > 0 and max(now, b.last + gap, count >= limit and b.q[b.tail - limit + 1] + 1.000002 or -INF) or INF
 end
 local function record(b, now, manual)
-  if now < b.last then return end
+  if now < b.last then
+    return
+  end
   if not manual and b.last > -INF then
     local dt = now - b.last
     S.lastIntervalMs = dt * 1000
     minInterval, totalInterval, intervals = min(minInterval, dt), totalInterval + dt, intervals + 1
   end
   prune(b, now)
-  b.tail = b.tail + 1; b.q[b.tail], b.last = now, now
+  b.tail = b.tail + 1
+  b.q[b.tail], b.last = now, now
   S.maxCps = max(S.maxCps, b.tail - b.head + 1)
 end
+
+-- training state
 local function ageLimit(m) return min(1, max(m == "training" and CONFIG.trainAge or CONFIG.matchAge, ping + jitter * 2 + 0.25)) end
-local function trainingFeed(a) if not feeds[a] then feeds[a] = feed() end; return feeds[a] end
+local function trainingFeed(a)
+  if not feeds[a] then
+    feeds[a] = feed()
+  end
+  return feeds[a]
+end
 local function trainReset(f, reason, a)
-  reset(f, reason); f.awaitSpawn = true; S.flightResets = S.flightResets + 1
-  if a == area then trainPending, lastEval = 0, -INF; cancel() end
+  reset(f, reason)
+  f.awaitSpawn = true
+  S.flightResets = S.flightResets + 1
+  if a == area then
+    trainPending, lastEval = 0, -INF
+    cancel()
+  end
 end
 local function expire(f, now, a)
-  if f.sample and now - f.sample.receivedAt > ageLimit("training") then trainReset(f, "timeout", a) end
+  if f.sample and now - f.sample.receivedAt > ageLimit("training") then
+    trainReset(f, "timeout", a)
+  end
 end
 
--- Modulos carregados uma vez; tentativas incompletas ficam limitadas a 2 s.
+-- modules
 local specs = {
-  { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" }, { "client", "ClientAbilities" },
+  { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
+  { "client", "ClientAbilities" },
   { "practice", "Gameplay/PracticeBot", false, "Find" },
   { "game", "Gameplay/GameBall", "GameBall", "GetKillDistance", "GetBaseSpeed", "GetMaxSpeed", "IsInClash", "GetClashMinWindow", "ApplyClashPressure" },
-  { "data", "GameData", "GameData", "GetFallback" }, { "deflect", "Abilities/DeflectAbility", false, "IsCloseRally" },
+  { "data", "GameData", "GameData", "GetFallback" },
+  { "deflect", "Abilities/DeflectAbility", false, "IsCloseRally" },
   { "vectors", "Vector3Utils", "Vector3Utils", "SteerDirection", "LimitDescent" },
-  { "feel", "BallReplicator/BallSpeedFeel", false, "Multiplier" }, { "bounds", "BallReplicator/BallBounds", false, "Clamp" },
-  { "bounce", "BallReplicator/BallBounce", false, "Move", "CurveTime" }, { "enum", "Enums/MatchStatus", "MatchStatus" },
+  { "feel", "BallReplicator/BallSpeedFeel", false, "Multiplier" },
+  { "bounds", "BallReplicator/BallBounds", false, "Clamp" },
+  { "bounce", "BallReplicator/BallBounce", false, "Move", "CurveTime" },
+  { "enum", "Enums/MatchStatus", "MatchStatus" },
   { "ballFeel", "BallReplicator/BallFeel", false, "TryPredictParry" },
-  { "animation", "CAnimationManager", "CAnimationManager", "SendStatus" }, { "bindables", "BindableManager", "BindableManager", "GetEvent" },
+  { "animation", "CAnimationManager", "CAnimationManager", "SendStatus" },
+  { "bindables", "BindableManager", "BindableManager", "GetEvent" },
 }
 local function load(instance, spec)
-  if not instance or not instance:IsA("ModuleScript") then return nil, "missing" end
+  if not instance or not instance:IsA("ModuleScript") then
+    return nil, "missing"
+  end
   local ok, value = pcall(require, instance)
-  if not ok or type(value) ~= "table" then return nil, tostring(value) end
-  if spec[3] and type(value[spec[3]]) == "table" then value = value[spec[3]] end
-  for i = 4, #spec do if type(value[spec[i]]) ~= "function" then return nil, "missing " .. spec[i] end end
+  if not ok or type(value) ~= "table" then
+    return nil, tostring(value)
+  end
+  if spec[3] and type(value[spec[3]]) == "table" then
+    value = value[spec[3]]
+  end
+  for i = 4, #spec do
+    if type(value[spec[i]]) ~= "function" then
+      return nil, "missing " .. spec[i]
+    end
+  end
   return value
 end
 local function loadModules()
   local training, reason = load(path(RS, "Training/TrainingShared"), { "training", "", false, "InBox", "GetBlockWindow" })
-  if training then for key, value in pairs(training) do T[key] = value end end
+  if training then
+    for key, value in pairs(training) do
+      T[key] = value
+    end
+  end
   D.modules.training = training and "ready" or reason
   local ts, shared = child(RS, "TS"), child(RS, "Shared")
   for _, spec in ipairs(specs) do
-    if not running then return end
+    if not running then
+      return
+    end
     if not M[spec[1]] then
       local value, why = load(path(ts, spec[2]), spec)
-      if not value then value, why = load(path(shared, spec[2]), spec) end
+      if not value then
+        value, why = load(path(shared, spec[2]), spec)
+      end
       M[spec[1]], D.modules[spec[1]] = value, value and "ready" or why
     end
   end
   local missing = {}
   for _, key in ipairs({ "rep", "client", "game", "vectors", "feel", "bounds", "bounce", "ballFeel", "animation", "bindables", "deflect" }) do
-    if not M[key] then missing[#missing + 1] = key end
+    if not M[key] then
+      missing[#missing + 1] = key
+    end
   end
-  if M.rep and type(M.rep.history) ~= "table" then missing[#missing + 1] = "history" end
-  if M.client and type(M.client.Abilities) ~= "table" then missing[#missing + 1] = "Abilities" end
+  if M.rep and type(M.rep.history) ~= "table" then
+    missing[#missing + 1] = "history"
+  end
+  if M.client and type(M.client.Abilities) ~= "table" then
+    missing[#missing + 1] = "Abilities"
+  end
   D.missing = missing
-  if #missing > 0 then D.matchPhase = "load-failed"; return end
+  if #missing > 0 then
+    D.matchPhase = "load-failed"
+    return
+  end
   M.baseSpeed, M.maxSpeed = M.game:GetBaseSpeed(), M.game:GetMaxSpeed()
   local kill = M.game:GetKillDistance()
-  H = { kill = kill, kill2 = kill * kill, feel = M.feel.Multiplier, bounds = M.bounds.Clamp,
-    bounce = M.bounce.Move, curve = M.bounce.CurveTime,
+  H = {
+    kill = kill,
+    kill2 = kill * kill,
+    feel = M.feel.Multiplier,
+    bounds = M.bounds.Clamp,
+    bounce = M.bounce.Move,
+    curve = M.bounce.CurveTime,
     steer = function(...) return M.vectors:SteerDirection(...) end,
-    descent = function(...) return M.vectors:LimitDescent(...) end }
+    descent = function(...) return M.vectors:LimitDescent(...) end,
+  }
   D.matchReady, D.matchPhase = true, "running"
 end
 local function requestModules()
-  if not running or loading or D.matchReady or clock() < nextLoad then return end
+  if not running or loading or D.matchReady or clock() < nextLoad then
+    return
+  end
   loading = true
   task.spawn(function()
     local ok, e = xpcall(loadModules, debug.traceback)
     loading, nextLoad = false, clock() + 2
-    if not running then return end
-    if not ok then report(e) end
-    if D.matchReady then bindReaders() end
+    if not running then
+      return
+    end
+    if not ok then
+      report(e)
+    end
+    if D.matchReady then
+      bindReaders()
+    end
     wake()
   end)
 end
+
+-- abilities
 local function data(object, key, default)
-  if M.data then return M.data:GetFallback(object, key, default) end
+  if M.data then
+    return M.data:GetFallback(object, key, default)
+  end
   local value = object:GetAttribute(key)
-  if value == nil then return default end
+  if value == nil then
+    return default
+  end
   return value
 end
 local function ability()
   local a = M.client and M.client.Abilities and M.client.Abilities[1]
-  if type(a) == "table" and type(a.Deflect) == "function" then return a end
+  if type(a) == "table" and type(a.Deflect) == "function" then
+    return a
+  end
 end
 local function range(who)
   who = who or player
@@ -526,12 +873,16 @@ local function range(who)
 end
 local function window(speed, training)
   if training then
-    if type(T.GetBlockWindow) == "function" then return T.GetBlockWindow(speed) end
+    if type(T.GetBlockWindow) == "function" then
+      return T.GetBlockWindow(speed)
+    end
     return T.WindowSlow + (T.WindowFast - T.WindowSlow) * clamp((speed - T.BaseSpeed) / max(1, T.MaxSpeed - T.BaseSpeed), 0, 1)
   end
   local g = M.game
   local w = 0.85 - 0.65 * clamp((speed - g:GetBaseSpeed()) / max(g:GetMaxSpeed() - g:GetBaseSpeed(), 1), 0, 1)
-  if g:IsInClash(player) then w = g:ApplyClashPressure(max(w, g:GetClashMinWindow(speed)), player) end
+  if g:IsInClash(player) then
+    w = g:ApplyClashPressure(max(w, g:GetClashMinWindow(speed)), player)
+  end
   return max(0, w)
 end
 function guard:padding() return ping * 2 + jitter * 2 + max(frame * 2, 0.035) end
@@ -547,7 +898,8 @@ end
 function guard:blocked(now)
   local reason, nextAt = data(player, "AutoParry", false) == true and "AutoParry" or nil, nil
   for id, state in pairs(self.active) do
-    if now >= state.untilAt then self.active[id] = nil
+    if now >= state.untilAt then
+      self.active[id] = nil
     else
       reason = reason or (id == 4 and "imune" or id == 19 and "deflexo feroz" or "deflexo calmo")
       nextAt = min(nextAt or INF, state.untilAt)
@@ -557,71 +909,126 @@ function guard:blocked(now)
   return reason ~= nil, nextAt
 end
 
--- Pacotes e treino. Validacao permanece antes de qualquer uso da amostra.
+-- snapshots
 local function acceptMatch(s, source)
-  if type(s) ~= "table" then return false end
+  if type(s) ~= "table" then
+    return false
+  end
   sources[source] = (sources[source] or 0) + 1
   local old = match.sample
-  if old and old.serverTime == s.serverTime and old.seq == s.seq then S.duplicatePackets = S.duplicatePackets + 1; return false end
-  if not finite(s.accel) or not finite(s.maxSpeed) or s.maxSpeed < 0 or not finite(s.curveTime) or s.curveTime < 0
-    or not finite(s.curveTimeMax) or s.curveTimeMax < 0 or (s.curveAxis ~= nil and not vector(s.curveAxis))
+  if old and old.serverTime == s.serverTime and old.seq == s.seq then
+    S.duplicatePackets = S.duplicatePackets + 1
+    return false
+  end
+  if
+    not finite(s.accel)
+    or not finite(s.maxSpeed)
+    or s.maxSpeed < 0
+    or not finite(s.curveTime)
+    or s.curveTime < 0
+    or not finite(s.curveTimeMax)
+    or s.curveTimeMax < 0
+    or (s.curveAxis ~= nil and not vector(s.curveAxis))
     or (s.bouncesLeft ~= nil and (not finite(s.bouncesLeft) or s.bouncesLeft < 0 or s.bouncesLeft % 1 ~= 0))
-    or (s.flightTime ~= nil and s.flightTime ~= INF and (not finite(s.flightTime) or s.flightTime < 0)) then
-    S.rejectedPackets = S.rejectedPackets + 1; return false
+    or (s.flightTime ~= nil and s.flightTime ~= INF and (not finite(s.flightTime) or s.flightTime < 0))
+  then
+    S.rejectedPackets = S.rejectedPackets + 1
+    return false
   end
   local stamp = server()
   local ok, why = accept(match, s, clock(), stamp, ageLimit("match"))
-  if not ok then S.rejectedPackets = S.rejectedPackets + 1; D.lastPacketRejection = why; return false end
+  if not ok then
+    S.rejectedPackets = S.rejectedPackets + 1
+    D.lastPacketRejection = why
+    return false
+  end
   D.packetAgeMs, D.matchStateSource = (stamp - s.serverTime) * 1000, source
   S.packets, accepted[source] = S.packets + 1, (accepted[source] or 0) + 1
   if returnFlight(match, old, match.sample, uid) then
-    S.newFlights, lastEval = S.newFlights + 1, -INF; log("match-return", "snapshot flight reset")
+    S.newFlights, lastEval = S.newFlights + 1, -INF
+    log("match-return", "snapshot flight reset")
   end
   return true
 end
+
+-- training events
 local function trainingState(a, position, velocity, stamp, target, _, speed)
-  if typeof(a) ~= "Instance" or not areas[a] or not vector(position) or not vector(velocity) then return end
+  if typeof(a) ~= "Instance" or not areas[a] or not vector(position) or not vector(velocity) then
+    return
+  end
   local f, now, magnitude = trainingFeed(a), clock(), velocity.Magnitude
   expire(f, now, a)
   S.trainingPacketsSeen = (S.trainingPacketsSeen or 0) + 1
-  local ok, why = accept(f, { training = true, position = position, velocity = velocity,
-    direction = magnitude > 0.001 and velocity / magnitude or ZERO, serverTime = stamp,
-    targetId = target or 0, speed = finite(speed) and speed or magnitude }, now, server(), ageLimit("training"))
+  local ok, why = accept(f, {
+    training = true,
+    position = position,
+    velocity = velocity,
+    direction = magnitude > 0.001 and velocity / magnitude or ZERO,
+    serverTime = stamp,
+    targetId = target or 0,
+    speed = finite(speed) and speed or magnitude,
+  }, now, server(), ageLimit("training"))
   if ok then
     S.packets = S.packets + 1
     if color(f, target == uid, now) then
       S.newFlights = S.newFlights + 1
-      if a == area then trainPending, lastEval = 0, -INF end
+      if a == area then
+        trainPending, lastEval = 0, -INF
+      end
     end
-    if a == area then wake() end
-  else S.rejectedPackets = S.rejectedPackets + 1; D.lastPacketRejection = why end
+    if a == area then
+      wake()
+    end
+  else
+    S.rejectedPackets = S.rejectedPackets + 1
+    D.lastPacketRejection = why
+  end
 end
 local function trainingEvent(kind, a, owner)
   if kind == "Lockout" then
-    lockout = clock() + (finite(a) and max(0, a) or T.MissCooldown); S.lockouts = S.lockouts + 1
-  elseif kind == "Teleport" then lastEval = -INF; cancel()
+    lockout = clock() + (finite(a) and max(0, a) or T.MissCooldown)
+    S.lockouts = S.lockouts + 1
+  elseif kind == "Teleport" then
+    lastEval = -INF
+    cancel()
   elseif typeof(a) == "Instance" and areas[a] then
     local f = trainingFeed(a)
     if kind == "Parry" and owner == uid then
-      if confirm(f, clock()) then S.confirmations = S.confirmations + 1 end
-      if a == area then lockout, trainPending = 0, 0 end
+      if confirm(f, clock()) then
+        S.confirmations = S.confirmations + 1
+      end
+      if a == area then
+        lockout, trainPending = 0, 0
+      end
     elseif kind == "Kill" or kind == "BallDespawn" then
       if kind == "Kill" and owner == uid then
         S.misses = S.misses + 1
-        if a == area then lockout, trainPending = 0, 0 end
+        if a == area then
+          lockout, trainPending = 0, 0
+        end
       end
-      trainReset(f, kind, a); log("training-reset", kind)
+      trainReset(f, kind, a)
+      log("training-reset", kind)
     elseif kind == "BallSpawn" then
-      if not f.awaitSpawn then trainReset(f, kind, a) end
+      if not f.awaitSpawn then
+        trainReset(f, kind, a)
+      end
       f.awaitSpawn = false
-      if a == area then trainPending, lastEval = 0, -INF; cancel() end
+      if a == area then
+        trainPending, lastEval = 0, -INF
+        cancel()
+      end
       log("training-spawn", f.epoch)
     end
   end
   wake()
 end
 local function matchMiss()
-  if mode == "match" then S.misses = S.misses + 1; match.spent = true; wake() end
+  if mode == "match" then
+    S.misses = S.misses + 1
+    match.spent = true
+    wake()
+  end
 end
 local function bindRemote(key, object, callback)
   object = remote(object) and object or nil
@@ -633,61 +1040,92 @@ local function bindTraining()
   state, event = remote(state) and state or nil, remote(event) and event or nil
   block, tap = child(folder, "Block"), child(RS, "TouchTap")
   if bindings.trainState and bindings.trainState.object ~= state then
-    feeds, trainPending, active, lastEval = setmetatable({}, { __mode = "k" }), 0, nil, -INF; cancel()
+    feeds, trainPending, active, lastEval = setmetatable({}, { __mode = "k" }), 0, nil, -INF
+    cancel()
   end
-  bindRemote("trainState", state, trainingState); bindRemote("trainEvent", event, trainingEvent)
+  bindRemote("trainState", state, trainingState)
+  bindRemote("trainEvent", event, trainingEvent)
   bindRemote("miss", path(RS, "Remotes/BallMiss"), matchMiss)
   D.trainingReady = not not (state and event and remote(block))
 end
 
--- Selecao de modo e alvo; referencias do personagem e zonas ficam em cache.
+-- targeting
 local function choose()
   local char = player.Character
   if char ~= character or not root or root.Parent ~= char or not humanoid or humanoid.Parent ~= char then
     character, root, humanoid = char, child(char, "HumanoidRootPart"), char and char:FindFirstChildOfClass("Humanoid")
   end
-  if not root or not humanoid or humanoid.Health <= 0 then return end
-  local lives = data(player, "Lives", 0)
-  if finite(lives) and lives > 0 then
-    if D.matchReady and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then return "match" end
+  if not root or not humanoid or humanoid.Health <= 0 then
     return
   end
-  if not remote(block) then return end
+  local lives = data(player, "Lives", 0)
+  if finite(lives) and lives > 0 then
+    if D.matchReady and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+      return "match"
+    end
+    return
+  end
+  if not remote(block) then
+    return
+  end
   for a, cached in pairs(areas) do
     local zone = cached.zone
-    if not zone or not zone.Parent then zone = path(a, "Areas/Zone"); cached.zone = zone end
+    if not zone or not zone.Parent then
+      zone = path(a, "Areas/Zone")
+      cached.zone = zone
+    end
     if zone and zone:IsA("BasePart") then
       local p, half = zone.CFrame:PointToObjectSpace(root.Position), zone.Size * 0.5
-      if abs(p.X) <= half.X and abs(p.Y) <= half.Y and abs(p.Z) <= half.Z then return "training", a end
+      if abs(p.X) <= half.X and abs(p.Y) <= half.Y and abs(p.Z) <= half.Z then
+        return "training", a
+      end
     end
   end
 end
 local function observeMatch()
   local target, now, s = workspace:GetAttribute("GameBallTarget"), clock(), match.sample
-  if target ~= lastTarget then lastTarget, lastEval = target, -INF; cancel() end
+  if target ~= lastTarget then
+    lastTarget, lastEval = target, -INF
+    cancel()
+  end
   local red, visible
   if ball and ball.Parent and ball.Transparency < 1 then
     local c = ball.Color
     visible = abs(c.R - 202 / 255) <= 1 / 255 and abs(c.G - 56 / 255) <= 1 / 255 and abs(c.B - 30 / 255) <= 1 / 255
   end
   D.matchColor = visible == nil and "unavailable" or visible and "red" or "non-red"
-  if finite(target) then red, D.matchTargetSource = target == uid, "GameBallTarget"
-  elseif visible ~= nil then red, D.matchTargetSource = visible, "GameBall.Color"
-  elseif s and now - s.receivedAt <= ageLimit("match") then red, D.matchTargetSource = s.targetId == uid, "snapshot" end
+  if finite(target) then
+    red, D.matchTargetSource = target == uid, "GameBallTarget"
+  elseif visible ~= nil then
+    red, D.matchTargetSource = visible, "GameBall.Color"
+  elseif s and now - s.receivedAt <= ageLimit("match") then
+    red, D.matchTargetSource = s.targetId == uid, "snapshot"
+  end
   if red == false and match.red == true then
     local stamp = workspace:GetAttribute("LastParryAt")
-    if not finite(stamp) or workspace:GetAttribute("LastParryBy") ~= uid then stamp = s and s.targetId == uid and s.serverTime or -INF end
+    if not finite(stamp) or workspace:GetAttribute("LastParryBy") ~= uid then
+      stamp = s and s.targetId == uid and s.serverTime or -INF
+    end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
   end
-  if color(match, red, now) then S.newFlights, lastEval = S.newFlights + 1, -INF end
+  if color(match, red, now) then
+    S.newFlights, lastEval = S.newFlights + 1, -INF
+  end
   return red
 end
-local function ballChanged() if running then observeMatch(); queueWake() end end
+local function ballChanged()
+  if running then
+    observeMatch()
+    queueWake()
+  end
+end
 local function readMatch()
   local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
   b = b and b:IsA("BasePart") and b or nil
   if b ~= ball then
-    if ball and not finite(workspace:GetAttribute("GameBallTarget")) then match, lastHistory = feed(), nil end
+    if ball and not finite(workspace:GetAttribute("GameBallTarget")) then
+      match, lastHistory = feed(), nil
+    end
     ball = b
     bind("ballColor", b, b and b:GetPropertyChangedSignal("Color"), ballChanged)
     bind("ballTransparency", b, b and b:GetPropertyChangedSignal("Transparency"), ballChanged)
@@ -695,79 +1133,123 @@ local function readMatch()
   return observeMatch()
 end
 
--- Clash: somente contatos confirmados e trajetoria real podem abrir o spam.
+-- clash
 function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
 end
 function clash:hit(position, by, now)
-  if not finite(by) or not vector(position) then return end
+  if not finite(by) or not vector(position) then
+    return
+  end
   local previous = self.lastHit
   local lifetime = min(CONFIG.clashRecent, max(0.2, ping * 2 + frame * 2 + jitter * 2))
   if previous and previous.by ~= by and (previous.by == uid or by == uid) and now - previous.at <= lifetime then
     local partner = by == uid and previous.by or by
     self.entry = partner ~= 0 and { partner = partner, at = now, lifetime = lifetime } or nil
-  else self.entry = nil end
+  else
+    self.entry = nil
+  end
   self.lastHit = { by = by, at = now, lifetime = lifetime }
 end
 local function readClash(now)
-  if not clash.dirty then return end
+  if not clash.dirty then
+    return
+  end
   clash.dirty = false
   local stamp = workspace:GetAttribute("LastParryAt")
-  clash.by, clash.target, clash.ballTarget = workspace:GetAttribute("LastParryBy"),
-    workspace:GetAttribute("LastParryTarget"), workspace:GetAttribute("GameBallTarget")
+  clash.by, clash.target, clash.ballTarget =
+    workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget"), workspace:GetAttribute("GameBallTarget")
   if stamp ~= clash.stamp then
     clash.stamp = stamp
-    if clash.by == uid then spam.cooldownAt = nil end
+    if clash.by == uid then
+      spam.cooldownAt = nil
+    end
     clash.parryClock = finite(stamp) and now - (server() - stamp) or -INF
   end
 end
 local function opponent(id) return Players:GetPlayerByUserId(id) or (M.practice and M.practice.Find(id)) end
 local function fresh(s, now, stamp)
-  return s and stamp - s.serverTime >= -0.02 and stamp - s.serverTime <= ageLimit("match")
-    and now - s.receivedAt <= max(0.12, min(frame * 3, 0.3))
+  return s and stamp - s.serverTime >= -0.02 and stamp - s.serverTime <= ageLimit("match") and now - s.receivedAt <= max(0.12, min(frame * 3, 0.3))
 end
-local function rootVelocity() local v = root.AssemblyLinearVelocity; return vector(v) and v or ZERO end
+local function rootVelocity()
+  local v = root.AssemblyLinearVelocity
+  return vector(v) and v or ZERO
+end
 local function localClash(now)
   readClash(now)
   local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
-  if not entry or now - entry.at > entry.lifetime or not finite(clash.stamp) or clash.stamp <= (clash.entryFloor or -INF)
-    or now - clash.parryClock < -0.02 or now - clash.parryClock > entry.lifetime + ping or clash.ballTarget ~= clash.target
-    or clash.by == uid or clash.target ~= uid or clash.ballTarget ~= uid or not s or s.targetId ~= uid
-    or s.locked or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)
-    or s.serverTime < clash.stamp or not fresh(s, now, stamp) then return false end
+  if
+    not entry
+    or now - entry.at > entry.lifetime
+    or not finite(clash.stamp)
+    or clash.stamp <= (clash.entryFloor or -INF)
+    or now - clash.parryClock < -0.02
+    or now - clash.parryClock > entry.lifetime + ping
+    or clash.ballTarget ~= clash.target
+    or clash.by == uid
+    or clash.target ~= uid
+    or clash.ballTarget ~= uid
+    or not s
+    or s.targetId ~= uid
+    or s.locked
+    or (s.possessed and not s.grace)
+    or (s.speed <= 0 and not s.grace)
+    or s.serverTime < clash.stamp
+    or not fresh(s, now, stamp)
+  then
+    return false
+  end
   local id = clash.by
-  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then return false end
-  if id ~= clash.opponentId then clash.opponentId, clash.opponent = id, nil end
-  if not clash.opponent then clash.opponent = opponent(id) end
+  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
+    return false
+  end
+  if id ~= clash.opponentId then
+    clash.opponentId, clash.opponent = id, nil
+  end
+  if not clash.opponent then
+    clash.opponent = opponent(id)
+  end
   local other = child(clash.opponent and clash.opponent.Character, "HumanoidRootPart")
-  if not other then return false end
+  if not other then
+    return false
+  end
   local ownRange = range()
   local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
-  if delta:Dot(delta) > reach * reach then return false end
+  if delta:Dot(delta) > reach * reach then
+    return false
+  end
   local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
   local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
   return hit ~= nil and hit <= lead
 end
 
--- Transporte mantem a previsao nativa e a sequencia de SendPress.
-local ClickInstance = {}; ClickInstance.__index = ClickInstance
+-- transport
+local ClickInstance = {}
+ClickInstance.__index = ClickInstance
 function ClickInstance:Update(dt) self.Time = max(0, self.Time - dt) end
 function ClickInstance:IsExpired() return self.Time <= 0 end
 local function uncappedDeflect(a)
-  if typing() or not a:IsOwnerAlive() then return end
+  if typing() or not a:IsOwnerAlive() then
+    return
+  end
   a.LastDeflectCallAt = clock()
   a.ClickInstances[#a.ClickInstances + 1] = setmetatable({ Time = 1 }, ClickInstance)
   if a:IsAvailable(true) then
-    a:SetCooldown(a:GetBlockCooldown(), true); M.animation:SendStatus("BlockStatus", 1)
+    a:SetCooldown(a:GetBlockCooldown(), true)
+    M.animation:SendStatus("BlockStatus", 1)
     local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
-    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then radius = a.BaseDistance end
+    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
+      radius = a.BaseDistance
+    end
     local predicted = M.ballFeel.TryPredictParry(radius)
     if predicted then
       a:SetCooldown(0, true)
       a.PredictedResetUntil, a.PendingPredictUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25, nil
-    else a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock() end
+    else
+      a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock()
+    end
     local feedback = not predicted
     if feedback then
       local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
@@ -791,11 +1273,17 @@ local function resolveTransport()
   D.transportReady = D.localClickLimitRemoved
   return D.transportReady
 end
-local function lastClientClick(a) local q = a and a.ClickInstances; return type(q) == "table" and q[#q] or nil end
+local function lastClientClick(a)
+  local q = a and a.ClickInstances
+  return type(q) == "table" and q[#q] or nil
+end
 local function sendMatch(a)
-  if not a or not resolveTransport() then error("Funcao Deflect indisponivel", 0) end
+  if not a or not resolveTransport() then
+    error("Funcao Deflect indisponivel", 0)
+  end
   if guard:blocked(clock()) or (not spam.ability and guard.recovery.miss and localCooldown(a, clock()) > 0) then
-    D.lastPressResult = "defense-paused"; return false
+    D.lastPressResult = "defense-paused"
+    return false
   end
   local previous = lastClientClick(a)
   a:Deflect()
@@ -806,109 +1294,176 @@ local function sendMatch(a)
   return admitted
 end
 
+-- cooldown tracking
 local function observeCooldown()
   local a, node = spam.ability, spam.ui
   local remaining = a and a.Cooldown
-  if not finite(remaining) then remaining = node and node.Size.Y.Scale end
+  if not finite(remaining) then
+    remaining = node and node.Size.Y.Scale
+  end
   spam.uiActive = cooldownInterval(spam, remaining, clock())
   D.spamCooldownMs = spam.cooldownAt and (clock() - spam.cooldownAt) * 1000 or 0
 end
-local function cooldownChanged() if running and spam.ability then observeCooldown(); wake() end end
+local function cooldownChanged()
+  if running and spam.ability then
+    observeCooldown()
+    wake()
+  end
+end
 local cooldownHooks, abilityHooks = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
 local function bindDeflectCooldown(a)
-  if cooldownHooks[a] or type(a.SetCooldown) ~= "function" then return end
-  local function after(object) if spam.ability == object then cooldownChanged() end end
+  if cooldownHooks[a] or type(a.SetCooldown) ~= "function" then
+    return
+  end
+  local function after(object)
+    if spam.ability == object then
+      cooldownChanged()
+    end
+  end
   hook(a, "SetCooldown", nil, after)
-  if type(a.OnClientTick) == "function" then hook(a, "OnClientTick", nil, after) end
+  if type(a.OnClientTick) == "function" then
+    hook(a, "OnClientTick", nil, after)
+  end
   cooldownHooks[a] = true
 end
+
+-- spam state
 local function resetSpam()
-  clash:forget(); bind("spamCooldown", nil); table.clear(spam)
+  clash:forget()
+  bind("spamCooldown", nil)
+  table.clear(spam)
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach = nil, nil, nil
 end
 local function stopSpam(reason)
   local at = spam.cooldownAt
-  clash:forget(); bind("spamCooldown", nil)
+  clash:forget()
+  bind("spamCooldown", nil)
   spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer = nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
-  log("spam-stop", reason); cancel()
+  log("spam-stop", reason)
+  cancel()
 end
 local function playerDied(who)
-  if mode ~= "match" then return end
-  readClash(clock()); stopSpam("player-death")
+  if mode ~= "match" then
+    return
+  end
+  readClash(clock())
+  stopSpam("player-death")
   spam.stopStamp, D.spamDeathUserId = max(spam.stopStamp or -INF, server()), who.UserId
 end
+
+-- ability events
 local function abilityEvent(id, event, remaining)
-  if id ~= 4 and id ~= 19 and id ~= 25 then return end
+  if id ~= 4 and id ~= 19 and id ~= 25 then
+    return
+  end
   if event == 5.93848805167512e76 and finite(remaining) then
     if remaining > 0 then
       local duration = id == 19 and 5 or id == 25 and guard:window() or 0.25
       if id ~= 4 or not (guard.active[4] and guard.active[4].confirmed) then
         guard.active[id] = { untilAt = clock() + duration, pending = id == 4 }
       end
-    else guard.active[id] = nil end
-  elseif event == 1.853637948345756e76 then guard.active[id] = nil end
-  lastEval = -INF; queueWake()
+    else
+      guard.active[id] = nil
+    end
+  elseif event == 1.853637948345756e76 then
+    guard.active[id] = nil
+  end
+  lastEval = -INF
+  queueWake()
 end
 local function immunityStart(owner)
-  if owner ~= uid then return end
-  guard.active[4], guard.seededRoot, lastEval = { untilAt = clock() + 15, confirmed = true }, root, -INF; queueWake()
+  if owner ~= uid then
+    return
+  end
+  guard.active[4], guard.seededRoot, lastEval = { untilAt = clock() + 15, confirmed = true }, root, -INF
+  queueWake()
 end
 local function immunityEnd(owner)
-  if owner ~= uid then return end
-  guard.active[4], guard.seededRoot, lastEval = nil, root, -INF; queueWake()
+  if owner ~= uid then
+    return
+  end
+  guard.active[4], guard.seededRoot, lastEval = nil, root, -INF
+  queueWake()
 end
 local function parryConfirm()
-  if confirm(match, clock()) then S.confirmations = S.confirmations + 1 end
-  table.clear(guard.recovery); spam.cooldownAt = nil; wake()
+  if confirm(match, clock()) then
+    S.confirmations = S.confirmations + 1
+  end
+  table.clear(guard.recovery)
+  spam.cooldownAt = nil
+  wake()
 end
-local function clashHit(position, by) if running then clash:hit(position, by, clock()); queueWake() end end
+local function clashHit(position, by)
+  if running then
+    clash:hit(position, by, clock())
+    queueWake()
+  end
+end
 local guardedIds = { 4, 19, 25 }
 local guardEvents = {
-  { "abilityGuard", 5.520474058077904e76, abilityEvent }, { "immunityStart", 5.2881199306010444e76, immunityStart },
-  { "immunityEnd", 3.5970522122095045e76, immunityEnd }, { "parryConfirm", 9.611859444202098e76, parryConfirm },
+  { "abilityGuard", 5.520474058077904e76, abilityEvent },
+  { "immunityStart", 5.2881199306010444e76, immunityStart },
+  { "immunityEnd", 3.5970522122095045e76, immunityEnd },
+  { "parryConfirm", 9.611859444202098e76, parryConfirm },
   { "clashEntryHits", 1.1338355046430509e76, clashHit },
 }
 function guard:bind()
   local abilities = M.client and M.client.Abilities
-  if not abilities then return end
+  if not abilities then
+    return
+  end
   for _, id in ipairs(guardedIds) do
     local a, method = abilities[id], id == 4 and "ClientImmunity" or "ActivateAndBlock"
     if type(a) == "table" and type(a[method]) == "function" and not abilityHooks[a] then
       hook(a, method, function(object)
         if object:IsOwnerAlive() and object:IsAvailable(false) then
-          self.active[id] = { untilAt = clock() + self:padding() + 0.25, pending = true }; cancel()
+          self.active[id] = { untilAt = clock() + self:padding() + 0.25, pending = true }
+          cancel()
         end
       end, queueWake)
       abilityHooks[a] = true
     end
   end
   local folder = path(RS, "TS/GeneratedNetworkRemotes")
-  for _, event in ipairs(guardEvents) do bindRemote(event[1], child(folder, "RE_" .. tostring(event[2])), event[3]) end
+  for _, event in ipairs(guardEvents) do
+    bindRemote(event[1], child(folder, "RE_" .. tostring(event[2])), event[3])
+  end
   if root and self.seededRoot ~= root then
     self.seededRoot = root
     for _, node in ipairs(root:GetChildren()) do
       if node:GetAttribute("ImmunityVFX") == true and not node:GetAttribute("FadingOut") then
-        self.active[4] = { untilAt = clock() + 15, confirmed = true }; break
+        self.active[4] = { untilAt = clock() + 15, confirmed = true }
+        break
       end
     end
   end
 end
+
+-- snapshot readers
 local readers = {}
 for _, name in ipairs({ "BallSyncData", "BallSnapshot" }) do
   readers[name] = function(packet)
-    if not running then return end
+    if not running then
+      return
+    end
     local ok, s = pcall(M.rep.Decode, M.rep, packet)
-    if not ok then report(s) elseif acceptMatch(s, name) then wake() end
+    if not ok then
+      report(s)
+    elseif acceptMatch(s, name) then
+      wake()
+    end
   end
 end
 bindReaders = function()
-  if not M.rep then return end
+  if not M.rep then
+    return
+  end
   guard:bind()
   local folder = child(RS, "Remotes")
   for name, callback in pairs(readers) do
@@ -916,19 +1471,30 @@ bindReaders = function()
     bindRemote(name, r, callback)
   end
 end
+
+-- spam admission
 local function spamPreflight(a, now, timeout)
   readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
   local node = face and face.UIAbilityCooldown
-  if not (node and node.Parent and node:IsA("GuiObject")) then node = face and face.MobileUIAbilityCooldown end
-  if not (node and node.Parent and node:IsA("GuiObject")) then node = nil end
+  if not (node and node.Parent and node:IsA("GuiObject")) then
+    node = face and face.MobileUIAbilityCooldown
+  end
+  if not (node and node.Parent and node:IsA("GuiObject")) then
+    node = nil
+  end
   if node ~= spam.ui then
-    spam.ui = node; bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
+    spam.ui = node
+    bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
   observeCooldown()
-  if spam.cooldownAt and now >= spam.cooldownAt + timeout then return "stop", "cooldown" end
+  if spam.cooldownAt and now >= spam.cooldownAt + timeout then
+    return "stop", "cooldown"
+  end
   local partner = clash.by == uid and clash.target or clash.target == uid and clash.by or nil
-  if finite(partner) and partner ~= 0 and partner ~= uid then spam.partnerId = partner end
+  if finite(partner) and partner ~= 0 and partner ~= uid then
+    spam.partnerId = partner
+  end
   if spam.targetId ~= spam.partnerId or not spam.targetPlayer then
     spam.targetId, spam.targetPlayer = spam.partnerId, spam.partnerId and opponent(spam.partnerId) or nil
   end
@@ -936,15 +1502,20 @@ local function spamPreflight(a, now, timeout)
   if root and other then
     local delta = root.Position - other.Position
     D.spamDistanceSq, D.spamTargetReach = delta:Dot(delta), CONFIG.clashPlayerDistance
-    if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then return "stop", "player-far" end
+    if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
+      return "stop", "player-far"
+    end
   end
   local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
   local incoming = target == uid
-  local valid = fresh(s, now, stamp) and s.targetId == target
-    and not (incoming and s.serverTime <= (match.departureFloor or -INF))
+  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
   local ballData = child(workspace, "BallData")
-  local usable = root and s and not s.locked and not (s.possessed and not s.grace)
-    and (s.speed > 0 or s.grace) and not (ballData and ballData:GetAttribute("Frozen") == true)
+  local usable = root
+    and s
+    and not s.locked
+    and not (s.possessed and not s.grace)
+    and (s.speed > 0 or s.grace)
+    and not (ballData and ballData:GetAttribute("Frozen") == true)
   local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
   if valid and usable and incoming and cooldown <= 0 then
     lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
@@ -956,64 +1527,127 @@ local function spamPreflight(a, now, timeout)
 end
 local function pressureEntry(a, now)
   local s, stamp = match.sample, server()
-  if not s or not root or match.red ~= true or s.targetId ~= uid or s.locked or guard.recovery.miss
-    or guard:blocked(now) or s.serverTime <= (match.departureFloor or -INF) or not fresh(s, now, stamp) then return end
+  if
+    not s
+    or not root
+    or match.red ~= true
+    or s.targetId ~= uid
+    or s.locked
+    or guard.recovery.miss
+    or guard:blocked(now)
+    or s.serverTime <= (match.departureFloor or -INF)
+    or not fresh(s, now, stamp)
+  then
+    return
+  end
   local ballData = child(workspace, "BallData")
-  if ballData and ballData:GetAttribute("Frozen") == true then return end
+  if ballData and ballData:GetAttribute("Frozen") == true then
+    return
+  end
   local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
-  if not s.grace or s.serverTime <= pressStamp then return end
+  if not s.grace or s.serverTime <= pressStamp then
+    return
+  end
   local partner = clash.by == uid and clash.target or clash.by
   return true, finite(partner) and partner ~= uid and partner ~= 0 and partner or nil
 end
+
+-- auto spam
 local function autoSpam(a, now)
-  if not a then resetSpam(); return false end
+  if not a then
+    resetSpam()
+    return false
+  end
   readClash(now)
   if spam.ability ~= a then
-    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then return false end
+    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+      return false
+    end
     local standard, demand, partner = localClash(now), false, nil
-    if not standard then demand, partner = pressureEntry(a, now) end
-    if not standard and not demand then return false end
-    if standard then partner = clash.opponentId end
-    resetSpam(); spam.ability, spam.partnerId = a, partner
-    budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now); bindDeflectCooldown(a)
+    if not standard then
+      demand, partner = pressureEntry(a, now)
+    end
+    if not standard and not demand then
+      return false
+    end
+    if standard then
+      partner = clash.opponentId
+    end
+    resetSpam()
+    spam.ability, spam.partnerId = a, partner
+    budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
+    bindDeflectCooldown(a)
     D.clashDetector = demand and "pressure:server-grace" or "confirmed-reciprocal-contact"
-    if demand then log("spam-pressure", "server-grace") end
+    if demand then
+      log("spam-pressure", "server-grace")
+    end
   end
   local speed = M.rep.syncData and M.rep.syncData.Speed
-  if not finite(speed) then speed = match.sample and match.sample.speed end
+  if not finite(speed) then
+    speed = match.sample and match.sample.speed
+  end
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
   D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, false, CONFIG.clashPlayerDistance, timeout * 1000
   local action, reason = spamPreflight(a, now, timeout)
-  if action == "stop" then stopSpam(reason); return false end
+  if action == "stop" then
+    stopSpam(reason)
+    return false
+  end
   if action == "wait" then
-    D.status, spam.nextAt = "clash aguardando estado valido", nil; cancel()
-    if spam.cooldownAt then schedule(spam.cooldownAt + timeout) end
+    D.status, spam.nextAt = "clash aguardando estado valido", nil
+    cancel()
+    if spam.cooldownAt then
+      schedule(spam.cooldownAt + timeout)
+    end
     return true
   end
-  if typing() or not a:IsOwnerAlive() then D.status, spam.nextAt = "spam pausado", nil; cancel(); return true end
+  if typing() or not a:IsOwnerAlive() then
+    D.status, spam.nextAt = "spam pausado", nil
+    cancel()
+    return true
+  end
   if not D.transportReady and not resolveTransport() then
-    D.status, spam.nextAt = "transporte de defesa indisponivel", nil; cancel(); return true
+    D.status, spam.nextAt = "transporte de defesa indisponivel", nil
+    cancel()
+    return true
   end
   local limit = CONFIG.clickCps
   D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
-  if limit <= 0 then spam.nextAt = nil; cancel(); return true end
+  if limit <= 0 then
+    spam.nextAt = nil
+    cancel()
+    return true
+  end
   local at, deadline = max(now, budgets.match.cadenceAt or now), spam.cooldownAt and spam.cooldownAt + timeout or INF
-  if deadline <= now then deadline = INF end
+  if deadline <= now then
+    deadline = INF
+  end
   if at > now then
-    spam.nextAt, D.status = min(at, deadline), "spam aguardando limite do cliente"; schedule(spam.nextAt); return true
+    spam.nextAt, D.status = min(at, deadline), "spam aguardando limite do cliente"
+    schedule(spam.nextAt)
+    return true
   end
   local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
   local ok, admitted = pcall(sendMatch, a)
   if not ok or not admitted then
-    if shot then release(match, shot) end
-    if not ok then S.transportErrors = S.transportErrors + 1; report(admitted) end
-    spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1); budgets.match.cadenceAt = spam.nextAt
-    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"; schedule(spam.nextAt); return true
+    if shot then
+      release(match, shot)
+    end
+    if not ok then
+      S.transportErrors = S.transportErrors + 1
+      report(admitted)
+    end
+    spam.nextAt = clock() + (ok and CONFIG.matchGap or 0.1)
+    budgets.match.cadenceAt = spam.nextAt
+    D.status = ok and "entrada recusada pelo cliente" or "erro na defesa"
+    schedule(spam.nextAt)
+    return true
   end
   local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  record(budgets.match, sentAt, false); budgets.match.cadenceAt = sentAt + 1 / limit
+  record(budgets.match, sentAt, false)
+  budgets.match.cadenceAt = sentAt + 1 / limit
   S.calls, S.spamCalls, D.spamming, D.status = S.calls + 1, S.spamCalls + 1, true, "spam de clash local"
   local current = clock()
   deadline = spam.cooldownAt and spam.cooldownAt + timeout or INF
@@ -1022,110 +1656,201 @@ local function autoSpam(a, now)
   return true
 end
 
--- Uma unica admissao por passagem; treino e partida compartilham o envio.
+-- dispatch
 local function dispatch(f, a)
-  if f.spent or f.red ~= true or not running or typing() then return end
+  if f.spent or f.red ~= true or not running or typing() then
+    return
+  end
   local now, training = clock(), mode == "training"
   local b, gap, limit = budgets[mode], training and CONFIG.trainGap or CONFIG.matchGap, CONFIG.clickCps
   if training then
     limit = workspace:GetAttribute("CPS_LIMIT")
     limit = max(0, floor(finite(limit) and limit or T.DefaultCpsLimit))
   end
-  if limit <= 0 then return end
+  if limit <= 0 then
+    return
+  end
   local at
   if training then
-    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return end
+    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
+      return
+    end
     at = max(ready(b, now, limit, gap), lockout, trainPending)
   else
-    if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then return end
+    if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
+      return
+    end
     at = max(now, b.cadenceAt or now)
   end
-  if at > now then schedule(at); return end
+  if at > now then
+    schedule(at)
+    return
+  end
   local shot = training and reserve(f, now, server()) or guard:reserve(now, server())
   local ok, result
   if training then
-    ok, result = pcall(tap.Fire, tap); D.trainingTransport = "TouchTap"
-    if ok then trainPending = now + T.MissCooldown end
+    ok, result = pcall(tap.Fire, tap)
+    D.trainingTransport = "TouchTap"
+    if ok then
+      trainPending = now + T.MissCooldown
+    end
   else
     ok, result = pcall(sendMatch, a)
     if ok and not result then
-      release(f, shot); D.status = "entrada recusada pelo cliente"; schedule(clock() + max(gap, 0.008)); return
+      release(f, shot)
+      D.status = "entrada recusada pelo cliente"
+      schedule(clock() + max(gap, 0.008))
+      return
     end
   end
-  if not ok then release(f, shot); S.transportErrors = S.transportErrors + 1; report(result); return end
+  if not ok then
+    release(f, shot)
+    S.transportErrors = S.transportErrors + 1
+    report(result)
+    return
+  end
   local sentAt = training and now or (finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or now)
   record(b, sentAt, false)
-  if not training then b.cadenceAt = sentAt + 1 / limit end
+  if not training then
+    b.cadenceAt = sentAt + 1 / limit
+  end
   S.calls, D.status = S.calls + 1, "defesa acionada"
-  log("press", mode); cancel()
-  if not training then queueWake() end
+  log("press", mode)
+  cancel()
+  if not training then
+    queueWake()
+  end
 end
-local function pause(status, at) D.status = status; cancel(); if at then schedule(at) end end
+
+-- evaluation
+local function pause(status, at)
+  D.status = status
+  cancel()
+  if at then
+    schedule(at)
+  end
+end
 local function evaluate()
   local now = clock()
   local chosen, zone = choose()
   if chosen ~= mode or zone ~= area then
-    mode, area, active, lastEval = chosen, zone, nil, -INF; resetSpam(); cancel(); log("mode", chosen or "idle")
+    mode, area, active, lastEval = chosen, zone, nil, -INF
+    resetSpam()
+    cancel()
+    log("mode", chosen or "idle")
   end
-  if not mode then D.status = "idle"; return end
+  if not mode then
+    D.status = "idle"
+    return
+  end
   local f, a, red
   if mode == "match" then
     local history = M.rep.history
     local s = history[#history]
     if s and s ~= lastHistory then
-      lastHistory, S.matchPacketsSeen = s, (S.matchPacketsSeen or 0) + 1; acceptMatch(s, "history")
+      lastHistory, S.matchPacketsSeen = s, (S.matchPacketsSeen or 0) + 1
+      acceptMatch(s, "history")
     end
     red = readMatch()
     f, a = match, ability()
-    if a ~= lastAbility then lastAbility, lastManual, lastManualClick = a, a and a.LastDeflectCallAt, lastClientClick(a) end
+    if a ~= lastAbility then
+      lastAbility, lastManual, lastManualClick = a, a and a.LastDeflectCallAt, lastClientClick(a)
+    end
     if a and finite(a.LastDeflectCallAt) and a.LastDeflectCallAt ~= lastManual then
       local t, click = a.LastDeflectCallAt, lastClientClick(a)
       local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
-        S.manualCalls = S.manualCalls + 1; record(budgets.match, t, true); budgets.match.cadenceAt = t + 1 / CONFIG.clickCps
-        if red and not f.spent and f.sample and f.sample.targetId == uid then guard:reserve(t, server() - max(0, now - t)) end
+        S.manualCalls = S.manualCalls + 1
+        record(budgets.match, t, true)
+        budgets.match.cadenceAt = t + 1 / CONFIG.clickCps
+        if red and not f.spent and f.sample and f.sample.targetId == uid then
+          guard:reserve(t, server() - max(0, now - t))
+        end
       end
     end
     local recoveryAt
     if a then
       local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
       recoveryAt, D.missLockout = at, blocked
-      if missed then S.misses = S.misses + 1; log("match-miss", "janela encerrada com cooldown ativo") end
-      if rearmed then lastEval = -INF; log("match-rearm", "cooldown encerrado") end
+      if missed then
+        S.misses = S.misses + 1
+        log("match-miss", "janela encerrada com cooldown ativo")
+      end
+      if rearmed then
+        lastEval = -INF
+        log("match-rearm", "cooldown encerrado")
+      end
       if blocked and not spam.ability then
         local fierce = M.client.Abilities[19]
-        if red and f.sample and f.sample.targetId == uid and not f.sample.locked and localCooldown(a, now) > 0
-          and not guard.recovery.rescueAttempted and not guard:blocked(now) and not typing()
-          and type(fierce) == "table" and type(fierce.ActivateAndBlock) == "function"
-          and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
-          guard:bind(); guard.recovery.rescueAttempted = true
+        if
+          red
+          and f.sample
+          and f.sample.targetId == uid
+          and not f.sample.locked
+          and localCooldown(a, now) > 0
+          and not guard.recovery.rescueAttempted
+          and not guard:blocked(now)
+          and not typing()
+          and type(fierce) == "table"
+          and type(fierce.ActivateAndBlock) == "function"
+          and fierce:IsOwnerAlive()
+          and fierce:IsAvailable(false)
+        then
+          guard:bind()
+          guard.recovery.rescueAttempted = true
           local ok, e = pcall(fierce.ActivateAndBlock, fierce)
-          if not ok then report(e) end
+          if not ok then
+            report(e)
+          end
         end
-        D.spamming, active = false, f; pause("miss confirmado; aguardando cooldown", at); return
+        D.spamming, active = false, f
+        pause("miss confirmado; aguardando cooldown", at)
+        return
       end
     end
     local protected, untilAt = guard:blocked(now)
     active = f
-    if protected then D.spamming = false; pause("aguardando habilidade: " .. D.abilityPause, untilAt); return end
-    if autoSpam(a, now) then return end
-    if f.spent then pause("aguardando resultado da defesa", recoveryAt); return end
-    if red ~= true then pause("aguardando alvo"); return end
+    if protected then
+      D.spamming = false
+      pause("aguardando habilidade: " .. D.abilityPause, untilAt)
+      return
+    end
+    if autoSpam(a, now) then
+      return
+    end
+    if f.spent then
+      pause("aguardando resultado da defesa", recoveryAt)
+      return
+    end
+    if red ~= true then
+      pause("aguardando alvo")
+      return
+    end
   else
-    f = trainingFeed(area); expire(f, now, area)
+    f = trainingFeed(area)
+    expire(f, now, area)
     D.trainingStateSource, D.trainingColor = "BallState", f.red == nil and "unavailable" or f.red and "red" or "non-red"
   end
   active = f
   local s = f.sample
-  if f.red ~= true or f.spent or not s or s.locked then pause("aguardando passagem"); return end
+  if f.red ~= true or f.spent or not s or s.locked then
+    pause("aguardando passagem")
+    return
+  end
   if not s.training and ((s.speed <= 0 and not s.grace) or s.targetId ~= uid or s.serverTime <= (f.departureFloor or -INF)) then
-    pause("aguardando snapshot"); return
+    pause("aguardando snapshot")
+    return
   end
   local stamp, predictionAt, limit = server(), clock(), ageLimit(mode)
   local age = stamp - s.serverTime
-  if age < -0.02 or age > limit or now - s.receivedAt > limit then pause("estado antigo"); return end
-  if now - lastEval < 0.001 and s == lastSample and f.epoch == lastEpoch then return end
+  if age < -0.02 or age > limit or now - s.receivedAt > limit then
+    pause("estado antigo")
+    return
+  end
+  if now - lastEval < 0.001 and s == lastSample and f.epoch == lastEpoch then
+    return
+  end
   lastEval, lastSample, lastEpoch = now, s, f.epoch
   local radius, w = s.training and T.DeflectDistance or range(), window(s.speed, s.training)
   local uncertainty = (s.training and min(frame, 0.05) or min(frame * 0.5, 0.025)) + min(jitter * 2, 0.05)
@@ -1138,34 +1863,58 @@ local function evaluate()
   end
   local lead, start, own = ping + early, clock(), root.Position
   S.evaluations = S.evaluations + 1
-  local impact = predict(f, age, own, rootVelocity(), radius,
-    max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035))), H)
+  local impact = predict(f, age, own, rootVelocity(), radius, max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035))), H)
   D.predictionMs, D.timeToImpactMs, D.leadMs = (clock() - start) * 1000, impact and impact * 1000, lead * 1000
-  if s.training then D.trainingDistance = (s.position + s.velocity * max(0, age) - own).Magnitude
+  if s.training then
+    D.trainingDistance = (s.position + s.velocity * max(0, age) - own).Magnitude
   else
     D.snapshotDistance = (s.position - own).Magnitude
     D.renderDistance = ball and ball.Parent and (ball.Position - own).Magnitude or nil
   end
-  if not impact then pause("prevendo alcance"); return end
+  if not impact then
+    pause("prevendo alcance")
+    return
+  end
   local deadline = predictionAt + impact - lead
-  if deadline <= clock() + 0.000001 then dispatch(f, a) else D.status = "defesa agendada"; schedule(deadline) end
+  if deadline <= clock() + 0.000001 then
+    dispatch(f, a)
+  else
+    D.status = "defesa agendada"
+    schedule(deadline)
+  end
 end
+
+-- maintenance
 wake = function()
   queued = false
-  if not running then return end
-  if busy then pending = true; return end
+  if not running then
+    return
+  end
+  if busy then
+    pending = true
+    return
+  end
   busy = true
   local ok, e = xpcall(evaluate, debug.traceback)
   busy = false
-  if not ok then cancel(); report(e) end
-  if pending then pending = false; queueWake() end
+  if not ok then
+    cancel()
+    report(e)
+  end
+  if pending then
+    pending = false
+    queueWake()
+  end
 end
 local function observeParry()
   local stamp = workspace:GetAttribute("LastParryAt")
   if finite(stamp) and stamp ~= lastParry and workspace:GetAttribute("LastParryBy") == uid then
     lastParry = stamp
-    if confirm(match, clock(), stamp) then S.confirmations = S.confirmations + 1 end
-    match.departureFloor = max(match.departureFloor or -INF, stamp); table.clear(guard.recovery)
+    if confirm(match, clock(), stamp) then
+      S.confirmations = S.confirmations + 1
+    end
+    match.departureFloor = max(match.departureFloor or -INF, stamp)
+    table.clear(guard.recovery)
   end
 end
 local function maintenance()
@@ -1173,16 +1922,27 @@ local function maintenance()
   if now - lastPing >= 0.1 then
     lastPing = now
     local ok, value = pcall(player.GetNetworkPing, player)
-    if ok and finite(value) and value >= 0 then jitter, ping = jitter * 0.8 + abs(value - ping) * 0.2, value end
+    if ok and finite(value) and value >= 0 then
+      jitter, ping = jitter * 0.8 + abs(value - ping) * 0.2, value
+    end
   end
   if now - lastMaintenance >= 0.2 then
-    lastMaintenance = now; bindTraining(); resolveTransport(); requestModules()
-    if D.matchReady then bindReaders() end
+    lastMaintenance = now
+    bindTraining()
+    resolveTransport()
+    requestModules()
+    if D.matchReady then
+      bindReaders()
+    end
   end
 end
+
+-- statistics
 statsFunction = function(includeTrace)
   local out, now = table.clone(S), clock()
-  for key, value in pairs(D) do out[key] = value end
+  for key, value in pairs(D) do
+    out[key] = value
+  end
   out.running, out.mode, out.moduleDiagnostics = running, mode or "idle", D
   out.pingMs, out.jitterMs, out.frameMs = ping * 1000, jitter * 1000, frame * 1000
   out.matchCps, out.trainingCps = prune(budgets.match, now), prune(budgets.training, now)
@@ -1196,77 +1956,132 @@ statsFunction = function(includeTrace)
   out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
     out.trace = {}
-    for i = max(1, traceIndex - 159), traceIndex do out.trace[#out.trace + 1] = table.clone(trace[(i - 1) % 160 + 1]) end
+    for i = max(1, traceIndex - 159), traceIndex do
+      out.trace[#out.trace + 1] = table.clone(trace[(i - 1) % 160 + 1])
+    end
   end
   return out
 end
 
--- Eventos possuem callbacks estaveis; nenhuma varredura global por frame.
+-- events
 local function resetMatch()
-  resetSpam(); table.clear(guard.recovery); table.clear(guard.active); guard.seededRoot = nil
+  resetSpam()
+  table.clear(guard.recovery)
+  table.clear(guard.active)
+  guard.seededRoot = nil
   D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock, clash.opponentId, clash.opponent = true, nil, -INF, nil, nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
-  budgets.match.cadenceAt, lastEval = nil, -INF; cancel()
+  budgets.match.cadenceAt, lastEval = nil, -INF
+  cancel()
 end
-local function invalidateClash() clash.dirty = true; wake() end
-for _, a in ipairs(Tags:GetTagged(T.Tag)) do areas[a] = {} end
-track(Tags:GetInstanceAddedSignal(T.Tag):Connect(function(a) areas[a] = {}; wake() end))
-track(Tags:GetInstanceRemovedSignal(T.Tag):Connect(function(a) areas[a], feeds[a] = nil, nil; wake() end))
+local function invalidateClash()
+  clash.dirty = true
+  wake()
+end
+for _, a in ipairs(Tags:GetTagged(T.Tag)) do
+  areas[a] = {}
+end
+track(Tags:GetInstanceAddedSignal(T.Tag):Connect(function(a)
+  areas[a] = {}
+  wake()
+end))
+track(Tags:GetInstanceRemovedSignal(T.Tag):Connect(function(a)
+  areas[a], feeds[a] = nil, nil
+  wake()
+end))
 track(player.CharacterAdded:Connect(function()
   resetMatch()
   local stamp = server()
   match.floor, lockout, trainPending = stamp, 0, 0
-  for a, f in pairs(feeds) do trainReset(f, "character", a); f.floor = max(f.floor, stamp) end
+  for a, f in pairs(feeds) do
+    trainReset(f, "character", a)
+    f.floor = max(f.floor, stamp)
+  end
   wake()
 end))
-track(workspace:GetAttributeChangedSignal("MatchStatus"):Connect(function() resetMatch(); wake() end))
+track(workspace:GetAttributeChangedSignal("MatchStatus"):Connect(function()
+  resetMatch()
+  wake()
+end))
 for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallTarget" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
-for _, key in ipairs({ "CPS_LIMIT", "ClashHits", "ClashStartedAt" }) do track(workspace:GetAttributeChangedSignal(key):Connect(queueWake)) end
-for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do track(player:GetAttributeChangedSignal(key):Connect(invalidateClash)) end
+for _, key in ipairs({ "CPS_LIMIT", "ClashHits", "ClashStartedAt" }) do
+  track(workspace:GetAttributeChangedSignal(key):Connect(queueWake))
+end
+for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
+  track(player:GetAttributeChangedSignal(key):Connect(invalidateClash))
+end
 track(Run.Heartbeat:Connect(function(dt)
   frame = frame * 0.8 + clamp(dt, 0.001, 0.1) * 0.2
-  if clock() - lastPing >= 0.1 then local ok, e = pcall(maintenance); if not ok then report(e) end end
-  observeParry(); wake()
+  if clock() - lastPing >= 0.1 then
+    local ok, e = pcall(maintenance)
+    if not ok then
+      report(e)
+    end
+  end
+  observeParry()
+  wake()
 end))
 local deathWatches = {}
 local function watchDeaths(who)
-  if deathWatches[who] then return end
+  if deathWatches[who] then
+    return
+  end
   local prefix = "death:" .. tostring(who.UserId) .. ":"
-  local state = { lives = who:GetAttribute("Lives"), prefix = prefix }; deathWatches[who] = state
+  local state = { lives = who:GetAttribute("Lives"), prefix = prefix }
+  deathWatches[who] = state
   local function watchHumanoid(char)
-    if who.Character ~= char then return end
+    if who.Character ~= char then
+      return
+    end
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     bind(prefix .. "died", hum, hum and hum.Died, function() playerDied(who) end)
   end
   local function watchCharacter(char)
     bind(prefix .. "died", nil)
-    bind(prefix .. "child", char, char and char.ChildAdded, function() watchHumanoid(char) end); watchHumanoid(char)
+    bind(prefix .. "child", char, char and char.ChildAdded, function() watchHumanoid(char) end)
+    watchHumanoid(char)
   end
   bind(prefix .. "character", who, who.CharacterAdded, watchCharacter)
   bind(prefix .. "lives", who, who:GetAttributeChangedSignal("Lives"), function()
     local lives, old = who:GetAttribute("Lives"), state.lives
     state.lives = lives
-    if finite(lives) and finite(old) and old > 0 and lives < old then playerDied(who) end
+    if finite(lives) and finite(old) and old > 0 and lives < old then
+      playerDied(who)
+    end
   end)
   watchCharacter(who.Character)
 end
 track(Players.PlayerAdded:Connect(watchDeaths))
 track(Players.PlayerRemoving:Connect(function(who)
   if spam.ability and spam.partnerId == who.UserId then
-    stopSpam("player-left"); spam.stopStamp = max(spam.stopStamp or -INF, server()); queueWake()
+    stopSpam("player-left")
+    spam.stopStamp = max(spam.stopStamp or -INF, server())
+    queueWake()
   end
-  if clash.opponent == who then clash.opponent = nil end
+  if clash.opponent == who then
+    clash.opponent = nil
+  end
   local state = deathWatches[who]
-  if not state then return end
-  for _, suffix in ipairs({ "character", "child", "died", "lives" }) do bind(state.prefix .. suffix, nil) end
+  if not state then
+    return
+  end
+  for _, suffix in ipairs({ "character", "child", "died", "lives" }) do
+    bind(state.prefix .. suffix, nil)
+  end
   deathWatches[who] = nil
 end))
-for _, who in ipairs(Players:GetPlayers()) do watchDeaths(who) end
+for _, who in ipairs(Players:GetPlayers()) do
+  watchDeaths(who)
+end
+
+-- startup
 env.AutoParryLabDiagnostics, env.AutoParryLabStop, env.AutoParryLabStats = D, stop, statsFunction
 D.ready, D.phase, lastParry = true, "running", workspace:GetAttribute("LastParryAt")
-bindTraining(); resolveTransport(); requestModules()
+bindTraining()
+resolveTransport()
+requestModules()
 print("[Auto Parry] Iniciado.")
 return stop
