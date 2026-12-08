@@ -499,7 +499,7 @@ local running, busy, pending = true, false, false
 local connections, bindings = {}, {}
 local wake, bindReaders, statsFunction, stop
 local queuedWake = false
-local D = { version = "6.9-need-entry", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
+local D = { version = "7.0-server-pressure", phase = "loading", modules = {}, matchReady = false, trainingReady = false }
 D.access = accessState
 env.AutoParryLabDiagnostics = D
 local S = {
@@ -549,6 +549,7 @@ local minInterval, totalInterval, intervals = INF, 0, 0
 local spam = { ability = nil, cooldownAt = nil, blocked = false }
 local clash = { dirty = true, parryClock = -INF, nextResolve = 0 }
 local guard = { recovery = {}, active = {}, hooks = {} }
+local pressure = {}
 
 -- diagnostics
 local function server() return workspace:GetServerTimeNow() end
@@ -882,6 +883,7 @@ local function acceptMatch(s, source)
   S.packets = S.packets + 1
   accepted[source] = (accepted[source] or 0) + 1
   D.matchStateSource = source
+  pressure:sample(match.sample, old)
   return true
 end
 bindReaders = function()
@@ -902,7 +904,11 @@ bindReaders = function()
       local ok, s = pcall(M.rep.Decode, M.rep, packet)
       if ok then
         if acceptMatch(s, name) then
-          queueWake()
+          if s.grace or pressure.returned then
+            wake()
+          else
+            queueWake()
+          end
         end
       else
         report(s)
@@ -913,6 +919,7 @@ bindReaders = function()
   hits = remote(hits) and hits or nil
   bind("clashEntryHits", hits, hits and hits.OnClientEvent, function(position, by)
     if running then
+      pressure:hit(by)
       clash:hit(position, by, clock())
       queueWake()
     end
@@ -1269,20 +1276,63 @@ function guard:bind()
 end
 
 -- local clash
+function pressure:input()
+  local a = ability()
+  local q = a and a.ClickInstances
+  local key
+  if type(q) == "table" then
+    key = q[#q]
+  else
+    key = a and a.LastDeflectCallAt
+  end
+  if key ~= nil and key ~= self.key then
+    self.key, self.ownHits, self.departed, self.returned = key, 0, nil, nil
+  end
+end
+function pressure:reset()
+  self.key, self.ownHits, self.departed, self.returned, self.ownAt, self.ownStamp = nil, 0, nil, nil, nil, nil
+  self.hitFloor = workspace:GetAttribute("LastParryAt")
+  self:input()
+end
+function pressure:hit(by)
+  self:input()
+  if by == uid then
+    local a = ability()
+    local now, hit = clock(), workspace:GetAttribute("LastParryAt")
+    local press = a and finite(a.LastDeflectCallAt) and server() - max(0, now - a.LastDeflectCallAt) or -INF
+    if workspace:GetAttribute("LastParryBy") == uid and finite(hit) and hit > press
+      and hit > (self.hitFloor or -INF) and hit ~= self.ownStamp then
+      self.ownHits, self.ownAt, self.ownStamp = (self.ownHits or 0) + 1, now, hit
+    end
+  end
+end
+function pressure:sample(s, old)
+  self:input()
+  if not old or s.serverTime <= old.serverTime then
+    return
+  end
+  if old.targetId == uid and s.targetId ~= uid then
+    self.departed = { stamp = s.serverTime, key = self.key }
+  elseif s.targetId == uid then
+    local hidden = old.targetId == uid and finite(old.flightTime) and finite(s.flightTime)
+      and s.flightTime < old.flightTime - 0.0001
+    local departed = self.departed
+    if hidden or (old.targetId ~= uid and departed and departed.key == self.key) then
+      self.returned = { stamp = s.serverTime, key = self.key }
+      self.departed = nil
+    end
+  end
+end
 function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
-  self.needAfter = clock()
-  self.returnGap, self.returnAt, self.returnPartner = nil, nil, nil
+  pressure:reset()
 end
 function clash:hit(position, by, now)
   if not finite(by) or not vector(position) then
     return
   end
   local previous = self.lastHit
-  if previous and previous.by == uid and by ~= uid and by ~= 0 then
-    self.returnGap, self.returnAt, self.returnPartner = max(0, now - previous.at), now, by
-  end
   local lifetime = min(CONFIG.clashRecent, max(0.2, ping * 2 + frame * 2 + jitter * 2))
   -- These are actual server parries, not predicted clicks or a lingering
   -- IsInClash flag. The second reciprocal hit qualifies immediately.
@@ -1590,74 +1640,50 @@ local function stopSpam(reason)
   log("spam-stop", reason)
   cancel()
 end
-local function needSpam(a, now)
+local function pressureEntry(a, now)
+  pressure:input()
   local f, s = match, match.sample
-  D.spamNeedReason = nil
-  if not root or not H or not s or f.red ~= true or s.targetId ~= uid or s.locked
-    or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
-    or guard.recovery.miss or guard:blocked(now) then
+  if not s or not root or f.red ~= true or s.targetId ~= uid or s.locked
+    or guard.recovery.miss or guard:blocked(now) or s.serverTime <= (f.departureFloor or -INF) then
     return
   end
-  local limit = clientLimit()
+  local ballData = child(workspace, "BallData")
+  if ballData and ballData:GetAttribute("Frozen") == true then
+    return
+  end
   local stamp = server()
-  local age = stamp - s.serverTime
-  if limit <= 0 or age < -0.02 or age > ageLimit("match")
+  if stamp - s.serverTime < -0.02 or stamp - s.serverTime > ageLimit("match")
     or now - s.receivedAt > max(0.12, min(frame * 3, 0.3)) then
     return
   end
-  local chat = child(Chat, "ChatInputBarConfiguration")
-  if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) or not a:IsOwnerAlive() then
-    return
-  end
-  local pending = finite(a.PendingPredictUntil) and a.PendingPredictUntil or -INF
-  local hold = finite(a.PredictedResetUntil) and a.PredictedResetUntil or -INF
-  local shot = f.shot
-  local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or INF
-  -- A real new return can arrive before the visible red flag toggles or the
-  -- client's old prediction hold clears. Never treat it as the covered leg.
-  local returned = shot and shot.confirmed and finite(clash.stamp) and clash.by ~= uid
-    and clash.target == uid and clash.stamp > max(shot.stamp, pressStamp) and s.serverTime >= clash.stamp
-  local readyNow = localCooldown(a, now) <= 0 and pending <= now and hold <= now
-  local reaction = ping + max(frame * 2, 1 / 30, 1 / min(limit, 125)) + min(jitter * 2, 0.05)
-  local apInterval = max(clash.apInterval or 0, clash.lastAP and now - clash.lastAP or 0)
-  local round = f.rallyAt and f.rallyAt > (clash.needAfter or -INF)
-    and now - f.rallyAt <= max(0.2, reaction * 2) and f.rally
-  if clash.returnAt and clash.returnAt > (clash.needAfter or -INF)
-    and now - clash.returnAt <= max(0.2, reaction * 2)
-    and clash.returnPartner == clash.by and clash.target == uid then
-    local observed = max(0.008, clash.returnGap * 2)
-    round = round and min(round, observed) or observed
-  end
-  local rateDeficit = round and round > 0 and apInterval > round + max(0.002, frame * 0.25)
-  if not returned and not readyNow and not (pending > now and rateDeficit) then
-    return
-  end
-  local velocity = root.AssemblyLinearVelocity
-  velocity = vector(velocity) and velocity or ZERO
-  -- Only a lethal arrival inside the measured response budget is urgent.
-  -- Use the same curved trajectory, bounds and bounces as the normal AP.
-  local impact = predict(f, age, root.Position, velocity, H.kill, min(1, reaction), H)
-  D.spamNeedImpactMs, D.spamNeedReactionMs = impact and impact * 1000 or nil, reaction * 1000
-  if not impact or impact > reaction then
-    return
-  end
   local reason
-  if returned then
-    reason = "new-return"
-  elseif readyNow then
-    reason = "uncovered-arrival"
-  elseif rateDeficit and impact <= pending - now then
-    -- The current window can hit; rapid real returns require queued presses
-    -- for the following legs. More clicks cannot repair an expired window.
-    reason = "return-rate"
+  local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
+  if s.serverTime <= pressStamp then
+    return
+  end
+  if s.grace then
+    -- The server has ALREADY found lethal contact without a valid parry.
+    -- Grace is a last-chance input deadline, not a predicted future arrival.
+    reason = "server-grace"
+  else
+    local returned = pressure.returned
+    local lostTurn = returned and returned.key == pressure.key and ((pressure.ownHits or 0) > 0 or (f.shot and f.shot.confirmed))
+      and f.spent and f.shot and f.shot.stamp < returned.stamp and s.serverTime >= returned.stamp
+      and (not finite(a.LastDeflectCallAt) or abs(a.LastDeflectCallAt - f.shot.at) < CONFIG.matchGap * 0.5)
+    local drained = (pressure.ownHits or 0) >= 2 and pressure.ownAt and now - pressure.ownAt <= CONFIG.clashRecent
+      and finite(clash.stamp) and clash.by ~= uid and clash.target == uid and s.serverTime >= clash.stamp
+    if (lostTurn or drained) and not s.possessed and s.direction:Dot(root.Position - s.position) >= 0
+      and spamRange(a, now) == true then
+      -- Real flights/parries have consumed the existing input while the AP
+      -- has not supplied another. Merely waiting for the AP does not qualify.
+      reason = lostTurn and "missed-return" or "inputs-consumed"
+    end
   end
   if not reason then
     return
   end
   local partner = clash.by == uid and clash.target or clash.by
-  D.spamNeedReason = reason
-  return { reason = reason, rearm = f.spent and (returned or readyNow),
-    partner = finite(partner) and partner ~= uid and partner ~= 0 and partner or nil }
+  return { reason = reason, partner = finite(partner) and partner ~= uid and partner ~= 0 and partner or nil }
 end
 local function autoSpam(a, now)
   if not a then
@@ -1674,25 +1700,20 @@ local function autoSpam(a, now)
   local reach = CONFIG.maxRadius + max(0, speed) * window({ speed = speed })
   if spam.ability ~= a then
     local standard = (not spam.blocked or (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))) and localClash(now)
-    local need = not standard and needSpam(a, now)
-    if not standard and not need then
+    local demand = not standard and pressureEntry(a, now)
+    if not standard and not demand then
       return false
     end
     local partnerId = clash.opponentId
-    if need then
-      partnerId = need.partner
-    end
-    if need and need.rearm and match.shot then
-      release(match, match.shot)
-      match.epoch, match.cache = match.epoch + 1, nil
-      lastEval = -INF
+    if demand then
+      partnerId = demand.partner
     end
     resetSpam()
     spam.ability = a
     spam.partnerId = partnerId
-    D.clashDetector = need and ("need:" .. need.reason) or "confirmed-reciprocal-contact"
-    if need then
-      log("spam-need", need.reason)
+    D.clashDetector = demand and ("pressure:" .. demand.reason) or "confirmed-reciprocal-contact"
+    if demand then
+      log("spam-pressure", demand.reason)
     end
   end
   D.inClash, D.spamming = true, false
@@ -1838,8 +1859,6 @@ local function dispatch(f, a)
     record(b, sentAt, false)
     if not training then
       advanceMatchCadence(sentAt, limit)
-      clash.apInterval = clash.lastAP and sentAt - clash.lastAP or nil
-      clash.lastAP = sentAt
     end
   end
   if not ok then
@@ -2138,7 +2157,6 @@ local function resetMatch()
   D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock = true, nil, -INF
   clash.opponentId, clash.opponent, clash.character, clash.root = nil, nil, nil, nil
-  clash.lastAP, clash.apInterval = nil, nil
   match = feed()
   lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = nil, nil, nil, nil, nil
   budgets.match.cadenceAt = nil
