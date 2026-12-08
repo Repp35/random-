@@ -1614,7 +1614,13 @@ local function spamPreflight(a, now, timeout)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if action == "wait" then
+  if inside and reason == "snapshot-gap" then
+    if ballData and ballData:GetAttribute("Frozen") == true then
+      action, reason = "stop", "ball-unavailable"
+    else
+      action, reason = "queue", "full-radius-snapshot-gap"
+    end
+  elseif action == "wait" then
     action = "stop"
   elseif inside and action == "stop" and reason == "unsafe-new-window" then
     action, reason = "queue", "full-radius"
