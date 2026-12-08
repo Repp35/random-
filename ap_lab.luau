@@ -18,7 +18,6 @@ do
       return compiled, revision
     end)
     if ok then
-      print("[Auto Parry] Commit: " .. sha)
       return chunk(marker)
     end
     warn("[Auto Parry] Loader: " .. tostring(chunk) .. "; usando versao local.")
