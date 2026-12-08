@@ -241,7 +241,7 @@ local function recover(f, g, a, now, window, padding)
     end
   end
   if cd <= 0 and not blocked then
-    g.started, g.deadline, g.miss, g.rescueAttempted = nil, nil, nil, nil
+    g.started, g.deadline, g.miss, g.rescueAttempted, g.confirmedMiss = nil, nil, nil, nil, nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
   end
@@ -1074,7 +1074,7 @@ local function matchMiss()
   if mode == "match" then
     S.misses = S.misses + 1
     match.spent = true
-    guard.recovery.ability, guard.recovery.miss = ability(), true
+    guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = ability(), true, true
     D.missLockout = true
     stopSpam("confirmed-miss")
     spam.stopStamp = max(spam.stopStamp or -INF, server())
@@ -1256,7 +1256,7 @@ function guard:rescueDue(f, now)
   local s, stamp = f.sample, server()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
+  if not self.recovery.confirmedMiss or not root or f.red ~= true or not s or s.targetId ~= uid
     or (finite(target) and target ~= uid) or s.locked or (s.possessed and not s.grace)
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or not fresh(s, now, stamp) or (ballData and ballData:GetAttribute("Frozen") == true) then
@@ -1568,7 +1568,7 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
-  if guard.recovery.miss then
+  if guard.recovery.confirmedMiss then
     return "stop", "confirmed-miss"
   end
   readClash(now)
@@ -2025,10 +2025,7 @@ local function evaluate()
       local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
       recoveryAt, D.missLockout = at, blocked
       if missed then
-        S.misses = S.misses + 1
-        log("match-miss", "janela encerrada com cooldown ativo")
-        stopSpam("confirmed-miss")
-        spam.stopStamp = max(spam.stopStamp or -INF, server())
+        log("recovery-timeout", "janela local encerrada; sem confirmacao de miss do servidor")
       end
       if rearmed then
         lastEval = -INF
@@ -2059,7 +2056,7 @@ local function evaluate()
           end
         end
         D.spamming, active = false, f
-        pause("miss confirmado; aguardando cooldown", at)
+        pause(guard.recovery.confirmedMiss and "miss confirmado; aguardando cooldown" or "aguardando recuperacao da defesa", at)
         return
       end
     end
