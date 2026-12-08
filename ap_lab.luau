@@ -5,7 +5,7 @@ local CONFIG = {
   clickCps = 90,
   spamCps = 50,
   spamMultiplier = 1,
-  spamWorkers = 5,
+  spamWorkers = 1,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1394,7 +1394,7 @@ end
 local function cooldownChanged()
   if running and spam.ability then
     observeCooldown()
-    wake()
+    queueWake()
   end
 end
 local cooldownHooks, abilityHooks = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
