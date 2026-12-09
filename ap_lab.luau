@@ -1233,51 +1233,21 @@ local function localClash(now)
 end
 
 -- transport
-local ClickInstance = {}
-ClickInstance.__index = ClickInstance
-function ClickInstance:Update(dt) self.Time = max(0, self.Time - dt) end
-function ClickInstance:IsExpired() return self.Time <= 0 end
-local function uncappedDeflect(a)
-  if not a:IsOwnerAlive() then
-    return
-  end
-  a.LastDeflectCallAt = clock()
-  a.ClickInstances[#a.ClickInstances + 1] = setmetatable({ Time = 1 }, ClickInstance)
-  a:SendPress(1)
-  if a:IsAvailable(true) then
-    a:SetCooldown(a:GetBlockCooldown(), true)
-    M.animation:SendStatus("BlockStatus", 1)
-    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
-    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
-      radius = a.BaseDistance
-    end
-    local predicted = M.ballFeel.TryPredictParry(radius)
-    if predicted then
-      a:SetCooldown(0, true)
-      a.PredictedResetUntil, a.PendingPredictUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25, nil
-    else
-      a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock()
-    end
-    local feedback = not predicted
-    if feedback then
-      local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
-      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
-    end
-    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
-  end
-end
-local deflectHooks = setmetatable({}, { __mode = "k" })
+-- AP and spam use the selected input route; do not replace the game's Deflect.
 local function resolveTransport()
-  local a = ability()
-  local ready = a and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
-  if ready and not deflectHooks[a] then
-    local original = rawget(a, "Deflect")
-    hooks[#hooks + 1] = { object = a, method = "Deflect", original = original, wrapper = uncappedDeflect }
-    a.Deflect, deflectHooks[a] = uncappedDeflect, true
+  local gui = player:FindFirstChildOfClass("PlayerGui")
+  local method = CONFIG.spamMethod
+  local target
+  if method == "button" then
+    target = path(gui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  elseif method == "anime_button" then
+    target = path(gui, "HUD/MobileSmall/Block/Detection")
+  elseif method == "remote" then
+    target = path(RS, "Remotes/RemoteEvent")
   end
-  D.matchTransport, D.requestedCps, D.clientCpsLimit = "Deflect", CONFIG.clickCps, workspace:GetAttribute("CPS_LIMIT")
-  D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
-  D.transportReady = D.localClickLimitRemoved
+  D.matchTransport, D.requestedCps, D.clientCpsLimit = method, CONFIG.clickCps, workspace:GetAttribute("CPS_LIMIT")
+  D.localClickLimitRemoved = false
+  D.transportReady = target ~= nil and (method ~= "remote" or remote(target)) and (method ~= "anime_button" or target:IsA("TextButton"))
   return D.transportReady
 end
 local function lastClientClick(a)
@@ -1286,19 +1256,17 @@ local function lastClientClick(a)
 end
 local function sendMatch(a)
   if not a or not resolveTransport() then
-    error("Funcao Deflect indisponivel", 0)
+    error("Metodo de envio indisponivel", 0)
   end
   if guard:blocked(clock()) or (not spam.ability and guard.recovery.miss and localCooldown(a, clock()) > 0) then
     D.lastPressResult = "defense-paused"
     return false
   end
-  local previous = lastClientClick(a)
-  a:Deflect()
-  local click = lastClientClick(a)
-  local admitted = click ~= nil and click ~= previous
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
-  D.lastPressResult = admitted and "client-accepted" or "client-rejected"
-  return admitted
+  local ok, sent = neon:rawPress(true)
+  if not ok then error(sent, 0) end
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
+  D.lastPressResult = sent and "input-sent" or "input-unavailable"
+  return sent == true
 end
 
 -- cooldown tracking
@@ -1567,73 +1535,73 @@ local function spamPreflight(a, now, timeout, protectionRadius)
 end
 -- shared spam engine: Neon-style input transport and worker cadence.
 -- The ordinary AP dispatch remains independent of this engine.
-function neon:rawPress()
+-- Same selected input route for AP and spam; AP has its own signal order.
+function neon:rawPress(isParry)
   return pcall(function()
     local method = CONFIG.spamMethod
+    local gui = player:FindFirstChildOfClass("PlayerGui")
+    local connectionsFor = env.getconnections or getconnections
     if method == "button" then
-      local button = path(player.PlayerGui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+      local button = path(gui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
       if not button then return false end
-      local connectionsFor = env.getconnections or getconnections
-      if connectionsFor then
-        for _, signal in ipairs({ button.MouseButton1Down, button.MouseButton1Up, button.MouseButton1Click, button.Activated }) do
-          for _, connection in pairs(connectionsFor(signal)) do
+      if type(connectionsFor) == "function" then
+        local order = isParry
+          and { "Activated", "MouseButton1Click", "MouseButton1Down" }
+          or { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }
+        local invoked = false
+        for _, name in ipairs(order) do
+          for _, connection in pairs(connectionsFor(button[name])) do
             connection:Fire()
+            invoked = true
           end
         end
-      else
-        local input = game:GetService("VirtualInputManager")
-        local center = button.AbsolutePosition + button.AbsoluteSize / 2
-        input:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 1)
-        input:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 1)
+        return invoked
       end
+      local input = game:GetService("VirtualInputManager")
+      local center = button.AbsolutePosition + button.AbsoluteSize * 0.5
+      input:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 1)
+      input:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 1)
+      return true
     elseif method == "anime_button" then
-      local button = path(player.PlayerGui, "HUD/MobileSmall/Block/Detection")
-      if not button or not button:IsA("TextButton") then return false end
-      local connectionsFor = env.getconnections or getconnections
-      for _, signal in ipairs({ button.MouseButton1Down, button.MouseButton1Up }) do
-        for _, connection in pairs(connectionsFor(signal)) do
+      local button = path(gui, "HUD/MobileSmall/Block/Detection")
+      if not button or not button:IsA("TextButton") or type(connectionsFor) ~= "function" then
+        return false
+      end
+      local invoked = false
+      for _, name in ipairs({ "MouseButton1Down", "MouseButton1Up" }) do
+        if isParry and name == "MouseButton1Up" then task.wait(0.01) end
+        for _, connection in pairs(connectionsFor(button[name])) do
           connection:Fire()
+          invoked = true
         end
       end
+      return invoked
     elseif method == "remote" then
-      RS:WaitForChild("Remotes"):WaitForChild("RemoteEvent"):FireServer(buffer.fromstring("\001"))
-    else
-      return false
+      local event = path(RS, "Remotes/RemoteEvent")
+      if not remote(event) then return false end
+      event:FireServer(buffer.fromstring("\001"))
+      return true
     end
-    return true
+    return false
   end)
 end
 
+-- Spam workers only emit inputs. The detector/evaluation owns activation and
+-- deactivation; normal AP shot accounting is not part of the spam loop.
 function neon:press(a, generation)
   if not running or self.generation ~= generation or self.ability ~= a then return end
-  local now = clock()
-  if guard.recovery.confirmedMiss or guard:blocked(now) or not a:IsOwnerAlive() then
-    stopSpam("spam-protection")
-    return
-  end
-  local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local previous = lastClientClick(a)
-  local ok, sent = self:rawPress()
-  if self.generation ~= generation or not running then
-    if shot then release(match, shot) end
-    return
-  end
+  local ok, sent = self:rawPress(false)
+  if self.generation ~= generation or not running then return end
   S.spamCalls = S.spamCalls + 1
   D.spamRawAttempts = (D.spamRawAttempts or 0) + 1
-  if not ok then
+  if ok and sent then
+    D.spamInputsSent = (D.spamInputsSent or 0) + 1
+    S.calls = S.calls + 1
+  elseif not ok then
     S.transportErrors = S.transportErrors + 1
     D.spamTransportError = tostring(sent)
-  end
-  local click = lastClientClick(a)
-  local admitted = ok and sent and (CONFIG.spamMethod == "remote" or click ~= previous and click ~= nil)
-  if admitted then
-    local at = CONFIG.spamMethod == "remote" and clock() or (finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock())
-    lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
-    record(budgets.match, at, false)
-    budgets.match.cadenceAt = at + 1 / CONFIG.clickCps
-    S.calls = S.calls + 1
-  elseif shot then
-    release(match, shot)
+  else
+    D.spamTransportError = "input-unavailable"
   end
 end
 
@@ -1797,7 +1765,7 @@ local function dispatch(f, a)
   end
   local at
   if training then
-    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
+    if not resolveTransport() then
       return
     end
     at = max(ready(b, now, limit, gap), lockout, trainPending)
@@ -1814,10 +1782,15 @@ local function dispatch(f, a)
   local shot = training and reserve(f, now, server()) or guard:reserve(now, server())
   local ok, result
   if training then
-    ok, result = pcall(tap.Fire, tap)
-    D.trainingTransport = "TouchTap"
-    if ok then
+    ok, result = neon:rawPress(true)
+    D.trainingTransport = CONFIG.spamMethod
+    if ok and result then
       trainPending = now + T.MissCooldown
+    elseif ok then
+      release(f, shot)
+      D.status = "entrada de treino indisponivel"
+      schedule(clock() + max(gap, 0.008))
+      return
     end
   else
     ok, result = pcall(sendMatch, a)
@@ -1885,7 +1858,7 @@ local function evaluate()
       local t, click = a.LastDeflectCallAt, lastClientClick(a)
       local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
-      if admitted and t >= budgets.match.last and now - t <= 1 then
+      if admitted and not neon.ability and t >= budgets.match.last and now - t <= 1 then
         S.manualCalls = S.manualCalls + 1
         record(budgets.match, t, true)
         budgets.match.cadenceAt = t + 1 / CONFIG.clickCps
@@ -2086,7 +2059,7 @@ statsFunction = function(includeTrace)
   out.phase, out.spent = active and active.epoch, active and active.spent or false
   out.snapshotTarget, out.target = active and active.sample and active.sample.targetId, active and active.red and uid or nil
   out.matchSources, out.matchAcceptedSources, out.ballColor = table.clone(sources), table.clone(accepted), D.matchColor
-  out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
+  out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and D.transportReady and remote(block) or false
   out.fastTransportReady, out.requestedCps = D.transportReady == true, CONFIG.clickCps
   out.spamRequestedCps, out.spamMode, out.spamMethod = CONFIG.spamCps, CONFIG.spamMode, CONFIG.spamMethod
   out.clashRecent = CONFIG.clashRecent
