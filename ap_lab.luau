@@ -29,7 +29,13 @@ end
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 50,
+  spamCps = 100,
+  spamPower = 1, -- Neon: each power percent corresponds to five workers
+  spamMultiplier = 1,
+  spamClicksPerTrigger = 1,
+  spamMode = "CPS",
+  spamMethod = "button", -- "button", "anime_button", or "remote"
+  neonSpamDistance = 37,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -506,6 +512,25 @@ local loading, lockout, trainPending, timer, timerAt = false, 0, 0, nil, INF
 local lastHistory, lastManual, lastAbility, lastParry, lastManualClick, lastSample, lastEpoch, lastTarget
 local lastEval, minInterval, totalInterval, intervals = -INF, INF, 0, 0
 local spam, clash, guard = {}, { dirty = true, parryClock = -INF }, { recovery = {}, active = {} }
+local neon = { threads = {}, connections = {}, generation = 0, frame = 0 }
+function neon:halt()
+  self.generation = self.generation + 1
+  self.ability = nil
+  for _, connection in ipairs(self.connections) do
+    pcall(function() connection:Disconnect() end)
+  end
+  for _, thread in ipairs(self.threads) do
+    if thread ~= coroutine.running() then
+      pcall(task.cancel, thread)
+    end
+  end
+  self.threads, self.connections = {}, {}
+end
+function neon:clear()
+  self:halt()
+  self.target, self.inside, self.gateFrame = nil, false, nil
+  D.neonSpamGate, D.ownSpamGate, D.spamGateSource = false, false, nil
+end
 
 -- diagnostics
 local trace, traceIndex, lastErrorAt = table.create(160), 0, -INF
@@ -615,6 +640,7 @@ stop = function()
     return
   end
   running, queued, D.spamming = false, false, false
+  neon:clear()
   cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
@@ -1337,14 +1363,14 @@ local function bindDeflectCooldown(a)
 end
 
 -- spam state
-local function resetSpam()
+local function resetOwnSpam()
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
-stopSpam = function(reason)
+local function stopOwnSpam(reason)
   if spam.ability then
     D.spamRearmAt = clock() + 0.1
   end
@@ -1360,8 +1386,16 @@ stopSpam = function(reason)
   log("spam-stop", reason)
   cancel()
 end
+local function resetSpam()
+  neon:clear()
+  resetOwnSpam()
+end
+stopSpam = function(reason)
+  neon:clear()
+  stopOwnSpam(reason)
+end
 local function playerDied(who)
-  if mode ~= "match" or not spam.ability or not who or who.UserId ~= spam.partnerId then
+  if mode ~= "match" or not who or (who.UserId ~= spam.partnerId and who ~= neon.target) then
     return
   end
   readClash(clock())
@@ -1644,97 +1678,180 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- spam click engine
-local spamSignals = { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }
-local function connectionCallback(connection) return connection.Function end
-local function bindConnectionFire(connection)
-  return function() connection:Fire() end
+-- shared spam engine: Neon-style input transport and worker cadence.
+-- The ordinary AP dispatch remains independent of this engine.
+function neon:rawPress()
+  return pcall(function()
+    local method = CONFIG.spamMethod
+    if method == "button" then
+      local button = path(player.PlayerGui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+      if not button then return false end
+      local connectionsFor = env.getconnections or getconnections
+      if connectionsFor then
+        for _, signal in ipairs({ button.MouseButton1Down, button.MouseButton1Up, button.MouseButton1Click, button.Activated }) do
+          for _, connection in pairs(connectionsFor(signal)) do
+            connection:Fire()
+          end
+        end
+      else
+        local input = game:GetService("VirtualInputManager")
+        local center = button.AbsolutePosition + button.AbsoluteSize / 2
+        input:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 1)
+        input:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 1)
+      end
+    elseif method == "anime_button" then
+      local button = path(player.PlayerGui, "HUD/MobileSmall/Block/Detection")
+      if not button or not button:IsA("TextButton") then return false end
+      local connectionsFor = env.getconnections or getconnections
+      for _, signal in ipairs({ button.MouseButton1Down, button.MouseButton1Up }) do
+        for _, connection in pairs(connectionsFor(signal)) do
+          connection:Fire()
+        end
+      end
+    elseif method == "remote" then
+      RS:WaitForChild("Remotes"):WaitForChild("RemoteEvent"):FireServer(buffer.fromstring("\001"))
+    else
+      return false
+    end
+    return true
+  end)
 end
-local function resolveSpamClick(a)
-  local cached = spam.input
+
+function neon:press(a, generation)
+  if not running or self.generation ~= generation or self.ability ~= a then return end
   local now = clock()
-  if cached and now < cached.expires and (cached.method == "native-fallback" or cached.button and cached.button.Parent) then
-    return cached
+  if guard.recovery.confirmedMiss or guard:blocked(now) or not a:IsOwnerAlive() then
+    stopSpam("spam-protection")
+    return
   end
-  local button = path(player.PlayerGui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
-  if not button and a.Interface then
-    button = a.Interface.MobileUIAbilityButton or a.Interface.UIAbilityButton
+  local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
+  local previous = lastClientClick(a)
+  local ok, sent = self:rawPress()
+  if self.generation ~= generation or not running then
+    if shot then release(match, shot) end
+    return
   end
-  local input = { button = button, callbacks = {}, expires = now + 0.5, method = "native-fallback" }
-  if button and button:IsA("GuiButton") then
-    local connectionsFor = env.getconnections or getconnections
-    if type(connectionsFor) == "function" then
-      for _, name in ipairs(spamSignals) do
-        local ok, list = pcall(connectionsFor, button[name])
-        if ok and type(list) == "table" then
-          for _, connection in ipairs(list) do
-            local readable, callback = pcall(connectionCallback, connection)
-            if readable and type(callback) == "function" then
-              input.callbacks[#input.callbacks + 1] = callback
-            elseif type(connection.Fire) == "function" then
-              input.callbacks[#input.callbacks + 1] = bindConnectionFire(connection)
-            end
+  S.spamCalls = S.spamCalls + 1
+  D.spamRawAttempts = (D.spamRawAttempts or 0) + 1
+  if not ok then
+    S.transportErrors = S.transportErrors + 1
+    D.spamTransportError = tostring(sent)
+  end
+  local click = lastClientClick(a)
+  local admitted = ok and sent and (CONFIG.spamMethod == "remote" or click ~= previous and click ~= nil)
+  if admitted then
+    local at = CONFIG.spamMethod == "remote" and clock() or (finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock())
+    lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
+    record(budgets.match, at, false)
+    budgets.match.cadenceAt = at + 1 / CONFIG.clickCps
+    S.calls = S.calls + 1
+  elseif shot then
+    release(match, shot)
+  end
+end
+
+-- Neon detector: latch a highlighted player within range; start only on
+-- a red ball in range, keep going until the ball/target leaves or disappears.
+function neon:gate()
+  if self.gateFrame == self.frame then return self.inside end
+  self.gateFrame = self.frame
+  if not root or not root.Parent then
+    self.target, self.inside = nil, false
+    return false
+  end
+  local radius = CONFIG.neonSpamDistance
+  local origin = root.Position
+  if not self.target then
+    local characters = child(workspace, "Characters")
+    if characters then
+      for _, candidate in ipairs(Players:GetPlayers()) do
+        if candidate ~= player then
+          local part = child(candidate.Character, "HumanoidRootPart")
+          local model = child(characters, candidate.Name)
+          if part and (origin - part.Position).Magnitude <= radius and child(model, "PlayerBallHighlight") then
+            self.target = candidate
+            break
           end
         end
       end
     end
-    if #input.callbacks > 0 then
-      input.method = "gui-signals"
-    else
-      local ok, virtual = pcall(game.GetService, game, "VirtualInputManager")
-      if ok and virtual then
-        input.method, input.virtual = "virtual-input", virtual
+  end
+  if self.target then
+    local _, part = liveOpponent(self.target.UserId, self.target)
+    if not part or (origin - part.Position).Magnitude > radius then
+      self.target, self.inside = nil, false
+    end
+  end
+  local gameBall = child(workspace, "GameBall")
+  if not self.target or not gameBall or not gameBall:IsA("BasePart") then
+    self.inside = false
+  else
+    local distance = (origin - gameBall.Position).Magnitude
+    if self.inside then
+      if distance > radius then self.inside = false end
+    elseif distance <= radius and gameBall.BrickColor == BrickColor.new("Bright red") then
+      self.inside = true
+    end
+  end
+  return self.inside
+end
+
+function neon:sync(a, own, detected)
+  D.ownSpamGate, D.neonSpamGate = own == true, detected == true
+  D.spamGateSource = own and detected and "both" or own and "original" or detected and "neon" or nil
+  if not a or not (own or detected) or CONFIG.spamCps <= 0 then
+    if self.ability then self:halt() end
+    D.spamming, D.inClash = false, false
+    return false
+  end
+  D.spamming, D.inClash = true, true
+  D.status = "spam ativo: " .. D.spamGateSource
+  D.spamInputMethod, D.spamCps, D.spamNominalCps = CONFIG.spamMethod, CONFIG.spamCps, CONFIG.spamCps
+  local power = max(1, floor(CONFIG.spamPower * 5))
+  D.spamPower, D.spamWorkers = CONFIG.spamPower, power
+  D.spamClicksPerCycle = CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
+  D.spamConfiguredAttemptsPerSecond = CONFIG.spamMode == "CPS" and power * CONFIG.spamCps * D.spamClicksPerCycle or nil
+  if self.ability == a then return true end
+  self:halt()
+  self.ability = a
+  local generation = self.generation
+  local function activeWorker()
+    return running and self.generation == generation and self.ability == a
+  end
+  local function cycle()
+    for _ = 1, CONFIG.spamMultiplier do
+      for _ = 1, CONFIG.spamClicksPerTrigger do
+        if not activeWorker() then return end
+        self:press(a, generation)
       end
     end
   end
-  spam.input = input
-  return input
-end
-local function fireSpamClick(input, a)
-  if input.method == "gui-signals" then
-    local callbacks = input.callbacks
-    for i = 1, #callbacks do
-      if not running or spam.ability ~= a then return end
-      callbacks[i]()
+  local threads, connections = self.threads, self.connections
+  if CONFIG.spamMode == "Heartbeat" or CONFIG.spamMode == "RenderStepped" then
+    local signal = CONFIG.spamMode == "Heartbeat" and Run.Heartbeat or Run.RenderStepped
+    for _ = 1, power do
+      if not activeWorker() then break end
+      connections[#connections + 1] = signal:Connect(cycle)
     end
-  elseif input.method == "virtual-input" then
-    local button = input.button
-    local position, size = button.AbsolutePosition, button.AbsoluteSize
-    local x, y = position.X + size.X * 0.5, position.Y + size.Y * 0.5
-    input.virtual:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    input.virtual:SendMouseButtonEvent(x, y, 0, false, game, 1)
   else
-    sendMatch(a)
+    local interval = 1 / max(CONFIG.spamCps, 1)
+    for _ = 1, power do
+      if not activeWorker() then break end
+      threads[#threads + 1] = task.spawn(function()
+        while activeWorker() do
+          cycle()
+          task.wait(interval)
+        end
+      end)
+    end
   end
-end
-local function sendSpamClick(a)
-  if not running or spam.ability ~= a then
-    return false, 0
-  end
-  local input = resolveSpamClick(a)
-  local q = a.ClickInstances
-  local before = type(q) == "table" and #q or 0
-  local previous = before > 0 and q[before] or nil
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
-  if running and spam.ability == a then
-    fireSpamClick(input, a)
-  end
-  local click = lastClientClick(a)
-  local admitted = click ~= nil and click ~= previous
-  if not admitted then
-    spam.input = { method = "native-fallback", expires = clock() + 0.25 }
-    return false, 0
-  end
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
-  q = a.ClickInstances
-  local after = type(q) == "table" and #q or before + 1
-  return true, max(1, after - before)
+  return activeWorker()
 end
 
--- auto spam
+-- original Auto Spam admission / deactivation, retained as a separate gate
 local function autoSpam(a, now)
   if not a then
-    resetSpam()
+    if spam.ability then stopOwnSpam("ability-unavailable") end
     return false
   end
   readClash(now)
@@ -1754,8 +1871,8 @@ local function autoSpam(a, now)
     if not liveOpponent(partner) then
       return false
     end
-    resetSpam()
-    spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+    resetOwnSpam()
+    spam.ability, spam.partnerId = a, partner
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
     D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
@@ -1770,67 +1887,16 @@ local function autoSpam(a, now)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
-  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
+  D.spamTargetReach, D.spamTimeoutMs = CONFIG.clashPlayerDistance, timeout * 1000
   local action, reason = spamPreflight(a, now, timeout)
   if action == "stop" then
-    stopSpam(reason)
+    stopOwnSpam(reason)
     return false
   end
   if not a:IsOwnerAlive() then
     stopSpam("owner-dead")
     return false
   end
-  if not D.transportReady and not resolveTransport() then
-    stopSpam("transport-unavailable")
-    return false
-  end
-  local limit = CONFIG.spamCps
-  D.spamCps = limit
-  D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
-  if limit <= 0 then
-    stopSpam("cps-disabled")
-    return false
-  end
-  local at, deadline = max(now, spam.clickAt or now), spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  if deadline <= now then
-    deadline = INF
-  end
-  if at > now then
-    spam.nextAt, D.status = min(at, deadline), "spam de clash local"
-    schedule(spam.nextAt)
-    return true
-  end
-  local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local ok, admitted, clicks = pcall(sendSpamClick, a)
-  if not running or spam.ability ~= a then
-    if shot then release(match, shot) end
-    return true
-  end
-  if not ok or not admitted then
-    if shot then
-      release(match, shot)
-    end
-    if not ok then
-      spam.input = nil
-      S.transportErrors = S.transportErrors + 1
-      report(admitted)
-    end
-    stopSpam(ok and "client-rejected" or "transport-error")
-    return false
-  end
-  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  record(budgets.match, sentAt, false)
-  budgets.match.cadenceAt = sentAt + 1 / CONFIG.clickCps
-  S.calls, S.spamCalls, D.spamming, D.status = S.calls + clicks, S.spamCalls + clicks, true, "spam de clash local"
-  local current = clock()
-  local interval = 1 / limit
-  spam.clickAt = (spam.clickAt or sentAt) + interval
-  if spam.clickAt <= current then
-    spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
-  end
-  deadline = spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
-  schedule(spam.nextAt)
   return true
 end
 
@@ -1959,6 +2025,7 @@ local function evaluate()
         log("match-rearm", "cooldown encerrado")
       end
       if blocked and not spam.ability then
+        if neon.ability or neon.inside then stopSpam("recovery-lockout") end
         local fierce = M.client.Abilities[19]
         if
           red
@@ -1989,13 +2056,19 @@ local function evaluate()
     local protected, untilAt = guard:blocked(now)
     active = f
     if protected then
-      if spam.ability then stopSpam("ability-protection") end
+      if spam.ability or neon.ability or neon.inside then stopSpam("ability-protection") end
       D.spamming = false
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
-    if autoSpam(a, now) then
-      return
+    if a and a:IsOwnerAlive() and not guard.recovery.confirmedMiss then
+      local own = autoSpam(a, now)
+      local detected = neon:gate()
+      if neon:sync(a, own, detected) then
+        return
+      end
+    elseif spam.ability or neon.ability or neon.inside then
+      stopSpam("ability-unavailable")
     end
     if f.spent then
       pause("aguardando resultado da defesa", recoveryAt)
@@ -2079,7 +2152,7 @@ wake = function()
   local ok, e = xpcall(evaluate, debug.traceback)
   busy = false
   if not ok then
-    if spam.ability then stopSpam("runtime-error") else cancel() end
+    if spam.ability or neon.ability or neon.inside then stopSpam("runtime-error") else cancel() end
     report(e)
   end
   if pending then
@@ -2134,6 +2207,7 @@ statsFunction = function(includeTrace)
   out.matchSources, out.matchAcceptedSources, out.ballColor = table.clone(sources), table.clone(accepted), D.matchColor
   out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
   out.fastTransportReady, out.requestedCps = D.transportReady == true, CONFIG.clickCps
+  out.spamRequestedCps, out.spamMode, out.spamMethod = CONFIG.spamCps, CONFIG.spamMode, CONFIG.spamMethod
   out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
     out.trace = {}
@@ -2196,6 +2270,7 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
 track(Run.Heartbeat:Connect(function(dt)
+  neon.frame = neon.frame + 1
   frame = frame * 0.8 + clamp(dt, 0.001, 0.1) * 0.2
   if clock() - lastPing >= 0.1 then
     local ok, e = pcall(maintenance)
@@ -2238,7 +2313,7 @@ local function watchDeaths(who)
 end
 track(Players.PlayerAdded:Connect(watchDeaths))
 track(Players.PlayerRemoving:Connect(function(who)
-  if spam.ability and spam.partnerId == who.UserId then
+  if (spam.ability and spam.partnerId == who.UserId) or neon.target == who then
     stopSpam("player-left")
     spam.stopStamp = max(spam.stopStamp or -INF, server())
     queueWake()
