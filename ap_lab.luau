@@ -432,132 +432,24 @@ local Players, RS, Run, Tags =
   game:GetService("RunService"),
   game:GetService("CollectionService")
 local player = assert(Players.LocalPlayer, "Execute no cliente")
-local uid, env, executorEnvironment = player.UserId, _G, false
+local uid, env = player.UserId, _G
 if type(getgenv) == "function" then
   local ok, value = pcall(getgenv)
   if ok and type(value) == "table" then
-    env, executorEnvironment = value, true
+    env = value
   end
 end
 
 -- access
-local accessState = { mode = "checking", binding = "none" }
+local accessState = { mode = "open", binding = "none" }
 do
-  local USERS = { "Renannnhh", "Charlin_alemanha", "Nixon1_l", "Naosonixo1_l", "xXdemesquitaXx", "KGie2tn236h00ZN" }
-  local FILE, IP_URL, Http = "AutoParryLab_access.json", "https://api.ipify.org?format=json", game:GetService("HttpService")
-  local readLocal, writeLocal = env.readfile or readfile, env.writefile or writefile
-  local requestHttp = env.request or env.http_request or request or http_request
-  local provider = env.syn or syn
-  if type(requestHttp) ~= "function" then
-    requestHttp = type(provider) == "table" and provider.request or nil
-  end
-  local identify = env.identifyexecutor or env.getexecutorname or identifyexecutor or getexecutorname
-  local identified, name = false, nil
-  if type(identify) == "function" then
-    identified, name = pcall(identify)
-  end
-  local capable, method = pcall(function() return game.HttpGet end)
-  if
-    not executorEnvironment
-    or not identified
-    or type(name) ~= "string"
-    or not name:find("%S")
-    or type(readLocal) ~= "function"
-    or type(writeLocal) ~= "function"
-    or not (type(requestHttp) == "function" or capable and type(method) == "function")
-  then
-    warn("[Auto Parry] Execucao encerrada: ambiente incompativel.")
+  local blockedUsers = {
+    samuelffmif = true,
+    michel_mlk1 = true,
+    ltz_netin7777 = true,
+  }
+  if blockedUsers[player.Name:lower()] then
     return
-  end
-  local function ipv4(value)
-    if type(value) ~= "string" then
-      return
-    end
-    local a, b, c, d = value:match("^%s*(%d+)%.(%d+)%.(%d+)%.(%d+)%s*$")
-    if not a then
-      return
-    end
-    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
-    if a <= 255 and b <= 255 and c <= 255 and d <= 255 then
-      return string.format("%d.%d.%d.%d", a, b, c, d)
-    end
-  end
-  local function publicIP()
-    local body
-    if type(requestHttp) == "function" then
-      local ok, response = pcall(requestHttp, { Url = IP_URL, Method = "GET" })
-      if ok and type(response) == "table" then
-        local status = response.StatusCode or response.Status
-        if type(status) == "number" and status >= 200 and status < 300 then
-          body = response.Body
-        end
-      end
-    end
-    if type(body) ~= "string" then
-      local ok, response = pcall(function() return game:HttpGet(IP_URL) end)
-      if ok then
-        body = response
-      end
-    end
-    if type(body) ~= "string" or #body > 4096 then
-      return
-    end
-    local ok, record = pcall(Http.JSONDecode, Http, body)
-    return ipv4(ok and type(record) == "table" and record.ip or body)
-  end
-  local function readBinding()
-    local ok, raw = pcall(readLocal, FILE)
-    if not ok or type(raw) ~= "string" or #raw > 4096 then
-      return
-    end
-    local decoded, record = pcall(Http.JSONDecode, Http, raw)
-    if not decoded or type(record) ~= "table" or record.version ~= 1 then
-      return
-    end
-    local index, owner = record.allowedIndex, record.ownerUserId
-    if not finite(index) or index % 1 ~= 0 or not USERS[index] or not finite(owner) or owner % 1 ~= 0 or owner <= 0 then
-      return
-    end
-    record.ip = ipv4(record.ip)
-    return record.ip and record or nil
-  end
-  local index
-  for i, allowed in ipairs(USERS) do
-    if player.Name:lower() == allowed:lower() then
-      index = i
-      break
-    end
-  end
-  if index then
-    accessState.mode, accessState.binding = "account", "pending"
-    task.spawn(function()
-      local ok, saved = pcall(function()
-        local ip = publicIP()
-        if not ip then
-          return false
-        end
-        writeLocal(FILE, Http:JSONEncode({ version = 1, allowedIndex = index, ownerUserId = uid, ip = ip }))
-        local record = readBinding()
-        return record ~= nil and record.allowedIndex == index and record.ownerUserId == uid and record.ip == ip
-      end)
-      accessState.binding = ok and saved and "saved" or "unavailable"
-    end)
-  else
-    local record = readBinding()
-    if not record then
-      warn("[Auto Parry] Acesso negado: execute primeiro uma conta liberada neste aparelho.")
-      return
-    end
-    local ok, owner = pcall(Players.GetUserIdFromNameAsync, Players, USERS[record.allowedIndex])
-    if not ok or owner ~= record.ownerUserId then
-      warn("[Auto Parry] Acesso negado: vinculo local invalido.")
-      return
-    end
-    if publicIP() ~= record.ip then
-      warn("[Auto Parry] Acesso negado: a rede nao corresponde ao vinculo local.")
-      return
-    end
-    accessState.mode, accessState.binding = "local-ip", "verified"
   end
 end
 
@@ -2384,4 +2276,39 @@ do
   end
   print("[Auto Parry] Iniciado. | " .. stamp)
 end
+
+-- visual startup confirmation
+task.spawn(function()
+  pcall(function()
+    local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10)
+    if not playerGui or not running or not D.ready then return end
+    local previous = playerGui:FindFirstChild("AutoParryLabStartupNotice")
+    if previous then previous:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AutoParryLabStartupNotice"
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 100
+    local label = Instance.new("TextLabel")
+    label.AnchorPoint = Vector2.new(0.5, 0)
+    label.Position = UDim2.new(0.5, 0, 0, 16)
+    label.Size = UDim2.new(0.85, 0, 0, 48)
+    label.BackgroundColor3 = Color3.fromRGB(25, 42, 34)
+    label.TextColor3 = Color3.fromRGB(159, 245, 188)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 16
+    label.Text = "Auto Parry | Iniciado com sucesso!"
+    label.Parent = gui
+    local constraint = Instance.new("UISizeConstraint")
+    constraint.MaxSize = Vector2.new(360, 48)
+    constraint.Parent = label
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = label
+    gui.Parent = playerGui
+    task.delay(4, function()
+      if gui.Parent then gui:Destroy() end
+    end)
+  end)
+end)
+
 return stop
