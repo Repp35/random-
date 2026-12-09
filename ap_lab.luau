@@ -30,10 +30,10 @@ end
 local CONFIG = {
   clickCps = 90,
   spamCps = 100,
-  spamPower = 1, -- Neon: each power percent corresponds to five workers
+  spamPower = 3, -- Neon UI default: 3% = 15 connections
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
-  spamMode = "CPS",
+  spamMode = "Heartbeat",
   spamMethod = "button", -- "button", "anime_button", or "remote"
   neonSpamDistance = 37,
   muteSwordSounds = true,
