@@ -29,7 +29,7 @@ end
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 100,
+  spamCps = 250,
   spamPower = 3, -- Neon UI default: 3% = 15 connections
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
