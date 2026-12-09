@@ -2304,10 +2304,26 @@ task.spawn(function()
     local corner = Instance.new("UICorner")
     corner.CornerRadius = UDim.new(0, 10)
     corner.Parent = label
+    local tweenService = game:GetService("TweenService")
+    label.BackgroundTransparency = 1
+    label.TextTransparency = 1
     gui.Parent = playerGui
-    task.delay(4, function()
-      if gui.Parent then gui:Destroy() end
-    end)
+
+    local fadeIn = tweenService:Create(label, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+      BackgroundTransparency = 0,
+      TextTransparency = 0,
+    })
+    fadeIn:Play()
+    if fadeIn.Completed:Wait() ~= Enum.PlaybackState.Completed or not gui.Parent then return end
+    task.wait(3.3)
+    if not gui.Parent then return end
+    local fadeOut = tweenService:Create(label, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+      BackgroundTransparency = 1,
+      TextTransparency = 1,
+    })
+    fadeOut:Play()
+    fadeOut.Completed:Wait()
+    if gui.Parent then gui:Destroy() end
   end)
 end)
 
