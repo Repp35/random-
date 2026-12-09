@@ -1226,10 +1226,10 @@ local function localClash(now)
   if delta:Dot(delta) > reach * reach then
     return false
   end
-  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
+  -- A reciprocal exchange plus the synchronized target and range confirms entry.
+  -- spamPreflight still applies the existing cooldown/snapshot/impact stop rules.
   D.spamEntryReach = reach
-  return hit ~= nil and hit <= lead
+  return true
 end
 
 -- transport
@@ -1311,9 +1311,6 @@ local function resetOwnSpam()
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
 local function stopOwnSpam(reason)
-  if spam.ability then
-    D.spamRearmAt = clock() + 0.1
-  end
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
@@ -1608,7 +1605,11 @@ end
 -- Neon detector: latch a highlighted player within range; start only on
 -- a red ball in range, keep going until the ball/target leaves or disappears.
 function neon:gate()
-  if self.gateFrame == self.frame then return self.inside end
+  -- Keep the original once-per-frame deactivation check. While a candidate
+  -- is already latched but inactive, a color/target event can admit it now.
+  if self.gateFrame == self.frame and (self.inside or not self.target) then
+    return self.inside
+  end
   self.gateFrame = self.frame
   if not root or not root.Parent then
     self.target, self.inside = nil, false
@@ -1688,6 +1689,9 @@ function neon:sync(a, own, detected)
       if not activeWorker() then break end
       connections[#connections + 1] = signal:Connect(cycle)
     end
+    -- Emit the first cycle on admission instead of waiting for the next frame.
+    -- The regular Heartbeat/RenderStepped workers and their power are unchanged.
+    if activeWorker() then cycle() end
   else
     local interval = 1 / max(CONFIG.spamCps, 1)
     for _ = 1, power do
@@ -1711,7 +1715,6 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
-    if now < (D.spamRearmAt or 0) then return false end
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
