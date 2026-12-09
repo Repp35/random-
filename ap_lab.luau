@@ -37,7 +37,6 @@ local CONFIG = {
   spamMethod = "button", -- "button", "anime_button", or "remote"
   neonSpamDistance = 37,
   muteSwordSounds = true,
-  spamCadenceFactor = 0.8,
   matchGap = 0.008,
   trainGap = 0.03,
   matchAge = 0.5,
@@ -51,8 +50,9 @@ local CONFIG = {
   spamCooldownSlow = 0.45,
   spamCooldownFast = 0.15,
   clashRecent = 0.7,
-  clashTargetAge = 1.75,
   clashPlayerDistance = 35,
+  spamProtectionMin = 10,
+  spamProtectionMax = 25,
 }
 
 -- helpers
@@ -206,24 +206,6 @@ local function returnFlight(f, old, s, id)
   end
   f.epoch, f.spent, f.shot = f.epoch + 1, false, nil
   return true
-end
-local function clickGap(a, now)
-  local at = a.LastDeflectCallAt
-  if not finite(at) or at > now then
-    return
-  end
-  local q, gap = a.ClickInstances, 0
-  if type(q) == "table" and #q > 1 then
-    local previous, latest = q[#q - 1].Time, q[#q].Time
-    if finite(previous) and finite(latest) then
-      gap = max(0, latest - previous)
-    end
-  end
-  return max(now - at, gap)
-end
-local function cadenceRisk(gap, cycle, impact, window, latency, uncertainty)
-  local interval = max(CONFIG.matchGap, min(window, cycle) * CONFIG.spamCadenceFactor - uncertainty)
-  return gap > interval and impact <= latency + max(0, window - uncertainty), interval
 end
 local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
   if not fresh then
@@ -426,8 +408,6 @@ if ... == "__AP_TEST__" then
     cooldownInterval = cooldownInterval,
     returnFlight = returnFlight,
     pressDecision = pressDecision,
-    clickGap = clickGap,
-    cadenceRisk = cadenceRisk,
   }
 end
 
@@ -1132,18 +1112,10 @@ end
 function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
-  self.ownAt, self.ownPressAt, self.ownClick, self.ownCycle = nil, nil, nil, nil
 end
 function clash:hit(position, by, now)
   if not finite(by) or not vector(position) then
     return
-  end
-  if by == uid then
-    local a = ability()
-    local q = a and a.ClickInstances
-    self.ownCycle = self.ownAt and max(CONFIG.step, now - self.ownAt) or nil
-    self.ownAt, self.ownPressAt = now, a and a.LastDeflectCallAt
-    self.ownClick = type(q) == "table" and q[#q] or nil
   end
   local previous = self.lastHit
   local lifetime = min(CONFIG.clashRecent, max(0.2, ping * 2 + frame * 2 + jitter * 2))
@@ -1213,7 +1185,7 @@ function guard:rescueDue(f, now)
 end
 local function localClash(now)
   readClash(now)
-  local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
+  local entry, s, stamp = clash.entry, match.sample, server()
   if
     not entry
     or now - entry.at > entry.lifetime
@@ -1236,7 +1208,7 @@ local function localClash(now)
     return false
   end
   local id = clash.by
-  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
+  if not finite(id) or id == uid or id ~= entry.partner or not root then
     return false
   end
   if id ~= clash.opponentId then
@@ -1250,7 +1222,7 @@ local function localClash(now)
     return false
   end
   local ownRange = range()
-  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
+  local reach, delta = min(CONFIG.clashPlayerDistance, ownRange + range(clash.opponent) + H.kill), root.Position - other.Position
   if delta:Dot(delta) > reach * reach then
     return false
   end
@@ -1519,7 +1491,7 @@ bindReaders = function()
 end
 
 -- spam admission
-local function spamPreflight(a, now, timeout)
+local function spamPreflight(a, now, timeout, protectionRadius)
   if not ball or not ball.Parent then
     return "stop", "ball-unavailable"
   end
@@ -1547,8 +1519,8 @@ local function spamPreflight(a, now, timeout)
   local inside, outsideRaw = false, false
   if root and other then
     local delta = root.Position - other.Position
-    local fullRadius = range() + range(spam.targetPlayer) + H.kill
-    local rawRadius = rawRange() + rawRange(spam.targetPlayer) + H.kill
+    local fullRadius = protectionRadius
+    local rawRadius = min(fullRadius, rawRange() + rawRange(spam.targetPlayer) + H.kill)
     D.spamRawRadius = rawRadius
     D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
     if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
@@ -1558,6 +1530,7 @@ local function spamPreflight(a, now, timeout)
     outsideRaw = D.spamDistanceSq > rawRadius * rawRadius
   end
   spam.inFullRadius, D.spamInFullRadius = inside, inside
+  D.spamProtectionRadius = protectionRadius
   spam.outsideRawRadius, D.spamOutsideRawRadius = outsideRaw, outsideRaw
   observeCooldown()
   if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
@@ -1580,104 +1553,18 @@ local function spamPreflight(a, now, timeout)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
   if inside and reason == "snapshot-gap" and usable then
-    action, reason = "queue", "full-radius"
+    action, reason = "queue", "speed-protection"
   elseif action == "wait" then
     action = "stop"
     if reason == "snapshot-gap" and not usable then
       reason = "ball-unavailable"
     end
   elseif inside and action == "stop" and reason == "unsafe-new-window" then
-    action, reason = "queue", "full-radius"
+    action, reason = "queue", "speed-protection"
   end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
 end
--- cadence admission
-local function cadenceEntry(a, now, s, stamp, partner)
-  local hit = clash.lastHit
-  if not finite(partner) or partner == uid or partner == 0 or not hit
-    or (hit.by ~= uid and hit.by ~= partner) or now - hit.at > CONFIG.clashRecent
-    or not finite(clash.stamp) or clash.stamp <= (clash.entryFloor or -INF)
-    or now - clash.parryClock > CONFIG.clashTargetAge then
-    return
-  end
-  local incoming = s.targetId == uid
-  if not incoming and (s.targetId ~= partner or clash.by ~= uid or clash.target ~= partner) then
-    return
-  end
-  if incoming and (clash.by ~= partner or clash.target ~= uid) then
-    return
-  end
-  local who, other = liveOpponent(partner)
-  if not who then
-    return
-  end
-  local delta = root.Position - other.Position
-  local distance = delta.Magnitude
-  if distance > CONFIG.clashPlayerDistance then
-    return
-  end
-  local ownRange, otherRange = range(), range(who)
-  local fullRadius = ownRange + otherRange + H.kill
-  if not incoming and distance > fullRadius then
-    return
-  end
-  local gap = clickGap(a, now) or INF
-  local cycle = max(CONFIG.step, 2 * max(0, distance - ownRange - otherRange) / max(1, s.speed))
-  if finite(clash.ownCycle) and clash.ownAt and now - clash.ownAt <= CONFIG.clashTargetAge then
-    cycle = min(cycle, clash.ownCycle)
-  end
-  local w = window(s.speed, false)
-  local uncertainty = min(frame, 0.05) + min(jitter * 2, 0.05)
-  local interval = max(CONFIG.matchGap, min(w, cycle) * CONFIG.spamCadenceFactor - uncertainty)
-  D.spamObservedCps, D.spamRequiredCps = gap < INF and gap > 0 and 1 / gap or 0, 1 / interval
-  if gap <= interval then
-    return
-  end
-  local impact
-  if incoming then
-    local lead = ping + max(0, w - uncertainty)
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, max(0.06, lead + CONFIG.step)), H)
-    if impact == nil or (distance > fullRadius and impact > lead) then
-      return
-    end
-  else
-    local velocity = other.AssemblyLinearVelocity
-    local horizon = min(1, max(0.06, ping + w + frame * 2))
-    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange, horizon, H)
-    if outward == nil then
-      return
-    end
-    impact = outward + cycle * 0.5
-    if impact > ping + max(w, cycle) + uncertainty then
-      return
-    end
-  end
-  D.spamCadenceImpactMs, D.spamEntryReach = impact * 1000, fullRadius
-  return true, partner, incoming and "cadence-deficit" or "predicted-return"
-end
-local function pressureEntry(a, now)
-  local s, stamp = match.sample, server()
-  if not s or not root or s.locked or guard.recovery.miss or guard:blocked(now)
-    or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) or not fresh(s, now, stamp) then
-    return
-  end
-  local ballData = child(workspace, "BallData")
-  if ballData and ballData:GetAttribute("Frozen") == true then
-    return
-  end
-  local partner = clash.by == uid and clash.target or clash.target == uid and clash.by or nil
-  local incoming = s.targetId == uid
-  if incoming and s.serverTime <= (match.departureFloor or -INF) then
-    return
-  end
-  local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
-  if incoming and s.grace and s.serverTime > pressStamp then
-    return true, finite(partner) and partner ~= uid and partner ~= 0 and partner or nil, "server-grace"
-  end
-  return cadenceEntry(a, now, s, stamp, partner)
-end
-
 -- shared spam engine: Neon-style input transport and worker cadence.
 -- The ordinary AP dispatch remains independent of this engine.
 function neon:rawPress()
@@ -1860,14 +1747,10 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
-    local demand, partner, reason = pressureEntry(a, now)
-    local standard = not demand and localClash(now)
-    if not standard and not demand then
+    if not localClash(now) then
       return false
     end
-    if standard then
-      partner = clash.opponentId
-    end
+    local partner = clash.opponentId
     if not liveOpponent(partner) then
       return false
     end
@@ -1875,10 +1758,7 @@ local function autoSpam(a, now)
     spam.ability, spam.partnerId = a, partner
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
-    D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
-    if demand then
-      log("spam-pressure", reason)
-    end
+    D.clashDetector = "confirmed-reciprocal-contact"
   end
   local speed = M.rep.syncData and M.rep.syncData.Speed
   if not finite(speed) then
@@ -1888,7 +1768,8 @@ local function autoSpam(a, now)
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.spamTargetReach, D.spamTimeoutMs = CONFIG.clashPlayerDistance, timeout * 1000
-  local action, reason = spamPreflight(a, now, timeout)
+  local protectionRadius = CONFIG.spamProtectionMin + (CONFIG.spamProtectionMax - CONFIG.spamProtectionMin) * weight
+  local action, reason = spamPreflight(a, now, timeout, protectionRadius)
   if action == "stop" then
     stopOwnSpam(reason)
     return false
@@ -2208,7 +2089,9 @@ statsFunction = function(includeTrace)
   out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
   out.fastTransportReady, out.requestedCps = D.transportReady == true, CONFIG.clickCps
   out.spamRequestedCps, out.spamMode, out.spamMethod = CONFIG.spamCps, CONFIG.spamMode, CONFIG.spamMethod
-  out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
+  out.clashRecent = CONFIG.clashRecent
+  out.spamProtectionMin, out.spamProtectionMax = CONFIG.spamProtectionMin, CONFIG.spamProtectionMax
+  out.neonSpamDistance, out.clashPlayerDistance = CONFIG.neonSpamDistance, CONFIG.clashPlayerDistance
   if includeTrace then
     out.trace = {}
     for i = max(1, traceIndex - 159), traceIndex do
