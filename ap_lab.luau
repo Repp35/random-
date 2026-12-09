@@ -1226,10 +1226,10 @@ local function localClash(now)
   if delta:Dot(delta) > reach * reach then
     return false
   end
-  -- A reciprocal exchange plus the synchronized target and range confirms entry.
-  -- spamPreflight still applies the existing cooldown/snapshot/impact stop rules.
+  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
+  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
-  return true
+  return hit ~= nil and hit <= lead
 end
 
 -- transport
@@ -1311,6 +1311,9 @@ local function resetOwnSpam()
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
 end
 local function stopOwnSpam(reason)
+  if spam.ability then
+    D.spamRearmAt = clock() + 0.1
+  end
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
@@ -1715,6 +1718,7 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
+    if now < (D.spamRearmAt or 0) then return false end
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
