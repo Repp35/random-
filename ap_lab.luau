@@ -31,7 +31,7 @@ end
 local CONFIG = {
   clickCps = 130,
   spamCps = 130, -- Requested CPS; preserve the independent Heartbeat burst power.
-  spamPower = 15, -- Screenshot: Nexus Spam Power 3% = 3 * 5 connections
+  spamPower = 15, -- Preserve 15 independent burst lanes per Heartbeat.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   spamTargetLossHold = 0.100,
@@ -576,14 +576,14 @@ end
 local function spamPlayerOutOfRange()
   local char = player.Character
   local own = root
-  if not own or own.Parent ~= char then own = child(char, "HumanoidRootPart") end
+  if not char or not own or own.Parent ~= char then own = child(char, "HumanoidRootPart") end
   local who = spam.targetPlayer
   if not who and finite(spam.partnerId) then
     who = Players:GetPlayerByUserId(spam.partnerId) or (M.practice and M.practice.Find(spam.partnerId))
   end
   local otherChar = who and who.Character
   local other = spam.targetRoot
-  if not other or other.Parent ~= otherChar then
+  if not otherChar or not other or other.Parent ~= otherChar then
     other = child(otherChar, "HumanoidRootPart")
     spam.targetRoot = other
   end
