@@ -30,7 +30,7 @@ end
 local CONFIG = {
   clickCps = 90,
   spamCps = 100, -- Nexus default; Heartbeat mode does not use the CPS slider
-  spamPower = 12, -- Nexus internal default before slider/config callbacks
+  spamPower = 15, -- Screenshot: Nexus Spam Power 3% = 3 * 5 connections
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   spamTargetLossHold = 0.100,
@@ -470,7 +470,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.10-TargetLossHold100", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.10.1-PrintSpamMotor", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1371,8 +1371,10 @@ local function clickPermitted(a, ticket)
   if not running or ability() ~= a or (ticket and ticket.epoch ~= spamEpoch) then return false end
   if ticket and ticket.spam then
     if spam.ability ~= a then return false end
-    local reason = spamExitReason(a)
-    if reason and stopSpam(reason) then return false end
+    -- Auto Spam owns prediction/cooldown/target decisions. The sender only
+    -- checks its authorization and the user's immediate player-distance exit.
+    if spamPlayerOutOfRange() then stopSpam("player-far"); return false end
+    return true
   end
   if guard:blocked(clock()) or guard.recovery.confirmedMiss
     or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
@@ -1396,7 +1398,10 @@ local function resolveTransport()
     local wrapper = function(object, ...)
       local ticket = clickContexts[coroutine.running()]
       if ticket and not clickPermitted(object, ticket) then return end
-      if spam.ability == object and checkSpamStop() then return end
+      if spam.ability == object and spamPlayerOutOfRange() then
+        stopSpam("player-far")
+        return
+      end
       return original(object, ...)
     end
     hooks[#hooks + 1] = { object = a, method = "Deflect", original = own, wrapper = wrapper }
