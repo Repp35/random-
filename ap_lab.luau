@@ -47,8 +47,6 @@ local CONFIG = {
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashPlayerDistance = 35,
-  targetReturnSlow = 0.180,
-  targetReturnFast = 0.100,
 }
 
 -- helpers
@@ -468,7 +466,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.5-TargetReturn", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.6-CooldownOnlyHold", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1056,38 +1054,8 @@ local function choose()
     end
   end
 end
--- Measure the actual non-target leg, independently of AP clicks.
-local function trackTargetReturn(target, now)
-  if not finite(target) or target == 0 then
-    clash.returnWasTarget, clash.returnLeftAt, clash.returnPartner, clash.targetReturn = nil, nil, nil, nil
-    return
-  end
-  local own = target == uid
-  if not own then
-    if clash.returnWasTarget == true then
-      clash.returnLeftAt, clash.targetReturn = now, nil
-    end
-    if clash.returnLeftAt then clash.returnPartner = target end
-  elseif clash.returnWasTarget == false and clash.returnLeftAt then
-    local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
-    if not finite(speed) then speed = match.sample and match.sample.speed end
-    local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
-    local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-    local limit = CONFIG.targetReturnSlow + (CONFIG.targetReturnFast - CONFIG.targetReturnSlow) * weight
-    local elapsed, partner = now - clash.returnLeftAt, clash.returnPartner
-    D.targetReturnMs, D.targetReturnLimitMs = elapsed * 1000, limit * 1000
-    if elapsed >= 0 and elapsed <= limit + 0.000001 and finite(partner) and partner ~= uid and partner ~= 0 then
-      clash.targetReturn = { at = now, partner = partner, elapsed = elapsed, limit = limit }
-    else
-      clash.targetReturn = nil
-    end
-    clash.returnLeftAt, clash.returnPartner = nil, nil
-  end
-  clash.returnWasTarget = own
-end
 local function observeMatch()
   local target, now, s = workspace:GetAttribute("GameBallTarget"), clock(), match.sample
-  trackTargetReturn(target, now)
   if target ~= lastTarget then
     lastTarget, lastEval = target, -INF
     cancel()
@@ -1141,7 +1109,6 @@ end
 function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
-  self.returnWasTarget, self.returnLeftAt, self.returnPartner, self.targetReturn = nil, nil, nil, nil
   self.ownAt, self.ownPressAt, self.ownClick, self.ownCycle = nil, nil, nil, nil
 end
 function clash:hit(position, by, now)
@@ -1270,6 +1237,30 @@ local function localClash(now)
   return hit ~= nil and hit <= lead
 end
 
+local function spamPressDecision(a, now)
+  local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
+  local incoming = target == uid
+  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
+  local ballData = child(workspace, "BallData")
+  local usable = root
+    and s
+    and not s.locked
+    and not (s.possessed and not s.grace)
+    and (s.speed > 0 or s.grace)
+    and not (ballData and ballData:GetAttribute("Frozen") == true)
+  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
+  if valid and usable and incoming and cooldown <= 0 then
+    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
+    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
+  end
+  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
+  if action == "wait" then
+    action = "stop"
+    if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
+  end
+  return action, reason, impact
+end
+
 -- The exit gate must not wait for the prediction evaluator or UI callbacks.
 local function spamExitReason(a)
   if not root or not root.Parent or not a:IsOwnerAlive() then
@@ -1301,6 +1292,9 @@ local function spamExitReason(a)
   if ballData and ballData:GetAttribute("Frozen") == true then
     return "ball-frozen"
   end
+  local action, reason = spamPressDecision(a, clock())
+  if action == "stop" then return reason end
+
 end
 local function checkSpamStop()
   local a = spam.ability
@@ -1507,7 +1501,6 @@ stopSpam = function(reason)
   clash:forget()
   bind("spamCooldown", nil)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
-  spam.stoppedAt = clock()
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.input = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
@@ -1685,32 +1678,7 @@ local function spamPreflight(a, now, timeout)
   if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
-  local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
-  local incoming = target == uid
-  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
-  local ballData = child(workspace, "BallData")
-  local usable = root
-    and s
-    and not s.locked
-    and not (s.possessed and not s.grace)
-    and (s.speed > 0 or s.grace)
-    and not (ballData and ballData:GetAttribute("Frozen") == true)
-  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
-  if valid and usable and incoming and cooldown <= 0 then
-    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
-  end
-  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if inside and reason == "snapshot-gap" and usable then
-    action, reason = "queue", "full-radius"
-  elseif action == "wait" then
-    action = "stop"
-    if reason == "snapshot-gap" and not usable then
-      reason = "ball-unavailable"
-    end
-  elseif inside and action == "stop" and reason == "unsafe-new-window" then
-    action, reason = "queue", "full-radius"
-  end
+  local action, reason, impact = spamPressDecision(a, now)
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
   return action, reason
 end
@@ -1793,13 +1761,6 @@ local function pressureEntry(a, now)
   if incoming and s.serverTime <= (match.departureFloor or -INF) then
     return
   end
-  local returned = clash.targetReturn
-  if incoming and returned and now >= returned.at and now - returned.at <= returned.limit then
-    local who, other = liveOpponent(returned.partner)
-    if who and (root.Position - other.Position).Magnitude <= CONFIG.clashPlayerDistance then
-      return true, returned.partner, "target-return"
-    end
-  end
   local pressStamp = finite(a.LastDeflectCallAt) and stamp - max(0, now - a.LastDeflectCallAt) or -INF
   if incoming and s.grace and s.serverTime > pressStamp then
     return true, finite(partner) and partner ~= uid and partner ~= 0 and partner or nil, "server-grace"
@@ -1826,11 +1787,8 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
-    local returned = clash.targetReturn
-    local newReturn = returned and returned.at > (spam.stoppedAt or -INF)
-      and now >= returned.at and now - returned.at <= returned.limit
-    if not newReturn and now < (D.spamRearmAt or 0) then return false end
-    if spam.blocked and not newReturn and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+    if now < (D.spamRearmAt or 0) then return false end
+    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
     local demand, partner, reason = pressureEntry(a, now)
@@ -2250,7 +2208,6 @@ local function resetMatch()
 end
 local function invalidateClash()
   clash.dirty = true
-  observeMatch() -- record target edges even while a click evaluation is busy
   checkSpamStop()
   wake()
 end
