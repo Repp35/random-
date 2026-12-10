@@ -31,7 +31,7 @@ end
 local CONFIG = {
   clickCps = 130,
   spamCps = 130, -- Requested CPS; preserve the independent Heartbeat burst power.
-  spamPower = 15, -- Preserve 15 independent burst lanes per Heartbeat.
+  spamPower = 15, -- Repeated click attempts per Heartbeat.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   spamTargetLossHold = 0.100,
@@ -473,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.11.0-ClashHotPath", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.12.0-SimpleSpam", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1489,42 +1489,39 @@ local function sendMatch(a, expectedEpoch)
 end
 
 -- Spam sends clicks; Auto Spam independently decides when this sender runs.
-local function fireNexusSpamClick(a, ticket)
-  if not clickPermitted(a, ticket) then return end
-  local btn, gui = spam.input, player:FindFirstChildOfClass("PlayerGui")
-  if not btn or not gui or not btn:IsDescendantOf(gui) then
-    btn = path(gui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
-    spam.input = btn
-  end
+local function prepareSpamInput()
+  local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
   if not btn then return end
   local connectionsFor = env.getconnections or getconnections
   if connectionsFor then
     D.spamInputMethod = "nexus-spam-connection-fire"
-    for _, c in pairs(connectionsFor(btn.MouseButton1Down)) do
-      if not clickPermitted(a, ticket) then return end
-      c:Fire()
+    -- Resolve each signal once for this burst, retaining its native order.
+    return {
+      connectionsFor(btn.MouseButton1Down),
+      connectionsFor(btn.MouseButton1Up),
+      connectionsFor(btn.MouseButton1Click),
+      connectionsFor(btn.Activated),
+    }
+  end
+  local vim = game:GetService("VirtualInputManager")
+  if vim then
+    D.spamInputMethod = "nexus-spam-virtual-input"
+    return nil, vim, btn
+  end
+end
+local function fireNexusSpamClick(a, ticket, signals, vim, btn)
+  if signals then
+    for i = 1, 4 do
+      for _, c in pairs(signals[i]) do
+        if not clickPermitted(a, ticket) then return end
+        c:Fire()
+      end
     end
-    for _, c in pairs(connectionsFor(btn.MouseButton1Up)) do
-      if not clickPermitted(a, ticket) then return end
-      c:Fire()
-    end
-    for _, c in pairs(connectionsFor(btn.MouseButton1Click)) do
-      if not clickPermitted(a, ticket) then return end
-      c:Fire()
-    end
-    for _, c in pairs(connectionsFor(btn.Activated)) do
-      if not clickPermitted(a, ticket) then return end
-      c:Fire()
-    end
-  else
-    local vim = game:GetService("VirtualInputManager")
-    if vim then
-      D.spamInputMethod = "nexus-spam-virtual-input"
-      local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
-      local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
-      vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-      vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
-    end
+  elseif vim and btn and btn.Parent and clickPermitted(a, ticket) then
+    local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+    local x, y = p.X + s.X / 2, p.Y + s.Y / 2
+    vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+    vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
   end
 end
 
@@ -1588,7 +1585,7 @@ stopSpam = function(reason)
   bind("spamCooldown", nil)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
-  spam.partnerId, spam.targetId, spam.targetPlayer, spam.input, spam.targetRoot = nil, nil, nil, nil, nil
+  spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
@@ -1849,19 +1846,19 @@ end
 -- or changes an Auto Spam activation/deactivation decision.
 stopSpamMotor = function()
   bind("spamMotor", nil)
-  spam.motorEpoch, spam.input = nil, nil
+  spam.motorEpoch = nil
 end
-local function sendSpamClick(a, epoch, ticket)
+local function sendSpamClick(a, epoch, ticket, signals, vim, btn)
   if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
   if not clickPermitted(a, ticket) then return end
   local q = a.ClickInstances
   local before = type(q) == "table" and #q or 0
-  local previous = lastClientClick(a)
+  local previous = before > 0 and q[before] or nil
   local shot = match.red == true and not match.spent and guard:reserve(clock(), server()) or nil
   local thread = coroutine.running()
   local previousContext = clickContexts[thread]
   clickContexts[thread] = ticket
-  local ok = pcall(fireNexusSpamClick, a, ticket)
+  local ok = pcall(fireNexusSpamClick, a, ticket, signals, vim, btn)
   clickContexts[thread] = previousContext
   if not running or spam.ability ~= a or spamEpoch ~= epoch then
     if shot then release(match, shot) end
@@ -1894,22 +1891,18 @@ local function startSpamMotor(a)
   D.spamCyclesPerHeartbeat = CONFIG.spamPower * CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
   D.spamNominalCps = nil -- Heartbeat burst mode intentionally retains its original power.
   local ticket = { epoch = epoch, spam = true }
-  local lanes = CONFIG.spamPower
-  local clicks = CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
-  local function runLane()
-    for _ = 1, clicks do
-      if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-      sendSpamClick(a, epoch, ticket)
-    end
-  end
+  local attempts = D.spamCyclesPerHeartbeat
   bind("spamMotor", a, Run.Heartbeat, function()
     if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-    -- Resolve the current button once per frame. Separate lanes preserve
-    -- concurrency if an executor's callback yields.
-    spam.input = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
-    for _ = 1, lanes do
+    local ok, signals, vim, btn = pcall(prepareSpamInput)
+    if not ok then
+      S.transportErrors = S.transportErrors + 1
+      return
+    end
+    if not signals and not vim then return end
+    for _ = 1, attempts do
       if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-      task.spawn(runLane)
+      sendSpamClick(a, epoch, ticket, signals, vim, btn)
     end
   end)
 end
