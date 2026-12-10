@@ -30,6 +30,9 @@ end
 local CONFIG = {
   clickCps = 90,
   spamCps = 50,
+  spamPower = 15, -- Nexus Power 3%: 15 sender instances per Heartbeat
+  spamMultiplier = 1,
+  spamClicksPerTrigger = 1,
   smartSpeedThreshold = 125, -- Nexus Smart Speed Threshold (studs/s)
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
@@ -466,8 +469,8 @@ do
 end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
-local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.7.1-ClashContinuity", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
+local D = { version = "8.9-SeparateSpamSender", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1255,28 +1258,10 @@ local function spamPressDecision(a, now)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  local sameClash = target == uid or target == spam.partnerId
-  -- A returning ball briefly disagrees with the previous snapshot. Keep the
-  -- current session through that transition rather than stopping/rearming it.
-  if reason == "snapshot-gap" and usable and sameClash then
-    spam.snapshotGapAt = spam.snapshotGapAt or now
-    if now - spam.snapshotGapAt <= 0.08 then
-      action, reason = "queue", "snapshot-transition"
-    else
-      action = "stop"
-    end
-  else
-    spam.snapshotGapAt = nil
-    if action == "wait" then
-      action = "stop"
-      if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
-    elseif action == "stop" and reason == "unsafe-new-window" and valid and usable and sameClash then
-      -- Outbound/inbound legs belong to one clash; the physical exit gates
-      -- above remain responsible for leaving that clash.
-      action, reason = "queue", "clash-continuing"
-    end
+  if action == "wait" then
+    action = "stop"
+    if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
   end
-  D.spamHoldReason = action == "queue" and reason or nil
   return action, reason, impact
 end
 
@@ -1340,7 +1325,7 @@ local function clickPermitted(a, ticket)
     if reason then stopSpam(reason); return false end
   end
   if guard:blocked(clock()) or guard.recovery.confirmedMiss
-    or (not (ticket and ticket.spam) and guard.recovery.miss and localCooldown(a, clock()) > 0) then
+    or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
     if spam.ability == a then stopSpam("defense-paused") end
     return false
   end
@@ -1402,7 +1387,7 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
--- Nexus Smart executeParryRaw, shared by AP and spam.
+-- Nexus AP/Smart executeParryRaw. Its cooldown does not apply to the spam sender.
 local nexusClickAt, nexusClickCooldown = -INF, 0.05
 local function fireNexusClick(a, ticket)
   if not clickPermitted(a, ticket) then return end
@@ -1462,6 +1447,42 @@ local function sendMatch(a, expectedEpoch)
   return admitted
 end
 
+-- Spam sends clicks; Auto Spam independently decides when this sender runs.
+local function fireNexusSpamClick(a, ticket)
+  if not clickPermitted(a, ticket) then return end
+  local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  if not btn then return end
+  local connectionsFor = env.getconnections or getconnections
+  if connectionsFor then
+    D.spamInputMethod = "nexus-spam-connection-fire"
+    for _, c in pairs(connectionsFor(btn.MouseButton1Down)) do
+      if not clickPermitted(a, ticket) then return end
+      c:Fire()
+    end
+    for _, c in pairs(connectionsFor(btn.MouseButton1Up)) do
+      if not clickPermitted(a, ticket) then return end
+      c:Fire()
+    end
+    for _, c in pairs(connectionsFor(btn.MouseButton1Click)) do
+      if not clickPermitted(a, ticket) then return end
+      c:Fire()
+    end
+    for _, c in pairs(connectionsFor(btn.Activated)) do
+      if not clickPermitted(a, ticket) then return end
+      c:Fire()
+    end
+  else
+    local vim = game:GetService("VirtualInputManager")
+    if vim then
+      D.spamInputMethod = "nexus-spam-virtual-input"
+      local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+      local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+      vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+      vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end
+  end
+end
+
 -- cooldown tracking
 local function observeCooldown()
   local a, node = spam.ability, spam.ui
@@ -1498,6 +1519,7 @@ end
 -- spam state
 local function resetSpam()
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
@@ -1507,6 +1529,7 @@ local function resetSpam()
 end
 stopSpam = function(reason)
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   if spam.ability then
     D.spamRearmAt = clock() + 0.1
   end
@@ -1783,15 +1806,70 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- Spam requests use the same click function as AP.
+-- Sender lifecycle follows spam.ability/spamEpoch; it never chooses a target
+-- or changes an Auto Spam activation/deactivation decision.
+local spamMotorKeys = {}
+stopSpamMotor = function()
+  for _, key in ipairs(spamMotorKeys) do bind(key, nil) end
+  table.clear(spamMotorKeys)
+  spam.motorEpoch = nil
+end
 local function sendSpamClick(a, epoch)
-  if not running or spam.ability ~= a or (epoch and epoch ~= spamEpoch) then return false, 0 end
+  if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
+  local ticket = { epoch = epoch, spam = true }
+  if not clickPermitted(a, ticket) then return end
   local q = a.ClickInstances
   local before = type(q) == "table" and #q or 0
-  local admitted = sendMatch(a, epoch)
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = D.matchInputMethod, 1, min(CONFIG.spamCps, 1 / nexusClickCooldown)
-  q = a.ClickInstances
-  return admitted, admitted and max(1, type(q) == "table" and #q - before or 1) or 0
+  local previous = lastClientClick(a)
+  local shot = match.red == true and not match.spent and guard:reserve(clock(), server()) or nil
+  local thread = coroutine.running()
+  local previousContext = clickContexts[thread]
+  clickContexts[thread] = ticket
+  local ok = pcall(fireNexusSpamClick, a, ticket)
+  clickContexts[thread] = previousContext
+  if not running or spam.ability ~= a or spamEpoch ~= epoch then
+    if shot then release(match, shot) end
+    return
+  end
+  S.spamAttempts = (S.spamAttempts or 0) + 1
+  local click = lastClientClick(a)
+  local admitted = click and click ~= previous
+  if not admitted then
+    if shot then release(match, shot) end
+    -- Input acknowledgement/debounce is not a new stop decision. Nexus's
+    -- raw sender simply tries again on the next connected Heartbeat.
+    if not ok then S.transportErrors = S.transportErrors + 1 end
+    return
+  end
+  local after = type(a.ClickInstances) == "table" and #a.ClickInstances or before + 1
+  local count = max(1, after - before)
+  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
+  record(budgets.match, sentAt, false)
+  budgets.match.cadenceAt = sentAt + 1 / CONFIG.clickCps
+  S.calls, S.spamCalls = S.calls + count, S.spamCalls + count
+end
+local function startSpamMotor(a)
+  stopSpamMotor()
+  local epoch = spamEpoch
+  spam.motorEpoch = epoch
+  D.spamMode, D.spamPower, D.spamRawCooldownMs = "Heartbeat", CONFIG.spamPower, 0
+  D.spamClicksPerCycle = CONFIG.spamClicksPerTrigger
+  D.spamCyclesPerHeartbeat = CONFIG.spamPower * CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
+  D.spamNominalCps = nil -- Heartbeat frequency, not the CPS slider, sets this rate.
+  for i = 1, CONFIG.spamPower do
+    local key = "spamMotor:" .. tostring(i)
+    spamMotorKeys[#spamMotorKeys + 1] = key
+    bind(key, a, Run.Heartbeat, function()
+      if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
+      for _ = 1, CONFIG.spamMultiplier do
+        for _ = 1, CONFIG.spamClicksPerTrigger do
+          if spam.ability ~= a or spamEpoch ~= epoch then return end
+          sendSpamClick(a, epoch)
+        end
+      end
+    end)
+  end
 end
 
 -- auto spam
@@ -1861,57 +1939,8 @@ local function autoSpam(a, now)
     stopSpam("cps-disabled")
     return false
   end
-  local at, deadline = max(now, spam.clickAt or now, nexusClickAt + nexusClickCooldown), spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  if deadline <= now then deadline = INF end
-  if at > now then
-    spam.nextAt, D.status = min(at, deadline), "spam de clash local"
-    schedule(spam.nextAt)
-    return true
-  end
-  local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local epoch = spamEpoch
-  local ok, admitted, clicks = pcall(sendSpamClick, a, epoch)
-  if not running or spam.ability ~= a or spamEpoch ~= epoch then
-    if shot then release(match, shot) end
-    return true
-  end
-  if not ok or not admitted then
-    if shot then
-      release(match, shot)
-    end
-    if not ok then
-      S.transportErrors = S.transportErrors + 1
-      report(admitted)
-    end
-    if ok and D.lastPressResult == "click-cooldown" then
-      spam.nextAt = D.nextNexusClickAt + 0.000001
-      schedule(spam.nextAt)
-      return true
-    end
-    if ok then
-      -- No observed click is not a detector exit: Fire may dispatch later or
-      -- the native input can debounce. Retry without tearing down the clash.
-      spam.nextAt = clock() + max(1 / limit, nexusClickCooldown)
-      D.spamHoldReason, D.spamming = "input-retry", true
-      schedule(spam.nextAt)
-      return true
-    end
-    stopSpam("transport-error")
-    return false
-  end
-  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  record(budgets.match, sentAt, false)
-  budgets.match.cadenceAt = sentAt + 1 / CONFIG.clickCps
-  S.calls, S.spamCalls, D.spamming, D.status = S.calls + clicks, S.spamCalls + clicks, true, "spam de clash local"
-  local current = clock()
-  local interval = max(1 / limit, nexusClickCooldown)
-  spam.clickAt = (spam.clickAt or sentAt) + interval
-  if spam.clickAt <= current then
-    spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
-  end
-  deadline = spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
-  schedule(spam.nextAt)
+  if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
+  D.spamming, D.status = true, "spam de clash local"
   return true
 end
 
@@ -2039,8 +2068,8 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
-        if spam.ability then stopSpam("confirmed-miss") end
+      if blocked then
+        if spam.ability then stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused") end
         local fierce = M.client.Abilities[19]
         if
           red
