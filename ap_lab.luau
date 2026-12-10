@@ -42,9 +42,12 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
+  spamCooldownSlow = 0.45,
+  spamCooldownFast = 0.15,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashPlayerDistance = 35,
+  clashPlayerDistance = 40,
+  clashEntryPadding = 4,
 }
 
 -- helpers
@@ -464,7 +467,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.2-ImmediateSpamStop", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.3-WiderSpamEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1225,12 +1228,12 @@ local function localClash(now)
     return false
   end
   local ownRange = range()
-  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
+  local reach, delta = ownRange + range(clash.opponent) + H.kill + CONFIG.clashEntryPadding, root.Position - other.Position
   if delta:Dot(delta) > reach * reach then
     return false
   end
   local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
+  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange + CONFIG.clashEntryPadding, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
   return hit ~= nil and hit <= lead
 end
@@ -1251,18 +1254,17 @@ local function spamExitReason(a)
     return unavailable
   end
   spam.targetId, spam.targetPlayer = spam.partnerId, who
-  -- Nexus Auto Spam: keep the detected player until they leave the detector;
-  -- after entry, ball color and cooldown no longer decide when spam stops.
-  local radius = CONFIG.clashPlayerDistance
-  local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
-  D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
-  D.spamRadius, D.spamTargetReach = radius, radius
-  if D.spamDistanceSq > radius * radius then
-    return "player-far"
-  end
-  if D.spamBallDistanceSq > radius * radius then
-    return "ball-far"
-  end
+  -- Restore the original player-distance/cooldown exit; no ball-distance latch.
+  local delta = root.Position - other.Position
+  D.spamDistanceSq = delta:Dot(delta)
+  if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then return "player-far" end
+  local rawRadius = rawRange() + rawRange(who) + H.kill
+  local speed = M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
+  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
+  local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
+  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
+  if D.spamDistanceSq > rawRadius * rawRadius and finite(a.Cooldown) and a.Cooldown > 0
+    and spam.cooldownAt and clock() >= spam.cooldownAt + timeout then return "cooldown" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then
     return "ball-frozen"
@@ -1606,9 +1608,14 @@ bindReaders = function()
 end
 
 -- spam admission
-local function spamPreflight(a, now)
-  local reason = spamExitReason(a)
-  if reason then return "stop", reason end
+local function spamPreflight(a, now, timeout)
+  if not ball or not ball.Parent then
+    return "stop", "ball-unavailable"
+  end
+  if guard.recovery.confirmedMiss then
+    return "stop", "confirmed-miss"
+  end
+  readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
   local node = face and face.UIAbilityCooldown
   if not (node and node.Parent and node:IsA("GuiObject")) then
@@ -1621,10 +1628,58 @@ local function spamPreflight(a, now)
     spam.ui = node
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
+  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
+  if not who then
+    return "stop", unavailable
+  end
+  spam.targetId, spam.targetPlayer = spam.partnerId, who
+  local inside, outsideRaw = false, false
+  if root and other then
+    local delta = root.Position - other.Position
+    local fullRadius = range() + range(spam.targetPlayer) + H.kill
+    local rawRadius = rawRange() + rawRange(spam.targetPlayer) + H.kill
+    D.spamRawRadius = rawRadius
+    D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
+    if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
+      return "stop", "player-far"
+    end
+    inside = D.spamDistanceSq <= fullRadius * fullRadius
+    outsideRaw = D.spamDistanceSq > rawRadius * rawRadius
+  end
+  spam.inFullRadius, D.spamInFullRadius = inside, inside
+  spam.outsideRawRadius, D.spamOutsideRawRadius = outsideRaw, outsideRaw
   observeCooldown()
-  D.spamInFullRadius, D.spamOutsideRawRadius = true, false
-  D.spamGate, D.spamGateReason, D.spamGateImpactMs = "queue", "detector-range", nil
-  return "queue", "detector-range"
+  if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
+    return "stop", "cooldown"
+  end
+  local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
+  local incoming = target == uid
+  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
+  local ballData = child(workspace, "BallData")
+  local usable = root
+    and s
+    and not s.locked
+    and not (s.possessed and not s.grace)
+    and (s.speed > 0 or s.grace)
+    and not (ballData and ballData:GetAttribute("Frozen") == true)
+  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
+  if valid and usable and incoming and cooldown <= 0 then
+    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
+    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
+  end
+  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
+  if inside and reason == "snapshot-gap" and usable then
+    action, reason = "queue", "full-radius"
+  elseif action == "wait" then
+    action = "stop"
+    if reason == "snapshot-gap" and not usable then
+      reason = "ball-unavailable"
+    end
+  elseif inside and action == "stop" and reason == "unsafe-new-window" then
+    action, reason = "queue", "full-radius"
+  end
+  D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
+  return action, reason
 end
 -- cadence admission
 local function cadenceEntry(a, now, s, stamp, partner)
@@ -1652,7 +1707,7 @@ local function cadenceEntry(a, now, s, stamp, partner)
     return
   end
   local ownRange, otherRange = range(), range(who)
-  local fullRadius = ownRange + otherRange + H.kill
+  local fullRadius = ownRange + otherRange + H.kill + CONFIG.clashEntryPadding
   if not incoming and distance > fullRadius then
     return
   end
@@ -1671,14 +1726,14 @@ local function cadenceEntry(a, now, s, stamp, partner)
   local impact
   if incoming then
     local lead = ping + max(0, w - uncertainty)
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, max(0.06, lead + CONFIG.step)), H)
+    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange + CONFIG.clashEntryPadding, min(1, max(0.06, lead + CONFIG.step)), H)
     if impact == nil or (distance > fullRadius and impact > lead) then
       return
     end
   else
     local velocity = other.AssemblyLinearVelocity
     local horizon = min(1, max(0.06, ping + w + frame * 2))
-    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange, horizon, H)
+    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange + CONFIG.clashEntryPadding, horizon, H)
     if outward == nil then
       return
     end
@@ -1755,8 +1810,15 @@ local function autoSpam(a, now)
       log("spam-pressure", reason)
     end
   end
-  D.inClash, D.spamming, D.spamTargetReach = true, true, CONFIG.clashPlayerDistance
-  local action, reason = spamPreflight(a, now)
+  local speed = M.rep.syncData and M.rep.syncData.Speed
+  if not finite(speed) then
+    speed = match.sample and match.sample.speed
+  end
+  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
+  local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
+  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
+  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
+  local action, reason = spamPreflight(a, now, timeout)
   if action == "stop" then
     stopSpam(reason)
     return false
@@ -1776,9 +1838,10 @@ local function autoSpam(a, now)
     stopSpam("cps-disabled")
     return false
   end
-  local at = max(now, spam.clickAt or now)
+  local at, deadline = max(now, spam.clickAt or now), spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
+  if deadline <= now then deadline = INF end
   if at > now then
-    spam.nextAt, D.status = at, "spam de clash local"
+    spam.nextAt, D.status = min(at, deadline), "spam de clash local"
     schedule(spam.nextAt)
     return true
   end
@@ -1811,7 +1874,8 @@ local function autoSpam(a, now)
   if spam.clickAt <= current then
     spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
   end
-  spam.nextAt = spam.clickAt
+  deadline = spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
+  spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
   schedule(spam.nextAt)
   return true
 end
