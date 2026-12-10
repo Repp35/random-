@@ -42,8 +42,6 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownSlow = 0.45,
-  spamCooldownFast = 0.15,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashPlayerDistance = 35,
@@ -466,7 +464,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.0-Compact", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.2-ImmediateSpamStop", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -506,6 +504,7 @@ local loading, lockout, trainPending, timer, timerAt = false, 0, 0, nil, INF
 local lastHistory, lastManual, lastAbility, lastParry, lastManualClick, lastSample, lastEpoch, lastTarget
 local lastEval, minInterval, totalInterval, intervals = -INF, INF, 0, 0
 local spam, clash, guard = {}, { dirty = true, parryClock = -INF }, { recovery = {}, active = {} }
+local spamEpoch = 0
 
 -- diagnostics
 local trace, traceIndex, lastErrorAt = table.create(160), 0, -INF
@@ -587,7 +586,9 @@ local function schedule(at)
   end
   cancel()
   timerAt = at
+  local scheduledEpoch = spamEpoch
   timer = task.delay(max(0, at - clock()), function()
+    if not running or scheduledEpoch ~= spamEpoch then return end
     timer, timerAt, lastEval = nil, INF, -INF
     wake()
   end)
@@ -1234,18 +1235,80 @@ local function localClash(now)
   return hit ~= nil and hit <= lead
 end
 
+-- The exit gate must not wait for the prediction evaluator or UI callbacks.
+local function spamExitReason(a)
+  if not root or not root.Parent or not a:IsOwnerAlive() then
+    return "owner-dead"
+  end
+  if not ball or not ball.Parent or not ball:IsA("BasePart") then
+    return "ball-unavailable"
+  end
+  if guard.recovery.confirmedMiss then
+    return "confirmed-miss"
+  end
+  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
+  if not who then
+    return unavailable
+  end
+  spam.targetId, spam.targetPlayer = spam.partnerId, who
+  -- Nexus Auto Spam: keep the detected player until they leave the detector;
+  -- after entry, ball color and cooldown no longer decide when spam stops.
+  local radius = CONFIG.clashPlayerDistance
+  local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
+  D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
+  D.spamRadius, D.spamTargetReach = radius, radius
+  if D.spamDistanceSq > radius * radius then
+    return "player-far"
+  end
+  if D.spamBallDistanceSq > radius * radius then
+    return "ball-far"
+  end
+  local ballData = child(workspace, "BallData")
+  if ballData and ballData:GetAttribute("Frozen") == true then
+    return "ball-frozen"
+  end
+end
+local function checkSpamStop()
+  local a = spam.ability
+  if not a then return false end
+  local reason = spamExitReason(a)
+  if reason then
+    stopSpam(reason)
+    return true
+  end
+  return false
+end
+local clickContexts = setmetatable({}, { __mode = "k" })
+local function clickPermitted(a, ticket)
+  if not running or ability() ~= a or (ticket and ticket.epoch ~= spamEpoch) then return false end
+  if ticket and ticket.spam then
+    if spam.ability ~= a then return false end
+    local reason = spamExitReason(a)
+    if reason then stopSpam(reason); return false end
+  end
+  if guard:blocked(clock()) or guard.recovery.confirmedMiss
+    or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
+    if spam.ability == a then stopSpam("defense-paused") end
+    return false
+  end
+  return true
+end
+
 -- transport
 local ClickInstance = {}
 ClickInstance.__index = ClickInstance
 function ClickInstance:Update(dt) self.Time = max(0, self.Time - dt) end
 function ClickInstance:IsExpired() return self.Time <= 0 end
 local function uncappedDeflect(a)
+  local ticket = clickContexts[coroutine.running()]
+  if (ticket and not clickPermitted(a, ticket)) or (spam.ability == a and checkSpamStop()) then return end
   if not a:IsOwnerAlive() then
     return
   end
   a.LastDeflectCallAt = clock()
   a.ClickInstances[#a.ClickInstances + 1] = setmetatable({ Time = 1 }, ClickInstance)
   a:SendPress(1)
+  if ticket and not clickPermitted(a, ticket) then return end
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
     M.animation:SendStatus("BlockStatus", 1)
@@ -1286,7 +1349,52 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
-local function sendMatch(a)
+-- Shared AP/spam click: Nexus Smart signal order. Invoke callbacks inline so
+-- a stopped cycle cannot leave Connection:Fire or virtual-input work queued.
+local clickSignals = { "Activated", "MouseButton1Click", "MouseButton1Down" }
+local clickInputs = setmetatable({}, { __mode = "k" })
+local function resolveClick(a)
+  local cached, now = clickInputs[a], clock()
+  if cached and now < cached.expires and (cached.method == "native-fallback" or cached.button and cached.button.Parent) then
+    return cached
+  end
+  local button = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  local input = { button = button, connections = {}, expires = now + 0.5, method = "native-fallback" }
+  if button and button:IsA("GuiButton") then
+    local connectionsFor = env.getconnections or getconnections
+    if type(connectionsFor) == "function" then
+      for _, name in ipairs(clickSignals) do
+        local ok, list = pcall(connectionsFor, button[name])
+        if ok and type(list) == "table" then
+          for _, connection in ipairs(list) do
+            local readable, callback = pcall(function() return connection.Function end)
+            if readable and type(callback) == "function" then
+              input.connections[#input.connections + 1] = callback
+            end
+          end
+        end
+      end
+      if #input.connections > 0 then input.method = "smart-gui-signals" end
+    end
+  end
+  clickInputs[a] = input
+  return input
+end
+local function fireClick(input, a, ticket)
+  if not clickPermitted(a, ticket) then return end
+  if input.method == "smart-gui-signals" then
+    for _, callback in ipairs(input.connections) do
+      if not clickPermitted(a, ticket) then return end
+      local ok = pcall(callback)
+      if not ok then clickInputs[a] = nil end
+    end
+  else
+    a:Deflect()
+  end
+end
+local function sendMatch(a, expectedEpoch)
+  local ticket = { epoch = expectedEpoch or spamEpoch, spam = spam.ability == a }
+  if not clickPermitted(a, ticket) then return false end
   if not a or not resolveTransport() then
     error("Funcao Deflect indisponivel", 0)
   end
@@ -1294,12 +1402,22 @@ local function sendMatch(a)
     D.lastPressResult = "defense-paused"
     return false
   end
-  local previous = lastClientClick(a)
-  a:Deflect()
+  local input, previous = resolveClick(a), lastClientClick(a)
+  D.matchInputMethod = input.method
+  local thread = coroutine.running()
+  local previousContext = clickContexts[thread]
+  clickContexts[thread] = ticket
+  local ok, err = pcall(fireClick, input, a, ticket)
+  clickContexts[thread] = previousContext
+  if not ok then error(err, 0) end
+  if ticket.epoch ~= spamEpoch or not running then return false end
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
   D.lastPressResult = admitted and "client-accepted" or "client-rejected"
+  if not admitted then
+    clickInputs[a] = { method = "native-fallback", expires = clock() + 0.25 }
+  end
   return admitted
 end
 
@@ -1338,20 +1456,23 @@ end
 
 -- spam state
 local function resetSpam()
+  spamEpoch = spamEpoch + 1
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
+  D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
 end
 stopSpam = function(reason)
+  spamEpoch = spamEpoch + 1
   if spam.ability then
     D.spamRearmAt = clock() + 0.1
   end
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
-  spam.stopStamp = finite(clash.stamp) and clash.stamp or server()
+  spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.input = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
@@ -1485,14 +1606,9 @@ bindReaders = function()
 end
 
 -- spam admission
-local function spamPreflight(a, now, timeout)
-  if not ball or not ball.Parent then
-    return "stop", "ball-unavailable"
-  end
-  if guard.recovery.confirmedMiss then
-    return "stop", "confirmed-miss"
-  end
-  readClash(now)
+local function spamPreflight(a, now)
+  local reason = spamExitReason(a)
+  if reason then return "stop", reason end
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
   local node = face and face.UIAbilityCooldown
   if not (node and node.Parent and node:IsA("GuiObject")) then
@@ -1505,58 +1621,10 @@ local function spamPreflight(a, now, timeout)
     spam.ui = node
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
-  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
-  if not who then
-    return "stop", unavailable
-  end
-  spam.targetId, spam.targetPlayer = spam.partnerId, who
-  local inside, outsideRaw = false, false
-  if root and other then
-    local delta = root.Position - other.Position
-    local fullRadius = range() + range(spam.targetPlayer) + H.kill
-    local rawRadius = rawRange() + rawRange(spam.targetPlayer) + H.kill
-    D.spamRawRadius = rawRadius
-    D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
-    if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
-      return "stop", "player-far"
-    end
-    inside = D.spamDistanceSq <= fullRadius * fullRadius
-    outsideRaw = D.spamDistanceSq > rawRadius * rawRadius
-  end
-  spam.inFullRadius, D.spamInFullRadius = inside, inside
-  spam.outsideRawRadius, D.spamOutsideRawRadius = outsideRaw, outsideRaw
   observeCooldown()
-  if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
-    return "stop", "cooldown"
-  end
-  local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
-  local incoming = target == uid
-  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
-  local ballData = child(workspace, "BallData")
-  local usable = root
-    and s
-    and not s.locked
-    and not (s.possessed and not s.grace)
-    and (s.speed > 0 or s.grace)
-    and not (ballData and ballData:GetAttribute("Frozen") == true)
-  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
-  if valid and usable and incoming and cooldown <= 0 then
-    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
-  end
-  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if inside and reason == "snapshot-gap" and usable then
-    action, reason = "queue", "full-radius"
-  elseif action == "wait" then
-    action = "stop"
-    if reason == "snapshot-gap" and not usable then
-      reason = "ball-unavailable"
-    end
-  elseif inside and action == "stop" and reason == "unsafe-new-window" then
-    action, reason = "queue", "full-radius"
-  end
-  D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
-  return action, reason
+  D.spamInFullRadius, D.spamOutsideRawRadius = true, false
+  D.spamGate, D.spamGateReason, D.spamGateImpactMs = "queue", "detector-range", nil
+  return "queue", "detector-range"
 end
 -- cadence admission
 local function cadenceEntry(a, now, s, stamp, partner)
@@ -1644,91 +1712,15 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- spam click engine
-local spamSignals = { "MouseButton1Down", "MouseButton1Up", "MouseButton1Click", "Activated" }
-local function connectionCallback(connection) return connection.Function end
-local function bindConnectionFire(connection)
-  return function() connection:Fire() end
-end
-local function resolveSpamClick(a)
-  local cached = spam.input
-  local now = clock()
-  if cached and now < cached.expires and (cached.method == "native-fallback" or cached.button and cached.button.Parent) then
-    return cached
-  end
-  local button = path(player.PlayerGui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
-  if not button and a.Interface then
-    button = a.Interface.MobileUIAbilityButton or a.Interface.UIAbilityButton
-  end
-  local input = { button = button, callbacks = {}, expires = now + 0.5, method = "native-fallback" }
-  if button and button:IsA("GuiButton") then
-    local connectionsFor = env.getconnections or getconnections
-    if type(connectionsFor) == "function" then
-      for _, name in ipairs(spamSignals) do
-        local ok, list = pcall(connectionsFor, button[name])
-        if ok and type(list) == "table" then
-          for _, connection in ipairs(list) do
-            local readable, callback = pcall(connectionCallback, connection)
-            if readable and type(callback) == "function" then
-              input.callbacks[#input.callbacks + 1] = callback
-            elseif type(connection.Fire) == "function" then
-              input.callbacks[#input.callbacks + 1] = bindConnectionFire(connection)
-            end
-          end
-        end
-      end
-    end
-    if #input.callbacks > 0 then
-      input.method = "gui-signals"
-    else
-      local ok, virtual = pcall(game.GetService, game, "VirtualInputManager")
-      if ok and virtual then
-        input.method, input.virtual = "virtual-input", virtual
-      end
-    end
-  end
-  spam.input = input
-  return input
-end
-local function fireSpamClick(input, a)
-  if input.method == "gui-signals" then
-    local callbacks = input.callbacks
-    for i = 1, #callbacks do
-      if not running or spam.ability ~= a then return end
-      callbacks[i]()
-    end
-  elseif input.method == "virtual-input" then
-    local button = input.button
-    local position, size = button.AbsolutePosition, button.AbsoluteSize
-    local x, y = position.X + size.X * 0.5, position.Y + size.Y * 0.5
-    input.virtual:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    input.virtual:SendMouseButtonEvent(x, y, 0, false, game, 1)
-  else
-    sendMatch(a)
-  end
-end
-local function sendSpamClick(a)
-  if not running or spam.ability ~= a then
-    return false, 0
-  end
-  local input = resolveSpamClick(a)
+-- Spam requests use the same click function as AP.
+local function sendSpamClick(a, epoch)
+  if not running or spam.ability ~= a or (epoch and epoch ~= spamEpoch) then return false, 0 end
   local q = a.ClickInstances
   local before = type(q) == "table" and #q or 0
-  local previous = before > 0 and q[before] or nil
-  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = input.method, 1, CONFIG.spamCps
-  if running and spam.ability == a then
-    fireSpamClick(input, a)
-  end
-  local click = lastClientClick(a)
-  local admitted = click ~= nil and click ~= previous
-  if not admitted then
-    spam.input = { method = "native-fallback", expires = clock() + 0.25 }
-    return false, 0
-  end
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
+  local admitted = sendMatch(a, epoch)
+  D.spamInputMethod, D.spamClicksPerCycle, D.spamNominalCps = D.matchInputMethod, 1, CONFIG.spamCps
   q = a.ClickInstances
-  local after = type(q) == "table" and #q or before + 1
-  return true, max(1, after - before)
+  return admitted, admitted and max(1, type(q) == "table" and #q - before or 1) or 0
 end
 
 -- auto spam
@@ -1763,15 +1755,8 @@ local function autoSpam(a, now)
       log("spam-pressure", reason)
     end
   end
-  local speed = M.rep.syncData and M.rep.syncData.Speed
-  if not finite(speed) then
-    speed = match.sample and match.sample.speed
-  end
-  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
-  local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
-  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
-  local action, reason = spamPreflight(a, now, timeout)
+  D.inClash, D.spamming, D.spamTargetReach = true, true, CONFIG.clashPlayerDistance
+  local action, reason = spamPreflight(a, now)
   if action == "stop" then
     stopSpam(reason)
     return false
@@ -1791,18 +1776,16 @@ local function autoSpam(a, now)
     stopSpam("cps-disabled")
     return false
   end
-  local at, deadline = max(now, spam.clickAt or now), spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  if deadline <= now then
-    deadline = INF
-  end
+  local at = max(now, spam.clickAt or now)
   if at > now then
-    spam.nextAt, D.status = min(at, deadline), "spam de clash local"
+    spam.nextAt, D.status = at, "spam de clash local"
     schedule(spam.nextAt)
     return true
   end
   local shot = match.red == true and not match.spent and guard:reserve(now, server()) or nil
-  local ok, admitted, clicks = pcall(sendSpamClick, a)
-  if not running or spam.ability ~= a then
+  local epoch = spamEpoch
+  local ok, admitted, clicks = pcall(sendSpamClick, a, epoch)
+  if not running or spam.ability ~= a or spamEpoch ~= epoch then
     if shot then release(match, shot) end
     return true
   end
@@ -1811,7 +1794,7 @@ local function autoSpam(a, now)
       release(match, shot)
     end
     if not ok then
-      spam.input = nil
+      clickInputs[a] = nil
       S.transportErrors = S.transportErrors + 1
       report(admitted)
     end
@@ -1828,8 +1811,7 @@ local function autoSpam(a, now)
   if spam.clickAt <= current then
     spam.clickAt = spam.clickAt + (floor((current - spam.clickAt) / interval) + 1) * interval
   end
-  deadline = spam.outsideRawRadius and spam.cooldownAt and spam.cooldownAt + timeout or INF
-  spam.nextAt = min(spam.clickAt, deadline > current and deadline or INF)
+  spam.nextAt = spam.clickAt
   schedule(spam.nextAt)
   return true
 end
@@ -1958,7 +1940,8 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked and not spam.ability then
+      if blocked then
+        if spam.ability then stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused") end
         local fierce = M.client.Abilities[19]
         if
           red
@@ -2071,6 +2054,8 @@ wake = function()
   if not running then
     return
   end
+  -- Keep cancellation responsive even if a click callback yielded mid-evaluation.
+  checkSpamStop()
   if busy then
     pending = true
     return
@@ -2158,6 +2143,7 @@ local function resetMatch()
 end
 local function invalidateClash()
   clash.dirty = true
+  checkSpamStop()
   wake()
 end
 for _, a in ipairs(Tags:GetTagged(T.Tag)) do
@@ -2196,6 +2182,7 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
 track(Run.Heartbeat:Connect(function(dt)
+  checkSpamStop()
   frame = frame * 0.8 + clamp(dt, 0.001, 0.1) * 0.2
   if clock() - lastPing >= 0.1 then
     local ok, e = pcall(maintenance)
