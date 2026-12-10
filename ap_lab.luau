@@ -467,7 +467,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.7-NexusExit125", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.7.1-ClashContinuity", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1255,10 +1255,28 @@ local function spamPressDecision(a, now)
     impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
   end
   local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if action == "wait" then
-    action = "stop"
-    if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
+  local sameClash = target == uid or target == spam.partnerId
+  -- A returning ball briefly disagrees with the previous snapshot. Keep the
+  -- current session through that transition rather than stopping/rearming it.
+  if reason == "snapshot-gap" and usable and sameClash then
+    spam.snapshotGapAt = spam.snapshotGapAt or now
+    if now - spam.snapshotGapAt <= 0.08 then
+      action, reason = "queue", "snapshot-transition"
+    else
+      action = "stop"
+    end
+  else
+    spam.snapshotGapAt = nil
+    if action == "wait" then
+      action = "stop"
+      if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
+    elseif action == "stop" and reason == "unsafe-new-window" and valid and usable and sameClash then
+      -- Outbound/inbound legs belong to one clash; the physical exit gates
+      -- above remain responsible for leaving that clash.
+      action, reason = "queue", "clash-continuing"
+    end
   end
+  D.spamHoldReason = action == "queue" and reason or nil
   return action, reason, impact
 end
 
@@ -1322,7 +1340,7 @@ local function clickPermitted(a, ticket)
     if reason then stopSpam(reason); return false end
   end
   if guard:blocked(clock()) or guard.recovery.confirmedMiss
-    or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
+    or (not (ticket and ticket.spam) and guard.recovery.miss and localCooldown(a, clock()) > 0) then
     if spam.ability == a then stopSpam("defense-paused") end
     return false
   end
@@ -1870,7 +1888,15 @@ local function autoSpam(a, now)
       schedule(spam.nextAt)
       return true
     end
-    stopSpam(ok and "client-rejected" or "transport-error")
+    if ok then
+      -- No observed click is not a detector exit: Fire may dispatch later or
+      -- the native input can debounce. Retry without tearing down the clash.
+      spam.nextAt = clock() + max(1 / limit, nexusClickCooldown)
+      D.spamHoldReason, D.spamming = "input-retry", true
+      schedule(spam.nextAt)
+      return true
+    end
+    stopSpam("transport-error")
     return false
   end
   local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
@@ -2013,8 +2039,8 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked then
-        if spam.ability then stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused") end
+      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
+        if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         if
           red
