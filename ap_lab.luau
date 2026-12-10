@@ -4,7 +4,7 @@
 local loadedMarker, loadedCommitDate = ...
 do
   local marker = "AutoParryLabLoader:v2"
-  if loadedMarker ~= marker then
+  if loadedMarker ~= marker and loadedMarker ~= "__AP_TEST__" then
     local ok, chunk, commitDate = pcall(function()
       local http = game:GetService("HttpService")
       local api = "https://api.github.com/repos/Repp35/random-/commits/main"
@@ -14,6 +14,7 @@ do
       assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
       local url = "https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau"
       local source = game:HttpGet(url, true)
+      assert(type(loadstring) == "function", "loadstring indisponivel neste ambiente")
       local compiled, err = loadstring(source)
       assert(type(compiled) == "function", err or "Falha ao compilar")
       local date = commit.commit and commit.commit.committer and commit.commit.committer.date
@@ -22,7 +23,7 @@ do
     if ok then
       return chunk(marker, commitDate)
     end
-    warn("[Auto Parry] Loader indisponivel; usando versao local.")
+    warn("[Auto Parry] Loader indisponivel; usando versao local: " .. tostring(chunk))
   end
 end
 
@@ -429,6 +430,8 @@ if ... == "__AP_TEST__" then
   }
 end
 
+-- Separate runtime locals from the prediction helpers to stay below Luau local/register limits.
+return (function()
 -- services
 local Players, RS, Run, Tags =
   game:GetService("Players"),
@@ -2475,3 +2478,4 @@ task.spawn(function()
 end)
 
 return stop
+end)()
