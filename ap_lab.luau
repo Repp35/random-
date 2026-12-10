@@ -33,6 +33,7 @@ local CONFIG = {
   spamPower = 12, -- Nexus internal default before slider/config callbacks
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
+  spamTargetLossHold = 0.100,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -469,7 +470,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.9.1-NativeNexusSender", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.10-TargetLossHold100", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -510,6 +511,7 @@ local lastHistory, lastManual, lastAbility, lastParry, lastManualClick, lastSamp
 local lastEval, minInterval, totalInterval, intervals = -INF, INF, 0, 0
 local spam, clash, guard = {}, { dirty = true, parryClock = -INF }, { recovery = {}, active = {} }
 local spamEpoch = 0
+local spamTarget = { isTarget = nil, lostAt = nil }
 
 -- diagnostics
 local trace, traceIndex, lastErrorAt = table.create(160), 0, -INF
@@ -548,6 +550,57 @@ local function bind(key, object, signal, callback)
     bindings[key] = { object = object, connection = track(signal:Connect(callback)) }
   end
 end
+-- Measure the target edge independently of cooldowns, input timers and sessions.
+local function clearSpamTargetHold()
+  if spam.targetHoldTimer then pcall(task.cancel, spam.targetHoldTimer) end
+  spam.targetHoldTimer = nil
+end
+local function updateSpamTarget(now, observed)
+  local target = workspace:GetAttribute("GameBallTarget")
+  local own = finite(target) and target == uid or observed
+  if finite(target) then own = target == uid end
+  if own == nil then own = match.red end
+  if type(own) ~= "boolean" then return end
+  if own then
+    spamTarget.lostAt = nil
+    clearSpamTargetHold()
+    D.spamOffTargetMs, D.spamTargetHoldRemainingMs = 0, nil
+  elseif spamTarget.isTarget == true then
+    spamTarget.lostAt = now
+  end
+  spamTarget.isTarget = own
+end
+local function spamPlayerOutOfRange()
+  local own = child(player.Character, "HumanoidRootPart")
+  local who = spam.targetPlayer
+  if not who and finite(spam.partnerId) then
+    who = Players:GetPlayerByUserId(spam.partnerId) or (M.practice and M.practice.Find(spam.partnerId))
+  end
+  local other = child(who and who.Character, "HumanoidRootPart")
+  if not own or not other then return false end
+  local delta = own.Position - other.Position
+  return delta:Dot(delta) > CONFIG.clashPlayerDistance ^ 2
+end
+local function spamStopHeld(reason, now)
+  if not spam.ability or reason == "player-far" then return false end
+  updateSpamTarget(now)
+  local lostAt = spamTarget.lostAt
+  local remaining = lostAt and CONFIG.spamTargetLossHold - (now - lostAt) or nil
+  local held = spamTarget.isTarget == true or (remaining ~= nil and remaining > 0)
+  D.spamOffTargetMs = lostAt and max(0, now - lostAt) * 1000 or 0
+  D.spamTargetHoldRemainingMs = remaining and max(0, remaining) * 1000 or nil
+  D.spamStopHeldReason = held and reason or nil
+  if held and remaining and not spam.targetHoldTimer then
+    local epoch = spamEpoch
+    spam.targetHoldTimer = task.delay(max(0, remaining), function()
+      if not running or spamEpoch ~= epoch then return end
+      spam.targetHoldTimer = nil
+      wake() -- re-evaluate current gates, never replay an obsolete stop reason
+    end)
+  end
+  return held
+end
+
 -- sword audio
 local savedSwordSounds = player:GetAttribute("Setting_SwordSounds")
 local function muteSwordAudio()
@@ -1076,6 +1129,7 @@ local function observeMatch()
   elseif s and now - s.receivedAt <= ageLimit("match") then
     red, D.matchTargetSource = s.targetId == uid, "snapshot"
   end
+  updateSpamTarget(now, red)
   if red == false and match.red == true then
     local stamp = workspace:GetAttribute("LastParryAt")
     if not finite(stamp) or workspace:GetAttribute("LastParryBy") ~= uid then
@@ -1309,10 +1363,7 @@ local function checkSpamStop()
   local a = spam.ability
   if not a then return false end
   local reason = spamExitReason(a)
-  if reason then
-    stopSpam(reason)
-    return true
-  end
+  if reason then return stopSpam(reason) end
   return false
 end
 local clickContexts = setmetatable({}, { __mode = "k" })
@@ -1321,11 +1372,11 @@ local function clickPermitted(a, ticket)
   if ticket and ticket.spam then
     if spam.ability ~= a then return false end
     local reason = spamExitReason(a)
-    if reason then stopSpam(reason); return false end
+    if reason and stopSpam(reason) then return false end
   end
   if guard:blocked(clock()) or guard.recovery.confirmedMiss
     or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
-    if spam.ability == a then stopSpam("defense-paused") end
+    if spam.ability == a then return not stopSpam("defense-paused") end
     return false
   end
   return true
@@ -1491,6 +1542,7 @@ end
 
 -- spam state
 local function resetSpam()
+  clearSpamTargetHold()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   clash:forget()
@@ -1501,6 +1553,10 @@ local function resetSpam()
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
 end
 stopSpam = function(reason)
+  -- Player distance is the explicit exception to the 100 ms target-loss hold.
+  if spam.ability and spamPlayerOutOfRange() then reason = "player-far" end
+  if spamStopHeld(reason, clock()) then return false end
+  clearSpamTargetHold()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   if spam.ability then
@@ -1517,6 +1573,7 @@ stopSpam = function(reason)
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
+  return true
 end
 local function playerDied(who)
   if mode ~= "match" or not spam.ability or not who or who.UserId ~= spam.partnerId then
@@ -1886,24 +1943,21 @@ local function autoSpam(a, now)
   local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
   local action, reason = spamPreflight(a, now, timeout)
-  if action == "stop" then
-    stopSpam(reason)
-    return false
-  end
+  if action == "stop" and stopSpam(reason) then return false end
   if not a:IsOwnerAlive() then
-    stopSpam("owner-dead")
-    return false
+    if stopSpam("owner-dead") then return false end
+    return true
   end
   if not D.transportReady and not resolveTransport() then
-    stopSpam("transport-unavailable")
-    return false
+    if stopSpam("transport-unavailable") then return false end
+    return true
   end
   local limit = CONFIG.spamCps
   D.spamCps = limit
   D.clientCpsLimit, D.requestedCps = workspace:GetAttribute("CPS_LIMIT"), limit
   if limit <= 0 then
-    stopSpam("cps-disabled")
-    return false
+    if stopSpam("cps-disabled") then return false end
+    return true
   end
   if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
   D.spamming, D.status = true, "spam de clash local"
@@ -2034,8 +2088,7 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked then
-        if spam.ability then stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused") end
+      if blocked and (not spam.ability or stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused")) then
         local fierce = M.client.Abilities[19]
         if
           red
@@ -2065,8 +2118,7 @@ local function evaluate()
     end
     local protected, untilAt = guard:blocked(now)
     active = f
-    if protected then
-      if spam.ability then stopSpam("ability-protection") end
+    if protected and (not spam.ability or stopSpam("ability-protection")) then
       D.spamming = false
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
@@ -2226,6 +2278,7 @@ end
 -- events
 local function resetMatch()
   resetSpam()
+  spamTarget.isTarget, spamTarget.lostAt = nil, nil
   table.clear(guard.recovery)
   table.clear(guard.active)
   guard.seededRoot = nil
@@ -2237,6 +2290,7 @@ local function resetMatch()
 end
 local function invalidateClash()
   clash.dirty = true
+  updateSpamTarget(clock())
   checkSpamStop()
   wake()
 end
