@@ -33,7 +33,6 @@ local CONFIG = {
   spamPower = 15, -- Nexus Power 3%: 15 sender instances per Heartbeat
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
-  smartSpeedThreshold = 300, -- Nexus Smart Speed Threshold (studs/s)
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 0.008,
@@ -1858,13 +1857,6 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
-    local speed = M.rep.syncData and M.rep.syncData.Speed
-    if not finite(speed) then speed = match.sample and match.sample.speed end
-    local fast = finite(speed) and speed >= CONFIG.smartSpeedThreshold
-    local lastClick = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or -INF
-    local retry = now - lastClick < 0.05 -- same raw-click cooldown retry as Nexus Smart
-    D.smartSpeedThreshold, D.smartFastClick = CONFIG.smartSpeedThreshold, fast
-    if not fast and not retry then return false end
     local demand, partner, reason = pressureEntry(a, now)
     local standard = not demand and localClash(now)
     if not standard and not demand then
