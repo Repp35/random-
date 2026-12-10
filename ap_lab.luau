@@ -46,8 +46,7 @@ local CONFIG = {
   spamCooldownFast = 0.15,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashPlayerDistance = 40,
-  clashEntryPadding = 4,
+  clashPlayerDistance = 35,
 }
 
 -- helpers
@@ -467,7 +466,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { version = "8.3-WiderSpamEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.4-OriginalSpamEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1228,12 +1227,12 @@ local function localClash(now)
     return false
   end
   local ownRange = range()
-  local reach, delta = ownRange + range(clash.opponent) + H.kill + CONFIG.clashEntryPadding, root.Position - other.Position
+  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
   if delta:Dot(delta) > reach * reach then
     return false
   end
   local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange + CONFIG.clashEntryPadding, min(1, lead + CONFIG.step), H)
+  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
   return hit ~= nil and hit <= lead
 end
@@ -1707,7 +1706,7 @@ local function cadenceEntry(a, now, s, stamp, partner)
     return
   end
   local ownRange, otherRange = range(), range(who)
-  local fullRadius = ownRange + otherRange + H.kill + CONFIG.clashEntryPadding
+  local fullRadius = ownRange + otherRange + H.kill
   if not incoming and distance > fullRadius then
     return
   end
@@ -1726,14 +1725,14 @@ local function cadenceEntry(a, now, s, stamp, partner)
   local impact
   if incoming then
     local lead = ping + max(0, w - uncertainty)
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange + CONFIG.clashEntryPadding, min(1, max(0.06, lead + CONFIG.step)), H)
+    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, max(0.06, lead + CONFIG.step)), H)
     if impact == nil or (distance > fullRadius and impact > lead) then
       return
     end
   else
     local velocity = other.AssemblyLinearVelocity
     local horizon = min(1, max(0.06, ping + w + frame * 2))
-    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange + CONFIG.clashEntryPadding, horizon, H)
+    local outward = predict(match, stamp - s.serverTime, other.Position, vector(velocity) and velocity or ZERO, otherRange, horizon, H)
     if outward == nil then
       return
     end
