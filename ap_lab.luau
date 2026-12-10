@@ -29,8 +29,8 @@ end
 -- configuration
 local CONFIG = {
   clickCps = 90,
-  spamCps = 50,
-  spamPower = 15, -- Nexus Power 3%: 15 sender instances per Heartbeat
+  spamCps = 100, -- Nexus default; Heartbeat mode does not use the CPS slider
+  spamPower = 12, -- Nexus internal default before slider/config callbacks
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   muteSwordSounds = true,
