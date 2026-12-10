@@ -470,7 +470,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.9-SeparateSpamSender", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.9.1-NativeNexusSender", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1332,55 +1332,29 @@ local function clickPermitted(a, ticket)
   return true
 end
 
--- transport
-local ClickInstance = {}
-ClickInstance.__index = ClickInstance
-function ClickInstance:Update(dt) self.Time = max(0, self.Time - dt) end
-function ClickInstance:IsExpired() return self.Time <= 0 end
-local function uncappedDeflect(a)
-  local ticket = clickContexts[coroutine.running()]
-  if (ticket and not clickPermitted(a, ticket)) or (spam.ability == a and checkSpamStop()) then return end
-  if not a:IsOwnerAlive() then
-    return
-  end
-  a.LastDeflectCallAt = clock()
-  a.ClickInstances[#a.ClickInstances + 1] = setmetatable({ Time = 1 }, ClickInstance)
-  a:SendPress(1)
-  if ticket and not clickPermitted(a, ticket) then return end
-  if a:IsAvailable(true) then
-    a:SetCooldown(a:GetBlockCooldown(), true)
-    M.animation:SendStatus("BlockStatus", 1)
-    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
-    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
-      radius = a.BaseDistance
-    end
-    local predicted = M.ballFeel.TryPredictParry(radius)
-    if predicted then
-      a:SetCooldown(0, true)
-      a.PredictedResetUntil, a.PendingPredictUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25, nil
-    else
-      a.PendingPredictUntil, a.PendingPredictRange, a.PendingPressAt = clock() + guard:window(), radius, clock()
-    end
-    local feedback = not predicted
-    if feedback then
-      local speed, distance = M.rep.syncData.Speed, a:GetBallDistance() - radius
-      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > guard:window() * 0.3)
-    end
-    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, a.PendingPredictUntil and max(a.PendingPredictUntil - clock(), 0) or 0)
-  end
-end
+-- Preserve the same native Deflect invoked by the Nexus button callbacks.
+-- This wrapper only keeps the existing cancellation checks at the call boundary.
 local deflectHooks = setmetatable({}, { __mode = "k" })
 local function resolveTransport()
   local a = ability()
-  local ready = a and type(a.SendPress) == "function" and M.ballFeel and M.animation and M.bindables and M.deflect
-  if ready and not deflectHooks[a] then
-    local original = rawget(a, "Deflect")
-    hooks[#hooks + 1] = { object = a, method = "Deflect", original = original, wrapper = uncappedDeflect }
-    a.Deflect, deflectHooks[a] = uncappedDeflect, true
+  if not a or type(a.Deflect) ~= "function" then
+    D.transportReady = false
+    return false
   end
-  D.matchTransport, D.requestedCps, D.clientCpsLimit = "Deflect", CONFIG.clickCps, workspace:GetAttribute("CPS_LIMIT")
-  D.localClickLimitRemoved = ready and a.Deflect == uncappedDeflect or false
-  D.transportReady = D.localClickLimitRemoved
+  if not deflectHooks[a] then
+    local original, own = a.Deflect, rawget(a, "Deflect")
+    local wrapper = function(object, ...)
+      local ticket = clickContexts[coroutine.running()]
+      if ticket and not clickPermitted(object, ticket) then return end
+      if spam.ability == object and checkSpamStop() then return end
+      return original(object, ...)
+    end
+    hooks[#hooks + 1] = { object = a, method = "Deflect", original = own, wrapper = wrapper }
+    a.Deflect, deflectHooks[a] = wrapper, wrapper
+  end
+  D.matchTransport, D.requestedCps, D.clientCpsLimit = "Nexus buttons/native Deflect", CONFIG.clickCps, workspace:GetAttribute("CPS_LIMIT")
+  D.localClickLimitRemoved = false
+  D.transportReady = a.Deflect == deflectHooks[a]
   return D.transportReady
 end
 local function lastClientClick(a)
