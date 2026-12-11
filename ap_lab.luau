@@ -47,7 +47,7 @@ local CONFIG = {
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
   spamCooldownSlow = 0.45,
-  spamCooldownFast = 0.15,
+  spamCooldownFast = 0.15, -- Minimum 150 ms; ping must not shorten this timeout.
   spamCooldownRadiusFactor = 1.30,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
@@ -1323,7 +1323,7 @@ local function spamExitReason(a)
   local speed = M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
+  local timeout = max(CONFIG.spamCooldownFast, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   if D.spamDistanceSq > cooldownRadius * cooldownRadius and finite(a.Cooldown) and a.Cooldown > 0
     and spam.cooldownAt and clock() >= spam.cooldownAt + timeout then return "cooldown" end
   local ballData = child(workspace, "BallData")
@@ -1895,7 +1895,7 @@ local function autoSpam(a, now)
   end
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
+  local timeout = max(CONFIG.spamCooldownFast, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.inClash, D.spamming, D.spamTimeoutMs = true, true, timeout * 1000
   D.spamTargetReach = CONFIG.clashPlayerDistance
   local action, reason = spamPreflight(a, now, timeout)
