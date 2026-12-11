@@ -1304,8 +1304,8 @@ local function spamExitReason(a, now)
   end
   if spam.targetCharacter and spam.targetCharacter ~= who.Character then return "player-unavailable" end
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = spam.partnerId, who, who.Character, other
-  -- Restore distance exits for every activation route. Cooldown keeps its
-  -- separate full-radius-plus-30-percent exemption.
+  -- Safety distance exits stay independent. Cooldown requires losing the
+  -- target and the ball leaving full radius plus 30 percent.
   local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
   local radiusSq = CONFIG.clashPlayerDistance ^ 2
   D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
@@ -1326,7 +1326,9 @@ local function spamExitReason(a, now)
   local timeout = max(CONFIG.spamCooldownFast, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.spamTimeoutMs = timeout * 1000
   local hasCooldown = finite(a.Cooldown) and a.Cooldown > 0 or (not finite(a.Cooldown) and spam.uiActive == true)
-  if D.spamDistanceSq > cooldownRadius * cooldownRadius and hasCooldown
+  local target = workspace:GetAttribute("GameBallTarget")
+  local offTarget = finite(target) and target ~= uid
+  if offTarget and D.spamBallDistanceSq > cooldownRadius * cooldownRadius and hasCooldown
     and spam.cooldownAt and now >= spam.cooldownAt + timeout then return "cooldown" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then
