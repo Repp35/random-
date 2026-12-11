@@ -34,7 +34,6 @@ local CONFIG = {
   spamPower = 15, -- Nexus default Power 3: 3 * 5 independent Heartbeat connections.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
-  spamTargetLossHold = 0.100,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 130,
@@ -474,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.14.0-CooldownRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.14.1-NoTargetLossHold", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -555,10 +554,6 @@ local function bind(key, object, signal, callback)
   end
 end
 -- Measure the target edge independently of cooldowns, input timers and sessions.
-local function clearSpamTargetHold()
-  if spam.targetHoldTimer then pcall(task.cancel, spam.targetHoldTimer) end
-  spam.targetHoldTimer = nil
-end
 local function updateSpamTarget(now, observed)
   local target = workspace:GetAttribute("GameBallTarget")
   local own = finite(target) and target == uid or observed
@@ -567,8 +562,7 @@ local function updateSpamTarget(now, observed)
   if type(own) ~= "boolean" then return end
   if own then
     spamTarget.lostAt = nil
-    clearSpamTargetHold()
-    D.spamOffTargetMs, D.spamTargetHoldRemainingMs = 0, nil
+    D.spamOffTargetMs = 0
   elseif spamTarget.isTarget == true then
     spamTarget.lostAt = now
   end
@@ -593,7 +587,7 @@ local function spamPlayerOutOfRange()
   return delta:Dot(delta) > CONFIG.clashPlayerDistance * CONFIG.clashPlayerDistance
 end
 local function spamStopHeld(reason, now)
-  -- Cooldown has its own distance exemption; target ownership/hold cannot extend it.
+  -- Cooldown has its own distance exemption; target ownership cannot extend it.
   if reason == "cooldown" then
     D.spamStopHeldReason = nil
     return false
@@ -601,19 +595,9 @@ local function spamStopHeld(reason, now)
   if not spam.ability or reason == "player-far" then return false end
   updateSpamTarget(now)
   local lostAt = spamTarget.lostAt
-  local remaining = lostAt and CONFIG.spamTargetLossHold - (now - lostAt) or nil
-  local held = spamTarget.isTarget == true or (remaining ~= nil and remaining > 0)
+  local held = spamTarget.isTarget == true
   D.spamOffTargetMs = lostAt and max(0, now - lostAt) * 1000 or 0
-  D.spamTargetHoldRemainingMs = remaining and max(0, remaining) * 1000 or nil
   D.spamStopHeldReason = held and reason or nil
-  if held and remaining and not spam.targetHoldTimer then
-    local epoch = spamEpoch
-    spam.targetHoldTimer = task.delay(max(0, remaining), function()
-      if not running or spamEpoch ~= epoch then return end
-      spam.targetHoldTimer = nil
-      wake() -- re-evaluate current gates, never replay an obsolete stop reason
-    end)
-  end
   return held
 end
 
@@ -1530,7 +1514,6 @@ end
 
 -- spam state
 local function resetSpam()
-  clearSpamTargetHold()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   clash:forget()
@@ -1542,10 +1525,9 @@ local function resetSpam()
   D.spamCooldownRadius = nil
 end
 stopSpam = function(reason)
-  -- Player distance stays immediate; cooldown bypasses the target-loss hold above.
+  -- Player distance stays immediate; cooldown bypasses target ownership above.
   if spam.ability and spamPlayerOutOfRange() then reason = "player-far" end
   if spamStopHeld(reason, clock()) then return false end
-  clearSpamTargetHold()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   if spam.ability then
