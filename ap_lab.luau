@@ -59,13 +59,20 @@ local CONFIG = {
 
 -- helpers
 local abs, min, max, clamp, floor, sqrt = math.abs, math.min, math.max, math.clamp, math.floor, math.sqrt
-local clock, INF, ZERO = os.clock, math.huge, Vector3.zero
+local clock, INF, ZERO, FORWARD = os.clock, math.huge, Vector3.zero, Vector3.new(0, 0, 1)
 local function finite(n) return type(n) == "number" and n == n and abs(n) < INF end
 local function vector(v) return typeof(v) == "Vector3" and finite(v.X) and finite(v.Y) and finite(v.Z) end
 local function child(p, name) return p and p:FindFirstChild(name) end
+local pathSegments = {}
 local function path(p, names)
-  for name in names:gmatch("[^/]+") do
-    p = child(p, name)
+  local segments = pathSegments[names]
+  if not segments then
+    segments = {}
+    for name in names:gmatch("[^/]+") do segments[#segments + 1] = name end
+    pathSegments[names] = segments
+  end
+  for i = 1, #segments do
+    p = child(p, segments[i])
     if not p then
       return
     end
@@ -138,14 +145,25 @@ local function accept(f, s, now, serverTime, maxAge)
     return false, "order"
   end
   s = table.clone(s)
+  if not s.training then
+    s.predictDirection = s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD
+  end
   s.receivedAt, f.seq, f.sample = now, s.seq or f.seq, s
   -- O cache e reutilizado; a identidade da amostra invalida seu conteudo.
   return true
 end
 local function reserve(f, now, stamp)
   local shot, q = { at = now, stamp = stamp, epoch = f.epoch }, f.shots
-  while q[1] and now - q[1].at > 2 do
-    table.remove(q, 1)
+  local expired = 0
+  while q[expired + 1] and now - q[expired + 1].at > 2 do expired = expired + 1 end
+  if expired > 0 then
+    local count = #q
+    if expired == count then
+      table.clear(q)
+    else
+      table.move(q, expired + 1, count, 1, q)
+      for i = count - expired + 1, count do q[i] = nil end
+    end
   end
   q[#q + 1], f.shot, f.spent = shot, shot, true
   return shot
@@ -311,14 +329,14 @@ local function copyMotion(to, from)
 end
 local function step(q, dt, goal, h)
   local old = q.p
-  local offset = goal - old
-  local distance = offset.Magnitude
-  local toward, free = distance > 0.01 and offset / distance or q.d, q.possessed and not q.grace
-  local feelDistance = distance
-  if free then
-    feelDistance = nil
+  local free = q.possessed and not q.grace
+  local distance, toward
+  if not free then
+    local offset = goal - old
+    distance = offset.Magnitude
+    toward = distance > 0.01 and offset / distance or q.d
   end
-  local travel = q.speed * h.feel(feelDistance, h.kill, q.flight, q.speed, q.feel) * dt
+  local travel = q.speed * h.feel(distance, h.kill, q.flight, q.speed, q.feel) * dt
   local p
   if free then
     p = old + q.d * travel
@@ -375,7 +393,7 @@ local function predict(f, age, own, velocity, radius, horizon, h)
     index = cache.count
   else
     q.p, q.d, q.speed, q.accel, q.cap =
-      s.position, s.direction.Magnitude > 0.01 and s.direction.Unit or Vector3.new(0, 0, 1), s.speed, s.accel, max(s.maxSpeed, s.speed)
+      s.position, s.predictDirection or (s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD), s.speed, s.accel, max(s.maxSpeed, s.speed)
     q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
     q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
   end
@@ -383,13 +401,10 @@ local function predict(f, age, own, velocity, radius, horizon, h)
     step(q, CONFIG.step, own, h)
     index = index + 1
   end
-  if cache.lastRoot ~= own then
-    cache.sample = nil
-  elseif count > 0 and (not reusable or cache.count ~= count) then
+  if not reusable or cache.count ~= count then
     copyMotion(cache.state, q)
     cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
   end
-  cache.lastRoot = own
   local remainder = age - count * CONFIG.step
   if remainder > 0.0001 then
     step(q, remainder, own, h)
@@ -476,7 +491,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.22.0-AutoUpdate", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.23.0-EfficientRuntime", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -885,7 +900,8 @@ local function window(speed, training)
     return T.WindowSlow + (T.WindowFast - T.WindowSlow) * clamp((speed - T.BaseSpeed) / max(1, T.MaxSpeed - T.BaseSpeed), 0, 1)
   end
   local g = M.game
-  local w = 0.85 - 0.65 * clamp((speed - g:GetBaseSpeed()) / max(g:GetMaxSpeed() - g:GetBaseSpeed(), 1), 0, 1)
+  local base, cap = M.baseSpeed or g:GetBaseSpeed(), M.maxSpeed or g:GetMaxSpeed()
+  local w = 0.85 - 0.65 * clamp((speed - base) / max(cap - base, 1), 0, 1)
   if g:IsInClash(player) then
     w = g:ApplyClashPressure(max(w, g:GetClashMinWindow(speed)), player)
   end
@@ -1311,7 +1327,10 @@ local function spamExitReason(a, now)
   D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
   D.spamTargetReach, D.spamRadius = CONFIG.clashPlayerDistance, CONFIG.clashPlayerDistance
   if D.spamDistanceSq > radiusSq then return "player-far" end
-  if D.spamBallDistanceSq > radiusSq then return "ball-far" end
+  local target = workspace:GetAttribute("GameBallTarget")
+  local offTarget = finite(target) and target ~= uid
+  local thirdTarget = offTarget and target ~= 0 and target ~= spam.partnerId
+  if not thirdTarget and D.spamBallDistanceSq > radiusSq then return "ball-far" end
   local ownRaw, otherRaw = rawRange(), rawRange(who)
   local rawRadius = ownRaw + otherRaw + H.kill
   local fullRadius = range(player, ownRaw) + range(who, otherRaw) + H.kill
@@ -1320,15 +1339,18 @@ local function spamExitReason(a, now)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > rawRadius * rawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
+  local switchRadius = fullRadius * 2
+  D.spamThirdTarget, D.spamSwitchRadius = thirdTarget, switchRadius
+  if thirdTarget and D.spamBallDistanceSq > switchRadius * switchRadius then
+    return "target-changed"
+  end
   local speed = M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = max(CONFIG.spamCooldownFast, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
   D.spamTimeoutMs = timeout * 1000
   local hasCooldown = finite(a.Cooldown) and a.Cooldown > 0 or (not finite(a.Cooldown) and spam.uiActive == true)
-  local target = workspace:GetAttribute("GameBallTarget")
-  local offTarget = finite(target) and target ~= uid
-  if offTarget and D.spamBallDistanceSq > cooldownRadius * cooldownRadius and hasCooldown
+  if offTarget and (thirdTarget or D.spamBallDistanceSq > cooldownRadius * cooldownRadius) and hasCooldown
     and spam.cooldownAt and now >= spam.cooldownAt + timeout then return "cooldown" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then
@@ -1459,7 +1481,7 @@ end
 local function cooldownChanged()
   if running and spam.ability then
     observeCooldown()
-    wake()
+    queueWake()
   end
 end
 local cooldownHooks, abilityHooks = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
@@ -1478,9 +1500,9 @@ local function bindDeflectCooldown(a)
       if spam.ability ~= object then return end
       local previous = spam.uiActive
       observeCooldown()
-      -- Heartbeat already evaluates every frame. Only an actual cooldown
-      -- transition needs an additional immediate evaluation from this hook.
-      if previous ~= spam.uiActive then wake() end
+      -- Heartbeat already evaluates every frame. Coalesce extra cooldown
+      -- transitions instead of re-entering the evaluator inside native input.
+      if previous ~= spam.uiActive then queueWake() end
     end)
   end
   cooldownHooks[a] = true
@@ -1498,6 +1520,7 @@ local function resetSpam()
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
   D.spamCooldownRadius = nil
+  D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
   -- Confirmed safety stops and cooldown are never held by target ownership.
@@ -1915,6 +1938,10 @@ end
 
   stopSpamMotor = function()
     State.autoSpam, State.spamBallInsideDetector, State.spamDetectedPlayerName = false, false, nil
+    if #State.spamHeartbeatConns == 0 and #State.spamRenderSteppedConns == 0 and #State.spamCpsThreads == 0 then
+      spam.motorEpoch = nil
+      return
+    end
     for _, conn in ipairs(State.spamHeartbeatConns) do connections[conn] = nil end
     for _, conn in ipairs(State.spamRenderSteppedConns) do connections[conn] = nil end
     stopSpamLoops()
