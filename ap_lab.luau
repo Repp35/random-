@@ -473,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.18.0-HotPath", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.19.0-CooldownSafeStops", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -585,20 +585,6 @@ local function spamPlayerOutOfRange()
   if not own or not other then return false end
   local delta = own.Position - other.Position
   return delta:Dot(delta) > CONFIG.clashPlayerDistance * CONFIG.clashPlayerDistance
-end
-local function spamStopHeld(reason, now)
-  -- Cooldown has its own distance exemption; target ownership cannot extend it.
-  if reason == "cooldown" then
-    D.spamStopHeldReason = nil
-    return false
-  end
-  if not spam.ability or reason == "player-far" then return false end
-  updateSpamTarget(now)
-  local lostAt = spamTarget.lostAt
-  local held = spamTarget.isTarget == true
-  D.spamOffTargetMs = lostAt and max(0, now - lostAt) * 1000 or 0
-  D.spamStopHeldReason = held and reason or nil
-  return held
 end
 
 -- sword audio
@@ -1302,32 +1288,8 @@ local function localClash(now)
   return hit ~= nil and hit <= lead
 end
 
-local function spamPressDecision(a, now)
-  local s, stamp, target = match.sample, server(), workspace:GetAttribute("GameBallTarget")
-  local incoming = target == uid
-  local valid = fresh(s, now, stamp) and s.targetId == target and not (incoming and s.serverTime <= (match.departureFloor or -INF))
-  local ballData = child(workspace, "BallData")
-  local usable = root
-    and s
-    and not s.locked
-    and not (s.possessed and not s.grace)
-    and (s.speed > 0 or s.grace)
-    and not (ballData and ballData:GetAttribute("Frozen") == true)
-  local cooldown, impact, lead = finite(a.Cooldown) and max(0, a.Cooldown) or 0, nil, nil
-  if valid and usable and incoming and cooldown <= 0 then
-    lead = ping + max(0, window(s.speed, s.training) - min(frame * 0.5, 0.025) - min(jitter * 2, 0.05))
-    impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), range(), min(1, lead + CONFIG.step), H)
-  end
-  local action, reason = pressDecision(cooldown, valid, incoming, usable, impact, lead)
-  if action == "wait" then
-    action = "stop"
-    if reason == "snapshot-gap" and not usable then reason = "ball-unavailable" end
-  end
-  return action, reason, impact
-end
-
 -- The exit gate must not wait for the prediction evaluator or UI callbacks.
-local function spamExitReason(a, skipDecision)
+local function spamExitReason(a)
   if not root or not root.Parent or root.Parent ~= player.Character or not a:IsOwnerAlive() then
     return "owner-dead"
   end
@@ -1339,6 +1301,7 @@ local function spamExitReason(a, skipDecision)
   if guard.recovery.confirmedMiss then
     return "confirmed-miss"
   end
+  if guard:blocked(clock()) then return "ability-protection" end
   local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
   if not who then
     return unavailable
@@ -1367,10 +1330,6 @@ local function spamExitReason(a, skipDecision)
   if ballData and ballData:GetAttribute("Frozen") == true then
     return "ball-frozen"
   end
-  if not skipDecision then
-    local action, reason = spamPressDecision(a, clock())
-    if action == "stop" then return reason end
-  end
   return nil, who, other, rawRadius, cooldownRadius, fullRadius
 end
 local function checkSpamStop()
@@ -1391,7 +1350,6 @@ local function clickPermitted(a, ticket)
   end
   if guard:blocked(clock()) or guard.recovery.confirmedMiss
     or (guard.recovery.miss and localCooldown(a, clock()) > 0) then
-    if spam.ability == a then return not stopSpam("defense-paused") end
     return false
   end
   return true
@@ -1555,9 +1513,8 @@ local function resetSpam()
   D.spamCooldownRadius = nil
 end
 stopSpam = function(reason)
-  -- Player distance stays immediate; cooldown bypasses target ownership above.
+  -- Confirmed safety stops and cooldown are never held by target ownership.
   if spam.ability and spamPlayerOutOfRange() then reason = "player-far" end
-  if spamStopHeld(reason, clock()) then return false end
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   if spam.ability then
@@ -1702,7 +1659,7 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
-  local exitReason, who, other, rawRadius, cooldownRadius, fullRadius = spamExitReason(a, true)
+  local exitReason, who, other, rawRadius, cooldownRadius, fullRadius = spamExitReason(a)
   if exitReason then return "stop", exitReason end
   readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
@@ -1736,9 +1693,8 @@ local function spamPreflight(a, now, timeout)
     and spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
-  local action, reason, impact = spamPressDecision(a, now)
-  D.spamGate, D.spamGateReason, D.spamGateImpactMs = action, reason, impact and impact * 1000 or nil
-  return action, reason
+  D.spamGate, D.spamGateReason, D.spamGateImpactMs = "run", nil, nil
+  return "run"
 end
 -- cadence admission
 local function cadenceEntry(a, now, s, stamp, partner)
@@ -2076,7 +2032,8 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked and (not spam.ability or stopSpam(guard.recovery.confirmedMiss and "confirmed-miss" or "defense-paused")) then
+      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
+        if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         if
           red
