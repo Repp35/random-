@@ -30,7 +30,8 @@ end
 -- configuration
 local CONFIG = {
   clickCps = 125,
-  spamCps = 125, -- Requested CPS; preserve the independent Heartbeat burst power.
+  spamCps = 125, -- Same CPS setting consumed by the copied Nexus CPS loop.
+  spamMode = "CPS",
   spamPower = 15, -- Nexus default Power 3: 3 * 5 independent Heartbeat connections.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
@@ -475,7 +476,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.20.0-AutoSpamReview", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.21.0-NexusVerbatim", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -650,6 +651,7 @@ stop = function()
     return
   end
   running, queued, D.spamming = false, false, false
+  if stopSpamMotor then stopSpamMotor() end
   cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
@@ -1442,31 +1444,6 @@ local function sendMatch(a, expectedEpoch)
   return admitted
 end
 
--- Spam sends clicks; Auto Spam independently decides when this sender runs.
-local function fireNexusSpamClick()
-  local btn = inputButton()
-  if not btn then return end
-  local connectionsFor = env.getconnections
-  if type(connectionsFor) ~= "function" then connectionsFor = getconnections end
-  if type(connectionsFor) == "function" then
-    D.spamInputMethod = "nexus-spam-connection-fire"
-    -- Same lookup timing and event order as Nexus executeSpamParryRaw.
-    for _, c in pairs(connectionsFor(btn.MouseButton1Down)) do c:Fire() end
-    for _, c in pairs(connectionsFor(btn.MouseButton1Up)) do c:Fire() end
-    for _, c in pairs(connectionsFor(btn.MouseButton1Click)) do c:Fire() end
-    for _, c in pairs(connectionsFor(btn.Activated)) do c:Fire() end
-  else
-    local vim = game:GetService("VirtualInputManager")
-    if vim then
-      D.spamInputMethod = "nexus-spam-virtual-input"
-      local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
-      local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
-      vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-      vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
-    end
-  end
-end
-
 -- cooldown tracking
 local function observeCooldown()
   local a, node = spam.ability, spam.ui
@@ -1784,70 +1761,185 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- Sender lifecycle follows spam.ability/spamEpoch; it never chooses a target
--- or changes an Auto Spam activation/deactivation decision.
-stopSpamMotor = function()
-  for _, conn in ipairs(spam.motorConnections or {}) do
-    connections[conn] = nil
-    pcall(function() conn:Disconnect() end)
-  end
-  spam.motorConnections = nil
-  spam.motorEpoch = nil
+-- The three motor functions below and the disabled CPS counter hook are
+-- copied verbatim from the user's Nexus attachment. Only this adapter
+-- connects their State to AP Lab's existing activation/deactivation gates.
+local startSpamMotor
+do
+  local LocalPlayer, RunService = player, Run
+  local State = {
+    parryMode = "button",
+    autoSpam = false,
+    spamBallInsideDetector = false,
+    spamDetectedPlayerName = nil,
+    spamMode = CONFIG.spamMode,
+    spamPower = CONFIG.spamPower,
+    spamCps = CONFIG.spamCps,
+    spamMultiplier = CONFIG.spamMultiplier,
+    spamClicksPerTrigger = CONFIG.spamClicksPerTrigger,
+    spamHeartbeatConns = {},
+    spamRenderSteppedConns = {},
+    spamCpsThreads = {},
+    autoSpamCps = false,
+    showCps = false,
+    spamCpsEventTimes = {},
+  }
+
+local function executeSpamParryRaw()
+    if State.parryMode == "button" then
+        pcall(function()
+            local btn =
+                LocalPlayer.PlayerGui:FindFirstChild("Interface") and
+                LocalPlayer.PlayerGui.Interface:FindFirstChild("MobileUI") and
+                LocalPlayer.PlayerGui.Interface.MobileUI:FindFirstChild("Buttons") and
+                LocalPlayer.PlayerGui.Interface.MobileUI.Buttons:FindFirstChild("Jump") and
+                LocalPlayer.PlayerGui.Interface.MobileUI.Buttons.Jump:FindFirstChild("BLOCK") and
+                LocalPlayer.PlayerGui.Interface.MobileUI.Buttons.Jump.BLOCK:FindFirstChild("Button")
+            if not btn then return end
+            if getconnections then
+                for _, c in pairs(getconnections(btn.MouseButton1Down))  do c:Fire() end
+                for _, c in pairs(getconnections(btn.MouseButton1Up   )) do c:Fire() end
+                for _, c in pairs(getconnections(btn.MouseButton1Click)) do c:Fire() end
+                for _, c in pairs(getconnections(btn.Activated))         do c:Fire() end
+            else
+                local vim = game:GetService("VirtualInputManager")
+                if vim then
+                    local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+                    local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+                    vim:SendMouseButtonEvent(x, y, 0, true,  game, 1)
+                    vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+                end
+            end
+        end)
+
+    elseif State.parryMode == "anime_button" then
+        pcall(function()
+            local btn = LocalPlayer.PlayerGui:FindFirstChild("HUD")
+            if not btn then return end
+            btn = btn:FindFirstChild("MobileSmall")  if not btn then return end
+            btn = btn:FindFirstChild("Block")        if not btn then return end
+            btn = btn:FindFirstChild("Detection")    if not btn then return end
+            if not btn:IsA("TextButton") then return end
+            for _, c in pairs(getconnections(btn.MouseButton1Down)) do c:Fire() end
+            for _, c in pairs(getconnections(btn.MouseButton1Up))   do c:Fire() end
+        end)
+
+    else
+        pcall(function()
+            local args = { buffer.fromstring("\001") }
+            game:GetService("ReplicatedStorage")
+                :WaitForChild("Remotes")
+                :WaitForChild("RemoteEvent")
+                :FireServer(unpack(args))
+        end)
+    end
 end
-local function sendSpamClick(a, epoch)
-  if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-  local q = a.ClickInstances
-  local before = type(q) == "table" and #q or 0
-  local previous = before > 0 and q[before] or nil
-  local shot = match.red == true and not match.spent and guard:reserve(clock(), server()) or nil
-  local ok, inputError = pcall(fireNexusSpamClick)
-  if not ok then
-    S.transportErrors = S.transportErrors + 1
-    D.lastInputError = tostring(inputError)
-    report(inputError)
-  end
-  if not running or spam.ability ~= a or spamEpoch ~= epoch then
-    if shot then release(match, shot) end
-    return
-  end
-  S.spamAttempts = (S.spamAttempts or 0) + 1
-  local click = lastClientClick(a)
-  local admitted = click and click ~= previous
-  if not admitted then
-    if shot then release(match, shot) end
-    -- Input acknowledgement/debounce is not a new stop decision. Nexus's
-    -- raw sender simply tries again on the next connected Heartbeat.
-    return
-  end
-  local after = type(a.ClickInstances) == "table" and #a.ClickInstances or before + 1
-  local count = max(1, after - before)
-  local sentAt = finite(a.LastDeflectCallAt) and a.LastDeflectCallAt or clock()
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, click
-  record(budgets.match, sentAt, false)
-  budgets.match.cadenceAt = sentAt + 1 / CONFIG.clickCps
-  S.calls, S.spamCalls = S.calls + count, S.spamCalls + count
+
+local function onSpamCpsEvent()
+    if not State.autoSpamCps and not State.showCps then return end
+    table.insert(State.spamCpsEventTimes, tick())
 end
-local function startSpamMotor(a)
-  stopSpamMotor()
-  local epoch = spamEpoch
-  spam.motorEpoch = epoch
-  D.spamMode, D.spamPower, D.spamRawCooldownMs = "Heartbeat", CONFIG.spamPower, 0
-  D.spamClicksPerCycle = CONFIG.spamClicksPerTrigger
-  D.spamCyclesPerHeartbeat = CONFIG.spamPower * CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
-  D.spamNominalCps = nil -- Heartbeat burst mode intentionally retains its original power.
-  spam.motorConnections = {}
-  -- Nexus's default mode: each Power lane owns its Heartbeat connection.
-  -- A yielding or failing callback in one lane must not block the others.
-  for _ = 1, CONFIG.spamPower do
-    local conn = track(Run.Heartbeat:Connect(function()
-      if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-      for _ = 1, CONFIG.spamMultiplier do
-        for _ = 1, CONFIG.spamClicksPerTrigger do
-          sendSpamClick(a, epoch)
+
+local function stopSpamLoops()
+    for _, conn in ipairs(State.spamHeartbeatConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    State.spamHeartbeatConns = {}
+
+    for _, conn in ipairs(State.spamRenderSteppedConns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    State.spamRenderSteppedConns = {}
+
+    for _, t in ipairs(State.spamCpsThreads) do
+        pcall(function() task.cancel(t) end)
+    end
+    State.spamCpsThreads = {}
+end
+
+local function startSpamParry()
+    stopSpamLoops()
+
+    if State.spamMode == "Heartbeat" then
+        for _ = 1, State.spamPower do
+            local conn = RunService.Heartbeat:Connect(function()
+                if not State.autoSpam               then return end
+                if not State.spamBallInsideDetector then return end
+                if not State.spamDetectedPlayerName then return end
+                for _ = 1, State.spamMultiplier do
+                    for _ = 1, State.spamClicksPerTrigger do
+                        executeSpamParryRaw()
+                        onSpamCpsEvent()
+                    end
+                end
+            end)
+            table.insert(State.spamHeartbeatConns, conn)
         end
-      end
-    end))
-    table.insert(spam.motorConnections, conn)
+
+    elseif State.spamMode == "RenderStepped" then
+        for _ = 1, State.spamPower do
+            local conn = RunService.RenderStepped:Connect(function()
+                if not State.autoSpam               then return end
+                if not State.spamBallInsideDetector then return end
+                if not State.spamDetectedPlayerName then return end
+                for _ = 1, State.spamMultiplier do
+                    for _ = 1, State.spamClicksPerTrigger do
+                        executeSpamParryRaw()
+                        onSpamCpsEvent()
+                    end
+                end
+            end)
+            table.insert(State.spamRenderSteppedConns, conn)
+        end
+
+    else
+        local interval = 1 / math.max(State.spamCps, 1)
+        for _ = 1, State.spamPower do
+            local t = task.spawn(function()
+                while State.autoSpam and State.spamBallInsideDetector and State.spamDetectedPlayerName do
+                    for _ = 1, State.spamMultiplier do
+                        for _ = 1, State.spamClicksPerTrigger do
+                            executeSpamParryRaw()
+                            onSpamCpsEvent()
+                        end
+                    end
+                    task.wait(interval)
+                end
+            end)
+            table.insert(State.spamCpsThreads, t)
+        end
+    end
+end
+
+  stopSpamMotor = function()
+    State.autoSpam, State.spamBallInsideDetector, State.spamDetectedPlayerName = false, false, nil
+    for _, conn in ipairs(State.spamHeartbeatConns) do connections[conn] = nil end
+    for _, conn in ipairs(State.spamRenderSteppedConns) do connections[conn] = nil end
+    stopSpamLoops()
+    spam.motorEpoch = nil
+  end
+
+  startSpamMotor = function(a)
+    stopSpamMotor()
+    local epoch = spamEpoch
+    State.spamMode, State.spamCps = CONFIG.spamMode, CONFIG.spamCps
+    State.spamPower, State.spamMultiplier = CONFIG.spamPower, CONFIG.spamMultiplier
+    State.spamClicksPerTrigger = CONFIG.spamClicksPerTrigger
+    State.autoSpam, State.spamBallInsideDetector = true, true
+    State.spamDetectedPlayerName = spam.targetPlayer and spam.targetPlayer.Name or tostring(spam.partnerId)
+    spam.motorEpoch = epoch
+    D.spamMode, D.spamPower, D.spamRawCooldownMs = State.spamMode, State.spamPower, 0
+    D.spamInputMethod = "nexus-verbatim"
+    D.spamClicksPerCycle = State.spamClicksPerTrigger
+    D.spamCyclesPerHeartbeat = State.spamMode ~= "CPS" and State.spamPower * State.spamMultiplier * State.spamClicksPerTrigger or nil
+    D.spamNominalCps = State.spamMode == "CPS" and State.spamPower * State.spamCps * State.spamMultiplier * State.spamClicksPerTrigger or nil
+    startSpamParry()
+    if not running or spamEpoch ~= epoch or spam.ability ~= a then
+      stopSpamMotor()
+      return
+    end
+    for _, conn in ipairs(State.spamHeartbeatConns) do track(conn) end
+    for _, conn in ipairs(State.spamRenderSteppedConns) do track(conn) end
   end
 end
 
@@ -2014,8 +2106,13 @@ local function evaluate()
       local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
-        S.manualCalls = S.manualCalls + 1
-        record(budgets.match, t, true)
+        local fromSpam = spam.ability == a
+        if fromSpam then
+          S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
+        else
+          S.manualCalls = S.manualCalls + 1
+        end
+        record(budgets.match, t, not fromSpam)
         budgets.match.cadenceAt = t + 1 / CONFIG.clickCps
         if red and not f.spent and f.sample and f.sample.targetId == uid then
           guard:reserve(t, server() - max(0, now - t))
