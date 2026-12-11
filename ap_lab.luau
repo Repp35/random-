@@ -29,15 +29,15 @@ end
 
 -- configuration
 local CONFIG = {
-  clickCps = 125,
-  spamCps = 125, -- Same CPS setting consumed by the copied Nexus CPS loop.
+  clickCps = 1000,
+  spamCps = 1000, -- Same CPS setting consumed by the copied Nexus CPS loop.
   spamMode = "CPS",
   spamPower = 15, -- Nexus default Power 3: 3 * 5 independent Heartbeat connections.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
-  matchGap = 1 / 125,
+  matchGap = 1 / 1000,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
