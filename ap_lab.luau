@@ -2470,7 +2470,7 @@ do
     if ok then stamp = formatted end
   end
   print("[Auto Parry] Iniciado. | " .. stamp)
-  print("[Auto Parry] AUTO UPDATE OK - linha nova carregada")
+
 end
 
 -- visual startup confirmation
