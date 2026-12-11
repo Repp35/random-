@@ -36,6 +36,7 @@ local CONFIG = {
   spamClicksPerTrigger = 1,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
+  clashImpactLead = 0.230,
   matchGap = 1 / 130,
   trainGap = 0.03,
   matchAge = 0.5,
@@ -473,7 +474,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.14.1-NoTargetLossHold", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.15.0-PredictedClashEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -569,6 +570,7 @@ local function updateSpamTarget(now, observed)
   spamTarget.isTarget = own
 end
 local function spamPlayerOutOfRange()
+  if spam.predictiveEntry then return false end
   local char = player.Character
   local own = root
   if not char or not own or own.Parent ~= char then own = child(char, "HumanoidRootPart") end
@@ -1248,13 +1250,12 @@ end
 local function localClash(now)
   readClash(now)
   local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
+  D.spamEntryImpactMs, D.spamEntryLimitMs = nil, CONFIG.clashImpactLead * 1000
   if
     not entry
-    or now - entry.at > entry.lifetime
     or not finite(clash.stamp)
     or clash.stamp <= (clash.entryFloor or -INF)
     or now - clash.parryClock < -0.02
-    or now - clash.parryClock > entry.lifetime + ping
     or clash.ballTarget ~= clash.target
     or clash.by == uid
     or clash.target ~= uid
@@ -1276,21 +1277,16 @@ local function localClash(now)
   if id ~= clash.opponentId then
     clash.opponentId, clash.opponent = id, nil
   end
-  if not clash.opponent then
-    clash.opponent = opponent(id)
-  end
-  local other = child(clash.opponent and clash.opponent.Character, "HumanoidRootPart")
-  if not other then
+  local who = liveOpponent(id, clash.opponent)
+  if not who then
     return false
   end
-  local ownRange = range()
-  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
-  if delta:Dot(delta) > reach * reach then
-    return false
-  end
-  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
-  D.spamEntryReach = reach
+  clash.opponent = who
+  -- Track the current return until damage is imminent. Entering parry range
+  -- is not a damage impact, and the parry's age does not end the prediction.
+  local lead = CONFIG.clashImpactLead
+  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), H.kill, lead + CONFIG.step, H)
+  D.spamEntryImpactMs, D.spamEntryReach = hit and hit * 1000 or nil, nil
   return hit ~= nil and hit <= lead
 end
 
@@ -1337,13 +1333,17 @@ local function spamExitReason(a, skipDecision)
   end
   if spam.targetCharacter and spam.targetCharacter ~= who.Character then return "player-unavailable" end
   spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = spam.partnerId, who, who.Character, other
-  -- Nexus Auto Spam exit gates. These hard stops are never held by cooldown.
+  -- Prediction-based entry has no fixed player/ball radius. Legacy fallbacks
+  -- retain their distance gates; cooldown keeps its separate full-radius rule.
   local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
   local radiusSq = CONFIG.clashPlayerDistance ^ 2
   D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
-  D.spamTargetReach, D.spamRadius = CONFIG.clashPlayerDistance, CONFIG.clashPlayerDistance
-  if D.spamDistanceSq > radiusSq then return "player-far" end
-  if D.spamBallDistanceSq > radiusSq then return "ball-far" end
+  D.spamTargetReach = not spam.predictiveEntry and CONFIG.clashPlayerDistance or nil
+  D.spamRadius = D.spamTargetReach
+  if not spam.predictiveEntry then
+    if D.spamDistanceSq > radiusSq then return "player-far" end
+    if D.spamBallDistanceSq > radiusSq then return "ball-far" end
+  end
   local rawRadius = rawRange() + rawRange(who) + H.kill
   local cooldownRadius = (range() + range(who) + H.kill) * CONFIG.spamCooldownRadiusFactor
   D.spamCooldownRadius = cooldownRadius
@@ -1692,8 +1692,9 @@ local function spamPreflight(a, now, timeout)
     local delta = root.Position - other.Position
     local fullRadius = range() + range(who) + H.kill
     D.spamRawRadius = rawRadius
-    D.spamDistanceSq, D.spamTargetReach, D.spamRadius = delta:Dot(delta), CONFIG.clashPlayerDistance, fullRadius
-    if D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
+    D.spamDistanceSq, D.spamRadius = delta:Dot(delta), fullRadius
+    D.spamTargetReach = not spam.predictiveEntry and CONFIG.clashPlayerDistance or nil
+    if not spam.predictiveEntry and D.spamDistanceSq > CONFIG.clashPlayerDistance ^ 2 then
       return "stop", "player-far"
     end
     inside = D.spamDistanceSq <= fullRadius * fullRadius
@@ -1871,8 +1872,9 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
-    local demand, partner, reason = pressureEntry(a, now)
-    local standard = not demand and localClash(now)
+    local standard = localClash(now)
+    local demand, partner, reason
+    if not standard then demand, partner, reason = pressureEntry(a, now) end
     if not standard and not demand then
       return false
     end
@@ -1884,9 +1886,10 @@ local function autoSpam(a, now)
     end
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+    spam.predictiveEntry = standard == true
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
-    D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
+    D.clashDetector = demand and ("pressure:" .. reason) or "predicted-impact"
     if demand then
       log("spam-pressure", reason)
     end
@@ -1898,7 +1901,8 @@ local function autoSpam(a, now)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
-  D.inClash, D.spamming, D.spamTargetReach, D.spamTimeoutMs = true, true, CONFIG.clashPlayerDistance, timeout * 1000
+  D.inClash, D.spamming, D.spamTimeoutMs = true, true, timeout * 1000
+  D.spamTargetReach = not spam.predictiveEntry and CONFIG.clashPlayerDistance or nil
   local action, reason = spamPreflight(a, now, timeout)
   if action == "stop" and stopSpam(reason) then return false end
   if not a:IsOwnerAlive() then
