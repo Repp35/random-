@@ -49,6 +49,7 @@ local CONFIG = {
   apSpeedDivisor = 9.5,
   spamCooldownSlow = 0.45,
   spamCooldownFast = 0.15,
+  spamCooldownRadiusFactor = 1.30,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashPlayerDistance = 35,
@@ -473,7 +474,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.13.0-NexusSpamMotor", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.14.0-CooldownRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -592,6 +593,11 @@ local function spamPlayerOutOfRange()
   return delta:Dot(delta) > CONFIG.clashPlayerDistance * CONFIG.clashPlayerDistance
 end
 local function spamStopHeld(reason, now)
+  -- Cooldown has its own distance exemption; target ownership/hold cannot extend it.
+  if reason == "cooldown" then
+    D.spamStopHeldReason = nil
+    return false
+  end
   if not spam.ability or reason == "player-far" then return false end
   updateSpamTarget(now)
   local lostAt = spamTarget.lostAt
@@ -1355,11 +1361,13 @@ local function spamExitReason(a, skipDecision)
   if D.spamDistanceSq > radiusSq then return "player-far" end
   if D.spamBallDistanceSq > radiusSq then return "ball-far" end
   local rawRadius = rawRange() + rawRange(who) + H.kill
+  local cooldownRadius = (range() + range(who) + H.kill) * CONFIG.spamCooldownRadiusFactor
+  D.spamCooldownRadius = cooldownRadius
   local speed = M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = max(0, CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight - max(0, ping))
-  if D.spamDistanceSq > rawRadius * rawRadius and finite(a.Cooldown) and a.Cooldown > 0
+  if D.spamDistanceSq > cooldownRadius * cooldownRadius and finite(a.Cooldown) and a.Cooldown > 0
     and spam.cooldownAt and clock() >= spam.cooldownAt + timeout then return "cooldown" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then
@@ -1369,7 +1377,7 @@ local function spamExitReason(a, skipDecision)
     local action, reason = spamPressDecision(a, clock())
     if action == "stop" then return reason end
   end
-  return nil, who, other, rawRadius
+  return nil, who, other, rawRadius, cooldownRadius
 end
 local function checkSpamStop()
   local a = spam.ability
@@ -1531,9 +1539,10 @@ local function resetSpam()
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
+  D.spamCooldownRadius = nil
 end
 stopSpam = function(reason)
-  -- Player distance is the explicit exception to the 100 ms target-loss hold.
+  -- Player distance stays immediate; cooldown bypasses the target-loss hold above.
   if spam.ability and spamPlayerOutOfRange() then reason = "player-far" end
   if spamStopHeld(reason, clock()) then return false end
   clearSpamTargetHold()
@@ -1681,7 +1690,7 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
-  local exitReason, who, other, rawRadius = spamExitReason(a, true)
+  local exitReason, who, other, rawRadius, cooldownRadius = spamExitReason(a, true)
   if exitReason then return "stop", exitReason end
   readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
@@ -1711,7 +1720,8 @@ local function spamPreflight(a, now, timeout)
   spam.inFullRadius, D.spamInFullRadius = inside, inside
   spam.outsideRawRadius, D.spamOutsideRawRadius = outsideRaw, outsideRaw
   observeCooldown()
-  if outsideRaw and spam.cooldownAt and now >= spam.cooldownAt + timeout then
+  if D.spamDistanceSq > cooldownRadius * cooldownRadius
+    and spam.cooldownAt and now >= spam.cooldownAt + timeout then
     return "stop", "cooldown"
   end
   local action, reason, impact = spamPressDecision(a, now)
