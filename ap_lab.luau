@@ -36,8 +36,6 @@ local CONFIG = {
   spamClicksPerTrigger = 1,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
-  clashImpactLead = 0.150,
-  clashEntryRadiusFactor = 1.30,
   matchGap = 1 / 130,
   trainGap = 0.03,
   matchAge = 0.5,
@@ -475,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.16.0-RadiusAndImpactEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.17.0-RestoreActivation", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1250,12 +1248,13 @@ end
 local function localClash(now)
   readClash(now)
   local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
-  D.spamEntryImpactMs, D.spamEntryLimitMs, D.spamEntryReach = nil, CONFIG.clashImpactLead * 1000, nil
   if
     not entry
+    or now - entry.at > entry.lifetime
     or not finite(clash.stamp)
     or clash.stamp <= (clash.entryFloor or -INF)
     or now - clash.parryClock < -0.02
+    or now - clash.parryClock > entry.lifetime + ping
     or clash.ballTarget ~= clash.target
     or clash.by == uid
     or clash.target ~= uid
@@ -1277,22 +1276,21 @@ local function localClash(now)
   if id ~= clash.opponentId then
     clash.opponentId, clash.opponent = id, nil
   end
-  local who, other = liveOpponent(id, clash.opponent)
-  if not who then
+  if not clash.opponent then
+    clash.opponent = opponent(id)
+  end
+  local other = child(clash.opponent and clash.opponent.Character, "HumanoidRootPart")
+  if not other then
     return false
   end
-  clash.opponent = who
-  local fullRadius = range() + range(who) + H.kill
-  local reach, delta = fullRadius * CONFIG.clashEntryRadiusFactor, root.Position - other.Position
-  D.spamEntryReach = reach
+  local ownRange = range()
+  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
   if delta:Dot(delta) > reach * reach then
     return false
   end
-  -- Require proximity AND predicted damage within the activation window.
-  -- Being inside parry range alone must not count as immediate damage.
-  local lead = CONFIG.clashImpactLead
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), H.kill, lead + CONFIG.step, H)
-  D.spamEntryImpactMs = hit and hit * 1000 or nil
+  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
+  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
+  D.spamEntryReach = reach
   return hit ~= nil and hit <= lead
 end
 
@@ -1875,9 +1873,8 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
-    local standard = localClash(now)
-    local demand, partner, reason
-    if not standard then demand, partner, reason = pressureEntry(a, now) end
+    local demand, partner, reason = pressureEntry(a, now)
+    local standard = not demand and localClash(now)
     if not standard and not demand then
       return false
     end
@@ -1891,7 +1888,7 @@ local function autoSpam(a, now)
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
-    D.clashDetector = demand and ("pressure:" .. reason) or "radius-and-predicted-impact"
+    D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
     if demand then
       log("spam-pressure", reason)
     end
