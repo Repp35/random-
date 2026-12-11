@@ -31,7 +31,7 @@ end
 local CONFIG = {
   clickCps = 130,
   spamCps = 130, -- Requested CPS; preserve the independent Heartbeat burst power.
-  spamPower = 15, -- Repeated click attempts per Heartbeat.
+  spamPower = 15, -- Nexus default Power 3: 3 * 5 independent Heartbeat connections.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   spamTargetLossHold = 0.100,
@@ -473,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.12.0-SimpleSpam", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.13.0-NexusSpamMotor", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1378,7 +1378,6 @@ local function checkSpamStop()
   if reason then return stopSpam(reason) end
   return false
 end
-local clickContexts = setmetatable({}, { __mode = "k" })
 local function clickPermitted(a, ticket)
   if not running or ability() ~= a or (ticket and ticket.epoch ~= spamEpoch) then return false end
   if ticket and ticket.spam then
@@ -1396,32 +1395,16 @@ local function clickPermitted(a, ticket)
   return true
 end
 
--- Preserve the same native Deflect invoked by the Nexus button callbacks.
--- This wrapper only keeps the existing cancellation checks at the call boundary.
-local deflectHooks = setmetatable({}, { __mode = "k" })
+-- Nexus invokes the button's existing callbacks without wrapping Deflect.
 local function resolveTransport()
   local a = ability()
   if not a or type(a.Deflect) ~= "function" then
     D.transportReady = false
     return false
   end
-  if not deflectHooks[a] then
-    local original, own = a.Deflect, rawget(a, "Deflect")
-    local wrapper = function(object, ...)
-      local ticket = clickContexts[coroutine.running()]
-      if ticket and not clickPermitted(object, ticket) then return end
-      if spam.ability == object and spamPlayerOutOfRange() then
-        stopSpam("player-far")
-        return
-      end
-      return original(object, ...)
-    end
-    hooks[#hooks + 1] = { object = a, method = "Deflect", original = own, wrapper = wrapper }
-    a.Deflect, deflectHooks[a] = wrapper, wrapper
-  end
   D.matchTransport, D.requestedCps, D.clientCpsLimit = "Nexus buttons/native Deflect", CONFIG.clickCps, workspace:GetAttribute("CPS_LIMIT")
   D.localClickLimitRemoved = false
-  D.transportReady = a.Deflect == deflectHooks[a]
+  D.transportReady = true
   return D.transportReady
 end
 local function lastClientClick(a)
@@ -1430,8 +1413,7 @@ local function lastClientClick(a)
 end
 -- Nexus AP/Smart executeParryRaw. Its cooldown does not apply to the spam sender.
 local nexusClickAt, nexusClickCooldown = -INF, 0.05
-local function fireNexusClick(a, ticket)
-  if not clickPermitted(a, ticket) then return end
+local function fireNexusClick()
   local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
   if not btn then return end
   local connectionsFor = env.getconnections or getconnections
@@ -1439,15 +1421,12 @@ local function fireNexusClick(a, ticket)
     D.matchInputMethod = "nexus-connection-fire"
     -- Preserve Nexus event order and Fire semantics; resolve signals per click.
     for _, c in pairs(connectionsFor(btn.Activated)) do
-      if not clickPermitted(a, ticket) then return end
       c:Fire()
     end
     for _, c in pairs(connectionsFor(btn.MouseButton1Click)) do
-      if not clickPermitted(a, ticket) then return end
       c:Fire()
     end
     for _, c in pairs(connectionsFor(btn.MouseButton1Down)) do
-      if not clickPermitted(a, ticket) then return end
       c:Fire()
     end
   else
@@ -1474,12 +1453,8 @@ local function sendMatch(a, expectedEpoch)
   nexusClickAt = now
   D.nextNexusClickAt, D.nexusClickCooldownMs = now + nexusClickCooldown, nexusClickCooldown * 1000
   local previous = lastClientClick(a)
-  local thread = coroutine.running()
-  local previousContext = clickContexts[thread]
-  clickContexts[thread] = ticket
   -- Same protected raw-click call as Nexus; no callback.Function/native fallback.
-  local ok = pcall(fireNexusClick, a, ticket)
-  clickContexts[thread] = previousContext
+  local ok = pcall(fireNexusClick)
   if ticket.epoch ~= spamEpoch or not running then return false end
   local click = lastClientClick(a)
   local admitted = click ~= nil and click ~= previous
@@ -1489,39 +1464,26 @@ local function sendMatch(a, expectedEpoch)
 end
 
 -- Spam sends clicks; Auto Spam independently decides when this sender runs.
-local function prepareSpamInput()
+local function fireNexusSpamClick()
   local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
   if not btn then return end
   local connectionsFor = env.getconnections or getconnections
   if connectionsFor then
     D.spamInputMethod = "nexus-spam-connection-fire"
-    -- Resolve each signal once for this burst, retaining its native order.
-    return {
-      connectionsFor(btn.MouseButton1Down),
-      connectionsFor(btn.MouseButton1Up),
-      connectionsFor(btn.MouseButton1Click),
-      connectionsFor(btn.Activated),
-    }
-  end
-  local vim = game:GetService("VirtualInputManager")
-  if vim then
-    D.spamInputMethod = "nexus-spam-virtual-input"
-    return nil, vim, btn
-  end
-end
-local function fireNexusSpamClick(a, ticket, signals, vim, btn)
-  if signals then
-    for i = 1, 4 do
-      for _, c in pairs(signals[i]) do
-        if not clickPermitted(a, ticket) then return end
-        c:Fire()
-      end
+    -- Same lookup timing and event order as Nexus executeSpamParryRaw.
+    for _, c in pairs(connectionsFor(btn.MouseButton1Down)) do c:Fire() end
+    for _, c in pairs(connectionsFor(btn.MouseButton1Up)) do c:Fire() end
+    for _, c in pairs(connectionsFor(btn.MouseButton1Click)) do c:Fire() end
+    for _, c in pairs(connectionsFor(btn.Activated)) do c:Fire() end
+  else
+    local vim = game:GetService("VirtualInputManager")
+    if vim then
+      D.spamInputMethod = "nexus-spam-virtual-input"
+      local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2
+      local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2
+      vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+      vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
     end
-  elseif vim and btn and btn.Parent and clickPermitted(a, ticket) then
-    local p, s = btn.AbsolutePosition, btn.AbsoluteSize
-    local x, y = p.X + s.X / 2, p.Y + s.Y / 2
-    vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
-    vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
   end
 end
 
@@ -1845,21 +1807,20 @@ end
 -- Sender lifecycle follows spam.ability/spamEpoch; it never chooses a target
 -- or changes an Auto Spam activation/deactivation decision.
 stopSpamMotor = function()
-  bind("spamMotor", nil)
+  for _, conn in ipairs(spam.motorConnections or {}) do
+    connections[conn] = nil
+    pcall(function() conn:Disconnect() end)
+  end
+  spam.motorConnections = nil
   spam.motorEpoch = nil
 end
-local function sendSpamClick(a, epoch, ticket, signals, vim, btn)
+local function sendSpamClick(a, epoch)
   if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-  if not clickPermitted(a, ticket) then return end
   local q = a.ClickInstances
   local before = type(q) == "table" and #q or 0
   local previous = before > 0 and q[before] or nil
   local shot = match.red == true and not match.spent and guard:reserve(clock(), server()) or nil
-  local thread = coroutine.running()
-  local previousContext = clickContexts[thread]
-  clickContexts[thread] = ticket
-  local ok = pcall(fireNexusSpamClick, a, ticket, signals, vim, btn)
-  clickContexts[thread] = previousContext
+  local ok = pcall(fireNexusSpamClick)
   if not running or spam.ability ~= a or spamEpoch ~= epoch then
     if shot then release(match, shot) end
     return
@@ -1890,21 +1851,20 @@ local function startSpamMotor(a)
   D.spamClicksPerCycle = CONFIG.spamClicksPerTrigger
   D.spamCyclesPerHeartbeat = CONFIG.spamPower * CONFIG.spamMultiplier * CONFIG.spamClicksPerTrigger
   D.spamNominalCps = nil -- Heartbeat burst mode intentionally retains its original power.
-  local ticket = { epoch = epoch, spam = true }
-  local attempts = D.spamCyclesPerHeartbeat
-  bind("spamMotor", a, Run.Heartbeat, function()
-    if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-    local ok, signals, vim, btn = pcall(prepareSpamInput)
-    if not ok then
-      S.transportErrors = S.transportErrors + 1
-      return
-    end
-    if not signals and not vim then return end
-    for _ = 1, attempts do
+  spam.motorConnections = {}
+  -- Nexus's default mode: each Power lane owns its Heartbeat connection.
+  -- A yielding or failing callback in one lane must not block the others.
+  for _ = 1, CONFIG.spamPower do
+    local conn = track(Run.Heartbeat:Connect(function()
       if not running or spam.ability ~= a or spamEpoch ~= epoch then return end
-      sendSpamClick(a, epoch, ticket, signals, vim, btn)
-    end
-  end)
+      for _ = 1, CONFIG.spamMultiplier do
+        for _ = 1, CONFIG.spamClicksPerTrigger do
+          sendSpamClick(a, epoch)
+        end
+      end
+    end))
+    table.insert(spam.motorConnections, conn)
+  end
 end
 
 -- auto spam
