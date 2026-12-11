@@ -52,6 +52,7 @@ local CONFIG = {
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashMaxSpeedRadiusFactor = 1.30,
+  clashActivationMaxDistance = 40,
   clashPlayerDistance = 35,
 }
 
@@ -1882,7 +1883,13 @@ local function autoSpam(a, now)
     if standard then
       partner = clash.opponentId
     end
-    if not liveOpponent(partner) then
+    local _, other = liveOpponent(partner)
+    if not root or not other then
+      return false
+    end
+    -- Shared admission cap for every gate, including server-grace fallback.
+    local delta = root.Position - other.Position
+    if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
       return false
     end
     resetSpam()
