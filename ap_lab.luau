@@ -29,14 +29,14 @@ end
 
 -- configuration
 local CONFIG = {
-  clickCps = 125,
-  spamCps = 125, -- Requested CPS; preserve the independent Heartbeat burst power.
+  clickCps = 1200,
+  spamCps = 1200, -- Requested CPS; preserve the independent Heartbeat burst power.
   spamPower = 15, -- Nexus default Power 3: 3 * 5 independent Heartbeat connections.
   spamMultiplier = 1,
   spamClicksPerTrigger = 1,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
-  matchGap = 1 / 125,
+  matchGap = 1 / 1200,
   trainGap = 0.03,
   matchAge = 0.5,
   trainAge = 0.6,
