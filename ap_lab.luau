@@ -473,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.19.0-CooldownSafeStops", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.19.1-ScriptOwnedFierce", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -908,7 +908,7 @@ end
 function guard:blocked(now)
   local reason, nextAt = data(player, "AutoParry", false) == true and "AutoParry" or nil, nil
   for id, state in pairs(self.active) do
-    if now >= state.untilAt then
+    if now >= state.untilAt or (id == 19 and not state.scripted) then
       self.active[id] = nil
     else
       reason = reason or (id == 4 and "imune" or id == 19 and "deflexo feroz" or "deflexo calmo")
@@ -1547,17 +1547,25 @@ local function abilityEvent(id, event, remaining)
   if id ~= 4 and id ~= 19 and id ~= 25 then
     return
   end
+  -- A server echo does not identify who pressed the ability. Only a recent,
+  -- explicitly script-owned Fierce activation may create its pause.
+  if id == 19 and clock() >= (guard.fierceOwnedUntil or -INF) then
+    guard.active[19] = nil
+    return
+  end
   if event == 5.93848805167512e76 and finite(remaining) then
     if remaining > 0 then
       local duration = id == 19 and 5 or id == 25 and guard:window() or 0.25
       if id ~= 4 or not (guard.active[4] and guard.active[4].confirmed) then
-        guard.active[id] = { untilAt = clock() + duration, pending = id == 4 }
+        guard.active[id] = { untilAt = clock() + duration, pending = id == 4, scripted = id == 19 }
       end
     else
       guard.active[id] = nil
+      if id == 19 then guard.fierceOwnedUntil = nil end
     end
   elseif event == 1.853637948345756e76 then
     guard.active[id] = nil
+    if id == 19 then guard.fierceOwnedUntil = nil end
   end
   lastEval = -INF
   queueWake()
@@ -1608,7 +1616,11 @@ function guard:bind()
     if type(a) == "table" and type(a[method]) == "function" and not abilityHooks[a] then
       hook(a, method, function(object)
         if object:IsOwnerAlive() and object:IsAvailable(false) then
-          self.active[id] = { untilAt = clock() + self:padding() + 0.25, pending = true }
+          if id == 19 and self.fierceCallThread ~= coroutine.running() then
+            self.active[19], self.fierceOwnedUntil = nil, nil
+            return
+          end
+          self.active[id] = { untilAt = clock() + self:padding() + 0.25, pending = true, scripted = id == 19 }
           cancel()
         end
       end, queueWake)
@@ -2051,8 +2063,12 @@ local function evaluate()
         then
           guard:bind()
           guard.recovery.rescueAttempted = true
+          guard.fierceCallThread = coroutine.running()
+          guard.fierceOwnedUntil = clock() + 5 + guard:padding()
           local ok, e = pcall(fierce.ActivateAndBlock, fierce)
+          guard.fierceCallThread = nil
           if not ok then
+            guard.active[19], guard.fierceOwnedUntil = nil, nil
             report(e)
           end
         end
@@ -2228,6 +2244,7 @@ local function resetMatch()
   spamTarget.isTarget, spamTarget.lostAt = nil, nil
   table.clear(guard.recovery)
   table.clear(guard.active)
+  guard.fierceCallThread, guard.fierceOwnedUntil = nil, nil
   guard.seededRoot = nil
   D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock, clash.opponentId, clash.opponent = true, nil, -INF, nil, nil
