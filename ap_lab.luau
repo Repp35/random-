@@ -51,6 +51,7 @@ local CONFIG = {
   spamCooldownRadiusFactor = 1.30,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
+  clashMaxSpeedRadiusFactor = 1.30,
   clashPlayerDistance = 35,
 }
 
@@ -1279,6 +1280,9 @@ local function localClash(now)
   end
   local ownRange = range()
   local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
+  if s.speed >= (M.maxSpeed or 600) then
+    reach = reach * CONFIG.clashMaxSpeedRadiusFactor
+  end
   if delta:Dot(delta) > reach * reach then
     return false
   end
