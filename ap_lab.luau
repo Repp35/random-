@@ -473,7 +473,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { version = "8.17.0-RestoreActivation", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { version = "8.18.0-HotPath", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1212,8 +1212,16 @@ local function liveOpponent(id, who)
     return nil, nil, "player-left"
   end
   local char = who.Character
-  local other = child(char, "HumanoidRootPart")
-  local hum = char and char:FindFirstChildOfClass("Humanoid")
+  local cached = M.opponentInfo
+  local other, hum
+  if cached and cached.who == who and cached.character == char then
+    other, hum = cached.root, cached.humanoid
+  end
+  if not other or other.Parent ~= char then other = child(char, "HumanoidRootPart") end
+  if not hum or hum.Parent ~= char then hum = char and char:FindFirstChildOfClass("Humanoid") end
+  if not cached or cached.who ~= who or cached.character ~= char or cached.root ~= other or cached.humanoid ~= hum then
+    M.opponentInfo = { who = who, character = char, root = other, humanoid = hum }
+  end
   local lives = data(who, "Lives", nil)
   if (finite(lives) and lives <= 0) or (hum and hum.Health <= 0) then
     return nil, nil, "player-death"
@@ -1346,7 +1354,8 @@ local function spamExitReason(a, skipDecision)
   if D.spamDistanceSq > radiusSq then return "player-far" end
   if D.spamBallDistanceSq > radiusSq then return "ball-far" end
   local rawRadius = rawRange() + rawRange(who) + H.kill
-  local cooldownRadius = (range() + range(who) + H.kill) * CONFIG.spamCooldownRadiusFactor
+  local fullRadius = range() + range(who) + H.kill
+  local cooldownRadius = fullRadius * CONFIG.spamCooldownRadiusFactor
   D.spamCooldownRadius = cooldownRadius
   local speed = M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
@@ -1362,7 +1371,7 @@ local function spamExitReason(a, skipDecision)
     local action, reason = spamPressDecision(a, clock())
     if action == "stop" then return reason end
   end
-  return nil, who, other, rawRadius, cooldownRadius
+  return nil, who, other, rawRadius, cooldownRadius, fullRadius
 end
 local function checkSpamStop()
   local a = spam.ability
@@ -1404,10 +1413,23 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
+-- Cache the UI path, not its connection lists. Every click still resolves
+-- and fires the current native callbacks in the original Nexus order.
+local function inputButton()
+  local btn, gui = M.inputButton, M.inputGui
+  if btn and btn.Parent and gui and gui.Parent == player and btn:IsDescendantOf(gui) then return btn end
+  gui = player:FindFirstChildOfClass("PlayerGui")
+  btn = path(gui, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  M.inputButton, M.inputGui = btn, gui
+  local function invalidate() M.inputButton = nil end
+  bind("inputAncestry", btn, btn and btn.AncestryChanged, invalidate)
+  bind("inputName", btn, btn and btn:GetPropertyChangedSignal("Name"), invalidate)
+  return btn
+end
 -- Nexus AP/Smart executeParryRaw. Its cooldown does not apply to the spam sender.
 local nexusClickAt, nexusClickCooldown = -INF, 0.05
 local function fireNexusClick()
-  local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  local btn = inputButton()
   if not btn then return end
   local connectionsFor = env.getconnections or getconnections
   if connectionsFor then
@@ -1458,7 +1480,7 @@ end
 
 -- Spam sends clicks; Auto Spam independently decides when this sender runs.
 local function fireNexusSpamClick()
-  local btn = path(player:FindFirstChildOfClass("PlayerGui"), "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  local btn = inputButton()
   if not btn then return end
   local connectionsFor = env.getconnections or getconnections
   if connectionsFor then
@@ -1508,7 +1530,14 @@ local function bindDeflectCooldown(a)
   end
   hook(a, "SetCooldown", nil, after)
   if type(a.OnClientTick) == "function" then
-    hook(a, "OnClientTick", nil, after)
+    hook(a, "OnClientTick", nil, function(object)
+      if spam.ability ~= object then return end
+      local previous = spam.uiActive
+      observeCooldown()
+      -- Heartbeat already evaluates every frame. Only an actual cooldown
+      -- transition needs an additional immediate evaluation from this hook.
+      if previous ~= spam.uiActive then wake() end
+    end)
   end
   cooldownHooks[a] = true
 end
@@ -1673,7 +1702,7 @@ end
 
 -- spam admission
 local function spamPreflight(a, now, timeout)
-  local exitReason, who, other, rawRadius, cooldownRadius = spamExitReason(a, true)
+  local exitReason, who, other, rawRadius, cooldownRadius, fullRadius = spamExitReason(a, true)
   if exitReason then return "stop", exitReason end
   readClash(now)
   local face = a.Interface or (type(a.GetInterface) == "function" and a:GetInterface())
@@ -1691,7 +1720,6 @@ local function spamPreflight(a, now, timeout)
   local inside, outsideRaw = false, false
   if root and other then
     local delta = root.Position - other.Position
-    local fullRadius = range() + range(who) + H.kill
     D.spamRawRadius = rawRadius
     D.spamDistanceSq, D.spamRadius = delta:Dot(delta), fullRadius
     D.spamTargetReach = CONFIG.clashPlayerDistance
@@ -2160,9 +2188,11 @@ wake = function()
   if not running then
     return
   end
-  -- Keep cancellation responsive even if a click callback yielded mid-evaluation.
-  checkSpamStop()
   if busy then
+    -- During evaluation, keep cancellation responsive to yielding callbacks.
+    -- Otherwise evaluate/autoSpam performs the exit check itself; repeating
+    -- it here used to run the same prediction twice per wake.
+    checkSpamStop()
     pending = true
     return
   end
@@ -2251,7 +2281,6 @@ end
 local function invalidateClash()
   clash.dirty = true
   updateSpamTarget(clock())
-  checkSpamStop()
   wake()
 end
 for _, a in ipairs(Tags:GetTagged(T.Tag)) do
