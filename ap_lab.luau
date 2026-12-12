@@ -1234,20 +1234,33 @@ local function rootVelocity()
   local v = root.AssemblyLinearVelocity
   return vector(v) and v or ZERO
 end
+-- Both normal AP and miss rescue use precisely the same match timing.
+function guard:matchEarly(speed, radius, w, early)
+  local speedRadius = clamp(1 + floor(speed / CONFIG.apSpeedDivisor), 1, 300)
+  local speedLead = max(0, (speedRadius - radius) / max(speed, 1))
+  return min(early, max(0, w * CONFIG.apWindowFactor, speedLead)), speedLead
+end
 function guard:rescueDue(f, now)
-  local s, stamp = f.sample, server()
+  local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.confirmedMiss or not root or f.red ~= true or not s or s.targetId ~= uid
-    or (finite(target) and target ~= uid) or s.locked or (s.possessed and not s.grace)
+  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
+    or (finite(target) and target ~= uid) or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
-    or not fresh(s, now, stamp) or (ballData and ballData:GetAttribute("Frozen") == true) then
-    return false
+    or (ballData and ballData:GetAttribute("Frozen") == true) then
+    return false, nil
   end
-  local lead = ping + max(frame * 2, 0.035) + min(jitter * 2, 0.05)
-  local impact = predict(f, stamp - s.serverTime, root.Position, rootVelocity(), H.kill, min(1, lead + CONFIG.step), H)
-  D.rescueImpactMs = impact and impact * 1000 or nil
-  return impact ~= nil and impact <= lead
+  local age, limit = stamp - s.serverTime, ageLimit("match")
+  if age < -0.02 or age > limit or now - s.receivedAt > limit then return false, nil end
+  local radius, w = range(), window(s.speed, false)
+  local uncertainty = min(frame * 0.5, 0.025) + min(jitter * 2, 0.05)
+  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
+  local lead = ping + early
+  local impact = predict(f, age, root.Position, rootVelocity(), radius, max(0.06, lead + max(frame * 2, 0.035)), H)
+  D.rescueImpactMs, D.rescueLeadMs = impact and impact * 1000 or nil, lead * 1000
+  if not impact then return false, nil end
+  local deadline = predictionAt + impact - lead
+  return deadline <= clock() + 0.000001, deadline
 end
 local function localClash(now)
   readClash(now)
@@ -2137,33 +2150,32 @@ local function evaluate()
       if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
-        if
-          red
-          and f.sample
-          and f.sample.targetId == uid
-          and not f.sample.locked
-          and localCooldown(a, now) > 0
-          and not guard.recovery.rescueAttempted
-          and not guard:blocked(now)
-          and type(fierce) == "table"
+        local rescueAt
+        if guard.recovery.miss and not guard.recovery.rescueAttempted
+          and not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
-          and fierce:IsOwnerAlive()
-          and fierce:IsAvailable(false)
-          and guard:rescueDue(f, now)
-        then
-          guard:bind()
-          guard.recovery.rescueAttempted = true
-          guard.fierceCallThread = coroutine.running()
-          guard.fierceOwnedUntil = clock() + 5 + guard:padding()
-          local ok, e = pcall(fierce.ActivateAndBlock, fierce)
-          guard.fierceCallThread = nil
-          if not ok then
-            guard.active[19], guard.fierceOwnedUntil = nil, nil
-            report(e)
+          and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
+          local due, deadline = guard:rescueDue(f, now)
+          if due then
+            guard:bind()
+            guard.recovery.rescueAttempted = true
+            guard.fierceCallThread = coroutine.running()
+            guard.fierceOwnedUntil = clock() + 5 + guard:padding()
+            local ok, result = pcall(fierce.ActivateAndBlock, fierce)
+            guard.fierceCallThread = nil
+            D.rescueLastAttemptAt, D.rescueLastAccepted = clock(), ok and result ~= false
+            if not ok or result == false then
+              guard.active[19], guard.fierceOwnedUntil = nil, nil
+              if not ok then report(result) end
+            end
+          else
+            rescueAt = deadline
           end
         end
         D.spamming, active = false, f
-        pause(guard.recovery.confirmedMiss and "miss confirmado; aguardando cooldown" or "aguardando recuperacao da defesa", at)
+        pause(guard.recovery.rescueAttempted and "deflexo feroz solicitado"
+          or guard.recovery.confirmedMiss and "miss confirmado; aguardando timing de deflexo"
+          or "aguardando recuperacao da defesa", rescueAt and min(at or INF, rescueAt) or at)
         return
       end
     end
@@ -2215,9 +2227,8 @@ local function evaluate()
   local early = max(0, w - uncertainty)
   if not s.training then
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
-    local speedRadius = clamp(1 + floor(s.speed / CONFIG.apSpeedDivisor), 1, 300)
-    local speedLead = max(0, (speedRadius - radius) / max(s.speed, 1))
-    early = min(early, max(0, w * CONFIG.apWindowFactor, speedLead))
+    local speedLead
+    early, speedLead = guard:matchEarly(s.speed, radius, w, early)
     D.speedLeadMs = speedLead * 1000
     D.roundTripMs, D.earlyMs, D.rallyWeight, D.windowMs = round and round * 1000 or nil, early * 1000, 0, w * 1000
     D.syncTarget, D.snapshotTarget = M.rep.syncData and M.rep.syncData.TargetPlayerID, s.targetId
