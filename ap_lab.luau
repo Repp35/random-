@@ -496,7 +496,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { spamMotorReady = true, version = "8.27.2-LayeredRadiusCheck", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "8.27.3-Radius130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1913,7 +1913,7 @@ local function autoSpam(a, now)
   -- Additional entry condition before all three gates; their checks stay below.
   local entryWho, entryRoot = liveOpponent(entryPartner)
   if not root or not entryRoot then return false end
-  local fullRadius = range() + range(entryWho)
+  local fullRadius = (range() + range(entryWho)) * 1.3
   local entryDelta = root.Position - entryRoot.Position
   D.spamActivationRadius = fullRadius
   if entryDelta:Dot(entryDelta) > fullRadius * fullRadius then
