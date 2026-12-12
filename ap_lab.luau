@@ -32,8 +32,6 @@ local CONFIG = {
   autoUpdateInterval = 5,
   clickCps = 125,
   spamCps = 125,
-  autoSpamEnabled = false,
-  experimentalAPEnabled = true,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -46,12 +44,9 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownGrace = 0.15, -- Stable Auto Spam initial protection.
-  apBurstCooldownGrace = 0, -- No initial protection for experimental AP.
-  spamCooldownFast = 0.05, -- Stable Auto Spam profile.
-  spamCooldownSlow = 0.05 * (250 / 150),
-  apBurstCooldownFast = 0.009, -- Experimental AP profile, max speed.
-  apBurstCooldownSlow = 0.009 * (250 / 150),
+  spamCooldownGrace = 0.15, -- From activation of the current clash spam.
+  spamCooldownFast = 0.05, -- Continuous cooldown outside full radius at maximum ball speed.
+  spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -1410,24 +1405,19 @@ local function spamExitReason(a, now)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
-  -- Experimental AP has no radius immunity for its cooldown gate.
-  local experimental = spam.profile == "experimental-ap"
-  local radiusProtected = not experimental and spam.inFullRadius
+  -- Full radius protects only the cooldown gate; miss and other exits remain independent.
   local clashAge = max(0, now - (spam.clickAt or now))
-  local grace = experimental and CONFIG.apBurstCooldownGrace or CONFIG.spamCooldownGrace
-  local protected = clashAge < grace or radiusProtected
+  local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
   D.spamCooldownProtected = protected
-  D.spamCooldownGraceRemainingMs = max(0, grace - clashAge) * 1000
+  D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
   local hasCooldown, source = M.readSpamCooldown(a, now)
   D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
   local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local fast = experimental and CONFIG.apBurstCooldownFast or CONFIG.spamCooldownFast
-  local slow = experimental and CONFIG.apBurstCooldownSlow or CONFIG.spamCooldownSlow
-  local timeout = slow + (fast - slow) * weight
-  -- Reset only on cooldown clearance or the stable profile's radius protection.
-  spam.cooldownGateAt = hasCooldown and not radiusProtected and (spam.cooldownGateAt or now) or nil
+  local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
+  -- Count only uninterrupted cooldown outside full radius; re-entry resets the timer.
+  spam.cooldownGateAt = hasCooldown and not spam.inFullRadius and (spam.cooldownGateAt or now) or nil
   local elapsed = spam.cooldownGateAt and max(0, now - spam.cooldownGateAt) or 0
   D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = elapsed * 1000, timeout * 1000
   if not protected and hasCooldown and elapsed >= timeout then return "cooldown" end
@@ -1958,8 +1948,8 @@ do
   end
 end
 
--- Shared admission and motor for the two mutually exclusive burst profiles.
-local function runBurst(a, now, profile)
+-- auto spam
+local function autoSpam(a, now)
   if not a then
     resetSpam()
     return false
@@ -2008,7 +1998,6 @@ local function runBurst(a, now, profile)
     end
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
-    spam.profile, D.burstProfile = profile, profile
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
     D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
@@ -2025,7 +2014,7 @@ local function runBurst(a, now, profile)
   end
   D.spamCps, D.requestedCps = CONFIG.spamCps, CONFIG.spamCps
   if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
-  D.spamming, D.status = true, profile == "experimental-ap" and "AP experimental" or "spam de clash local"
+  D.spamming, D.status = true, "spam de clash local"
   return true
 end
 
@@ -2197,11 +2186,7 @@ local function evaluate()
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
-    -- Keep normal single-click AP as the fallback when the shared burst gate is inactive.
-    -- Both profiles use the same motor; only one burst profile may run.
-    if CONFIG.experimentalAPEnabled then
-      if runBurst(a, now, "experimental-ap") then return end
-    elseif CONFIG.autoSpamEnabled and runBurst(a, now, "auto-spam") then
+    if autoSpam(a, now) then
       return
     end
     if f.spent then
