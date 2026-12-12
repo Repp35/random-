@@ -1899,6 +1899,7 @@ do
     local rate = CONFIG.spamCps
     if rate <= 0 then return end
     local interval = 1 / rate
+    local sending = false
     spam.motorEpoch = epoch
     D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
@@ -1912,12 +1913,15 @@ do
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
-      if now < nextAt then return end
-      -- Fixed cadence, one call per cycle; discard overdue slots.
-      nextAt = max(nextAt + interval, now)
+      if sending or now < nextAt then return end
+      -- Each interval begins at the actual call, not a missed schedule slot.
+      -- Never compress the next interval to compensate for lateness.
+      sending = true
+      nextAt = now + interval
       S.spamAttempts = S.spamAttempts + 1
       D.lastSpamAttemptAt = now
       local ok, admitted = pcall(sendMatch, a)
+      sending = false
       if not ok then
         S.transportErrors = S.transportErrors + 1
         report(admitted)
