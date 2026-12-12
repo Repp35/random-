@@ -1351,10 +1351,61 @@ local function nativeInputBudget(a, now)
   return ready, cap
 end
 
--- Same method invoked by native MouseButton1. The scheduler respects the
--- native budget before calling; the sender itself is unchanged.
+-- Keep the original mouse handler intact. Only automated calls may use
+-- a private copy of Deflect with its two input-focus dependencies replaced.
 local function sendMatch(a)
-  a:Deflect()
+  local native = a.Deflect
+  if M.focusDeflectSource ~= native then
+    M.focusDeflectSource, M.focusDeflect = native, nil
+    local ok, result = pcall(function()
+      local clone = env.clonefunction or clonefunction
+      local get = debug.getupvalues
+      local set = debug.setupvalue
+      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
+        error("private function copy unavailable", 0)
+      end
+      local uis = game:GetService("UserInputService")
+      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+      if not chat then error("chat configuration unavailable", 0) end
+      local original = get(native)
+      local uiIndex, chatIndex
+      for i, v in pairs(original) do
+        if type(i) == "number" then
+          if v == uis then uiIndex = i end
+          if v == chat then chatIndex = i end
+        end
+      end
+      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
+      local copy = clone(native)
+      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
+      local uiProxy = { GetFocusedTextBox = function() return nil end }
+      local chatProxy = { IsFocused = false }
+      local changed, why = pcall(function()
+        set(copy, uiIndex, uiProxy)
+        set(copy, chatIndex, chatProxy)
+        local values = get(copy)
+        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
+          error("private copy did not accept focus dependencies", 0)
+        end
+      end)
+      -- Reject runtimes that share the original closure's upvalue slots.
+      local actual = get(native)
+      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
+      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
+      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
+      if shared then error("shared focus dependencies; original restored", 0) end
+      if not changed then error(why, 0) end
+      return copy
+    end)
+    if ok then
+      M.focusDeflect = result
+      D.focusGateMode, D.focusGateError = "private-copy", nil
+    else
+      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
+    end
+  end
+  local invoke = M.focusDeflect or native
+  invoke(a)
 end
 
 -- cooldown tracking
