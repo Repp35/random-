@@ -1442,36 +1442,11 @@ local function checkSpamStop(now, observedActive, observedSource)
   return false
 end
 
--- Observe successful completion of the native local send path, preserving its arguments and returns.
-M.pressObservers = setmetatable({}, { __mode = "k" })
-function M.bindPressObserver(a)
-  if M.pressObservers[a] or type(a.SendPress) ~= "function" then return end
-  local original, own = a.SendPress, rawget(a, "SendPress")
-  local function finish(self, value, ...)
-    if running then
-      if value == 1 and spam.ability == self then
-        S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
-        D.lastSpamLocalRequestAt = clock()
-      elseif value == 0 then
-        S.nativeFakePresses = S.nativeFakePresses + 1
-      end
-    end
-    return ...
-  end
-  local wrapper = function(self, value, ...)
-    return finish(self, value, original(self, value, ...))
-  end
-  hooks[#hooks + 1] = { object = a, method = "SendPress", original = own, wrapper = wrapper }
-  a.SendPress = wrapper
-  M.pressObservers[a] = true
-end
-
 -- The dump routes mouse, keyboard and TouchTap to Deflect().
 -- One call is one click; all game input behavior stays inside that method.
 local function resolveTransport()
   local a = ability()
-  D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
-  if D.transportReady then M.bindPressObserver(a) end
+  D.transportReady = a ~= nil and type(a.Deflect) == "function"
   D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
   return D.transportReady
 end
@@ -1482,10 +1457,11 @@ end
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
   local previous = lastClientClick(a)
+  local hasHistory = type(a.ClickInstances) == "table"
   a:Deflect()
   local current = lastClientClick(a)
   lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, current
-  return current ~= nil and current ~= previous
+  return not hasHistory or (current ~= nil and current ~= previous)
 end
 
 -- cooldown tracking
@@ -1852,17 +1828,17 @@ end
 local function startSpamMotor(a)
   stopSpamMotor()
   if type(a.Deflect) ~= "function" then stopSpam("transport-unavailable"); return end
-  M.bindPressObserver(a)
   local epoch, nextAt = spamEpoch, clock()
   local sending = false
   D.spamNominalCps = CONFIG.spamCps
   D.spamInputMethod, D.spamMode = "native Deflect", "CPS"
   D.lastSpamAttemptAt, D.lastSpamAttemptGapMs, D.lastSpamAdmittedAt = nil, nil, nil
-  D.spamMeasuredCps, D.spamAdmittedCps, D.spamRequestCps, D.spamConfirmedCps = 0, 0, 0, 0
+  D.spamMeasuredCps, D.spamAdmittedCps, D.spamConfirmedCps = 0, 0, 0
+  D.spamRequestCps = nil
   D.spamRateLimited = nil
   local sampleAt = nextAt
   local sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
-  local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+  local sampleConfirmed = S.spamServerParryEvents
   local function tick(extraPhase)
     if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
     if extraPhase and (sending or clock() < nextAt) then return end
@@ -1878,11 +1854,10 @@ local function startSpamMotor(a)
     if elapsed >= 0.5 then
       D.spamMeasuredCps = (S.spamAttempts - sampleAttempts) / elapsed
       D.spamAdmittedCps = (S.spamAdmittedLocal - sampleAdmitted) / elapsed
-      D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
       D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
       sampleAt = now
       sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
-      sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+      sampleConfirmed = S.spamServerParryEvents
     end
     if sending or now < nextAt then return end
     local nativeLimit = workspace:GetAttribute("CPS_LIMIT")
@@ -1890,7 +1865,7 @@ local function startSpamMotor(a)
     local target = max(0, min(CONFIG.spamCps, floor(nativeLimit), 125))
     D.spamNativeCpsLimit, D.spamEffectiveTargetCps = nativeLimit, target
     local clicks = a.ClickInstances
-    if target <= 0 or type(clicks) ~= "table" or #clicks >= floor(nativeLimit) then
+    if target <= 0 or (type(clicks) == "table" and #clicks >= floor(nativeLimit)) then
       D.spamRateLimited = "native-cps"
       nextAt = now
       return
@@ -1911,7 +1886,7 @@ local function startSpamMotor(a)
     if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
     D.lastSpamAttemptAt = now
     S.spamAttempts = S.spamAttempts + 1
-    local ok, err = pcall(a.Deflect, a)
+    local ok, err = pcall(function() a:Deflect() end)
     sending = false
     if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
     if not ok then
@@ -1924,6 +1899,7 @@ local function startSpamMotor(a)
     local lastCall = a.LastDeflectCallAt
     if click ~= nil and click ~= previous then
       S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+      S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
       local admittedAt = finite(lastCall) and max(now, lastCall) or now
       D.lastSpamAdmittedAt = admittedAt
       nextAt = max(slot + interval, admittedAt + minimumGap)
@@ -1943,7 +1919,7 @@ local function autoSpam(a, now)
     resetSpam()
     return false
   end
-  if type(a.SendPress) ~= "function" then return false end
+  if type(a.Deflect) ~= "function" then return false end
   if spam.ability == a then
     if checkSpamStop(now) then return false end
     return true
