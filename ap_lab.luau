@@ -50,8 +50,8 @@ local CONFIG = {
   spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashActivationMaxDistance = 41,
-  clashPlayerDistance = 36,
+  clashActivationMaxDistance = 40,
+  clashPlayerDistance = 35,
 }
 
 -- helpers
@@ -1265,25 +1265,50 @@ end
 local function localClash(now)
   readClash(now)
   local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
-  if not entry or now - entry.at > entry.lifetime
-    or not finite(clash.stamp) or clash.stamp <= (clash.entryFloor or -INF)
-    or now - clash.parryClock < -0.02 or now - clash.parryClock > entry.lifetime + ping
-    or clash.ballTarget ~= clash.target or clash.by == uid or clash.target ~= uid or clash.ballTarget ~= uid
-    or not s or s.targetId ~= uid or s.locked or (s.possessed and not s.grace)
-    or (s.speed <= 0 and not s.grace) or s.serverTime < clash.stamp or not fresh(s, now, stamp) then
+  if
+    not entry
+    or now - entry.at > entry.lifetime
+    or not finite(clash.stamp)
+    or clash.stamp <= (clash.entryFloor or -INF)
+    or now - clash.parryClock < -0.02
+    or now - clash.parryClock > entry.lifetime + ping
+    or clash.ballTarget ~= clash.target
+    or clash.by == uid
+    or clash.target ~= uid
+    or clash.ballTarget ~= uid
+    or not s
+    or s.targetId ~= uid
+    or s.locked
+    or (s.possessed and not s.grace)
+    or (s.speed <= 0 and not s.grace)
+    or s.serverTime < clash.stamp
+    or not fresh(s, now, stamp)
+  then
     return false
   end
   local id = clash.by
-  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then return false end
-  local who, other = liveOpponent(id)
-  if not who then return false end
+  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
+    return false
+  end
+  if id ~= clash.opponentId then
+    clash.opponentId, clash.opponent = id, nil
+  end
+  if not clash.opponent then
+    clash.opponent = opponent(id)
+  end
+  local other = child(clash.opponent and clash.opponent.Character, "HumanoidRootPart")
+  if not other then
+    return false
+  end
   local ownRange = range()
-  local reach, delta = ownRange + range(who) + H.kill + 1, root.Position - other.Position
-  if delta:Dot(delta) > reach * reach then return false end
-  local lead = ping + min(frame, 0.025) + min(jitter, 0.02) + 0.005
+  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
+  if delta:Dot(delta) > reach * reach then
+    return false
+  end
+  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
   local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
   D.spamEntryReach = reach
-  if hit ~= nil and hit <= lead then return true, id, "confirmed-reciprocal-contact" end
+  return hit ~= nil and hit <= lead
 end
 
 -- Read-only cooldown sources from DeflectAbility and CooldownAbility.
@@ -1538,8 +1563,6 @@ stopSpam = function(reason)
   clash:forget()
   bind("spamCooldown", nil)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
-  spam.stopAt = clock()
-  M.spamExchange = nil
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
@@ -1791,7 +1814,7 @@ local function cadenceEntry(a, now, s, stamp, partner)
 end
 local function pressureEntry(a, now)
   local s, stamp = match.sample, server()
-  if not s or not root or s.locked or guard.recovery.confirmedMiss or guard:blocked(now)
+  if not s or not root or s.locked or guard.recovery.miss or guard:blocked(now)
     or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) or not fresh(s, now, stamp) then
     return
   end
@@ -1860,113 +1883,56 @@ local function startSpamMotor(a)
 end
 
 
--- Track a reciprocal target transition independently of the normal AP evaluator.
-function M.observeSpamTarget(now)
-  local target = workspace:GetAttribute("GameBallTarget")
-  local state = M.spamExchange
-  if not state then
-    state = { target = target }
-    M.spamExchange = state
+-- Auto spam: confirmed reciprocal admission only.
+local function autoSpam(a, now)
+  if not a then
+    resetSpam()
+    return false
   end
-  if target ~= state.target then
-    local previous, outgoing = state.target, state.outgoing
-    state.target, state.outgoing, state.incoming = target, nil, nil
-    if previous == uid and finite(target) and target ~= uid and target ~= 0 then
-      state.outgoing = { partner = target, at = now, serverAt = server() }
-    elseif target == uid and outgoing and previous == outgoing.partner
-      and now - outgoing.at <= CONFIG.clashRecent + ping then
-      outgoing.receivedAt = now
-      state.incoming = outgoing
-    end
-  end
-  local exchange = state.outgoing or state.incoming
-  if not exchange then return state end
-  local parryAt = workspace:GetAttribute("LastParryAt")
-  local by, to = workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget")
-  if by == uid and to == exchange.partner and finite(parryAt)
-    and parryAt >= exchange.serverAt - min(0.25, ping + 0.05)
-    and parryAt <= server() + 0.02 then
-    exchange.ownConfirmed, exchange.ownStamp = true, parryAt
-  elseif clash.ownAt and clash.ownAt >= exchange.at - min(0.2, ping + 0.05)
-    and clash.ownAt <= (exchange.receivedAt or now) + 0.03 then
-    exchange.ownConfirmed = true
-  end
-  return state
-end
-
--- A reciprocal live target exchange and a close rendered ball can enter without a matching snapshot.
-function M.fastSpamEntry(now)
-  local state = M.spamExchange
-  local exchange = state and state.incoming
-  if not exchange or not exchange.ownConfirmed or state.target ~= uid
-    or workspace:GetAttribute("GameBallTarget") ~= uid
-    or now - exchange.receivedAt > CONFIG.clashRecent + ping
-    or guard.recovery.miss then return end
-  if spam.blocked and exchange.receivedAt <= (spam.stopAt or now) then return end
-  local partner = exchange.partner
-  local parryAt = workspace:GetAttribute("LastParryAt")
-  local by, to = workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget")
-  if finite(parryAt) and parryAt > (exchange.ownStamp or exchange.serverAt - min(0.25, ping + 0.05))
-    and not (by == partner and to == uid) and not (by == uid and to == partner) then return end
-  local lastHit = clash.lastHit
-  if lastHit and lastHit.at >= exchange.at and lastHit.by ~= uid and lastHit.by ~= partner then return end
-  local who, other = liveOpponent(partner)
-  if not who or not root or not ball or not ball.Parent then return end
-  local delta = root.Position - other.Position
-  if delta:Dot(delta) > CONFIG.clashPlayerDistance ^ 2 then return end
-  local s, stamp = match.sample, server()
-  if s and s.targetId == uid and fresh(s, now, stamp)
-    and (s.locked or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)) then return end
-  local reach = range() + 1
-  local ballDelta = ball.Position - root.Position
-  if ballDelta:Dot(ballDelta) > reach * reach then return end
-  D.spamEntryReach = reach
-  return true, partner, "reciprocal-live-target"
-end
-
--- Live admission first, then the original confirmed reciprocal detector.
-local function autoSpam(a, now, fastOnly)
-  if not a or type(a.SendPress) ~= "function" then return false end
-  if spam.ability then
+  if type(a.SendPress) ~= "function" then return false end
+  if spam.ability == a then
     if checkSpamStop(now) then return false end
     return true
   end
-  M.observeSpamTarget(now)
-  if now < (D.spamRearmAt or 0) or guard.recovery.confirmedMiss or guard:blocked(now) then return false end
-  local ballData = child(workspace, "BallData")
-  if not root or not ball or not ball.Parent or (ballData and ballData:GetAttribute("Frozen") == true) then return false end
   readClash(now)
-  local admitted, partner, reason = M.fastSpamEntry(now)
-  if not admitted then
-    if fastOnly then return false end
-    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then return false end
-    local s, entry, stamp = match.sample, clash.entry, server()
-    local incoming = workspace:GetAttribute("GameBallTarget") == uid
-      and match.red == true and s and s.targetId == uid
-      and fresh(s, now, stamp) and finite(clash.stamp) and s.serverTime >= clash.stamp
-      and s.serverTime > (match.departureFloor or -INF)
-    if not incoming or not entry or not clash.ownAt
-      or now - entry.at > entry.lifetime or now - clash.ownAt > CONFIG.clashTargetAge
-      or clash.by ~= entry.partner or clash.target ~= uid then
-      D.spamGateReason = "await-confirmed-reciprocal-return"
-      return false
-    end
-    admitted, partner, reason = pressureEntry(a, now)
-    if not admitted then admitted, partner, reason = localClash(now) end
-    if not admitted or partner ~= entry.partner then return false end
+  if now < (D.spamRearmAt or 0) then return false end
+  if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+    return false
   end
-  if not finite(partner) then return false end
+  -- All paths require the same confirmed reciprocal return as the stable detector.
+  local s, entry = match.sample, clash.entry
+  local stamp = server()
+  local incoming = workspace:GetAttribute("GameBallTarget") == uid
+    and match.red == true and s and s.targetId == uid
+    and fresh(s, now, stamp)
+    and finite(clash.stamp) and s.serverTime >= clash.stamp
+    and s.serverTime > (match.departureFloor or -INF)
+  if not incoming or not entry or not clash.ownAt
+    or now - entry.at > entry.lifetime
+    or now - clash.ownAt > CONFIG.clashTargetAge
+    or clash.by ~= entry.partner or clash.target ~= uid then
+    D.spamGateReason = "await-confirmed-reciprocal-return"
+    return false
+  end
+  local demand, partner, reason = pressureEntry(a, now)
+  local standard = not demand and localClash(now)
+  if not standard and not demand then return false end
+  if standard then partner = clash.opponentId end
+  if partner ~= entry.partner then return false end
+  D.spamGateReason = nil
   local _, other = liveOpponent(partner)
-  if not other then return false end
+  if not root or not other then return false end
   local delta = root.Position - other.Position
-  if delta:Dot(delta) > CONFIG.clashActivationMaxDistance ^ 2 then return false end
-  M.spamExchange = nil
+  if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then return false end
   resetSpam()
   spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+  budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
   bindDeflectCooldown(a)
   local action, exitReason = spamPreflight(a, now)
   if action == "stop" then stopSpam(exitReason); return false end
-  D.inClash, D.spamming, D.clashDetector = true, true, reason
+  D.inClash, D.spamming = true, true
+  D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
+  if demand then log("spam-pressure", reason) end
   D.spamGate, D.spamGateReason, D.status = "run", nil, "spam de clash local"
   startSpamMotor(a)
   return spam.ability == a
@@ -2045,7 +2011,6 @@ local function evaluate()
   local chosen, zone = choose()
   if chosen ~= mode or zone ~= area then
     mode, area, active, lastEval = chosen, zone, nil, -INF
-    M.spamExchange = nil
     resetSpam()
     cancel()
     log("mode", chosen or "idle")
@@ -2094,7 +2059,6 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if autoSpam(a, now) then active = f; return end
       if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
@@ -2134,6 +2098,7 @@ local function evaluate()
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
+    if autoSpam(a, now) then return end
     if f.spent then
       pause("aguardando resultado da defesa", recoveryAt)
       return
@@ -2216,27 +2181,12 @@ local function evaluate()
   end
 end
 
--- Independent fast admission, even if the normal evaluator is busy.
-function M.tryFastSpam()
-  if mode ~= "match" or not D.matchReady or not root or root.Parent ~= player.Character
-    or not humanoid or humanoid.Health <= 0
-    or workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6) or spam.ability then return end
-  local a = ability()
-  if not a then return end
-  M.spamAdmissionBusy = true
-  local ok, err = pcall(autoSpam, a, clock(), true)
-  M.spamAdmissionBusy = nil
-  if not ok then report(err); if spam.ability then stopSpam("runtime-error") end end
-end
-
 -- maintenance
 wake = function()
   queued = false
   if not running then
     return
   end
-  if M.spamAdmissionBusy then pending = true; return end
-  M.tryFastSpam()
   if busy then
     -- Keep cancellation responsive to yielding callbacks.
     local ok, e = xpcall(checkSpamStop, debug.traceback)
@@ -2248,7 +2198,12 @@ wake = function()
     return
   end
   busy = true
+  -- Drain one pending update immediately without recursive entry or unbounded loops.
   local ok, e = xpcall(evaluate, debug.traceback)
+  if ok and pending and running then
+    pending = false
+    ok, e = xpcall(evaluate, debug.traceback)
+  end
   busy = false
   if not ok then
     if spam.ability then stopSpam("runtime-error") else cancel() end
@@ -2325,7 +2280,6 @@ local function resetMatch()
   guard.seededRoot = nil
   D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock, clash.opponentId, clash.opponent = true, nil, -INF, nil, nil
-  M.spamExchange = nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
   budgets.match.cadenceAt, lastEval = nil, -INF
   cancel()
@@ -2369,10 +2323,8 @@ end))
 for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallTarget" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
-track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(queueWake))
-for _, key in ipairs({ "ClashStartedAt" }) do
-  track(workspace:GetAttributeChangedSignal(key):Connect(queueWake))
-end
+track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(wake))
+track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(wake))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
