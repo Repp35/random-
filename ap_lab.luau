@@ -498,7 +498,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { spamMotorReady = true, version = "8.26.2-Radius3.5", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "8.27.0-NativeParryRequests", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -507,6 +507,7 @@ for _, key in ipairs({
   "calls",
   "spamCalls",
   "spamAttempts",
+  "nativeFakePresses",
   "spamAdmittedLocal",
   "serverParryEvents",
   "spamServerParryEvents",
@@ -1448,9 +1449,16 @@ function M.bindPressObserver(a)
   if M.pressObservers[a] or type(a.SendPress) ~= "function" then return end
   local original, own = a.SendPress, rawget(a, "SendPress")
   local function finish(self, value, ...)
-    if running and value == 1 and M.onNativePress then
-      local ok, err = pcall(M.onNativePress, self)
-      if not ok then report(err) end
+    if running then
+      if value == 1 and spam.ability == self then
+        S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
+        D.lastSpamLocalRequestAt = clock()
+      elseif value == 1 and M.onNativePress then
+        local ok, err = pcall(M.onNativePress, self)
+        if not ok then report(err) end
+      elseif value == 0 then
+        S.nativeFakePresses = S.nativeFakePresses + 1
+      end
     end
     return ...
   end
@@ -1466,7 +1474,7 @@ end
 -- One call is one click; all game input behavior stays inside that method.
 local function resolveTransport()
   local a = ability()
-  D.transportReady = a ~= nil and type(a.Deflect) == "function"
+  D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
   if D.transportReady then M.bindPressObserver(a) end
   D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
   return D.transportReady
@@ -1826,6 +1834,8 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
+-- One native value-1 request per attempt. Native SendPress owns packet encoding,
+-- sequence numbers, timestamps and transport redundancy; the server owns acceptance.
 -- A single yielding worker; no per-frame bursts or accumulated backlog.
 stopSpamMotor = function()
   local thread = M.spamThread
@@ -1835,13 +1845,15 @@ end
 local function startSpamMotor(a)
   stopSpamMotor()
   local epoch = spamEpoch
-  local click = a.Deflect
+  local send = a.SendPress
   local interval = 1 / max(1, CONFIG.spamCps)
   D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMode = "native Deflect", "CPS"
+  D.spamInputMethod, D.spamMode = "native SendPress(1)", "CPS"
   D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
+  D.spamRequestCps, D.spamConfirmedCps = 0, 0
   M.spamThread = task.spawn(function()
     local sampleAt, count = clock(), 0
+    local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
     while running and epoch == spamEpoch and spam.ability == a do
       local checked, stopped = pcall(checkSpamStop)
       if not checked then report(stopped); stopSpam("runtime-error"); return end
@@ -1849,8 +1861,8 @@ local function startSpamMotor(a)
       local now = clock()
       if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
       D.lastSpamAttemptAt = now
-      S.spamAttempts, S.spamCalls, S.calls = S.spamAttempts + 1, S.spamCalls + 1, S.calls + 1
-      local ok, err = pcall(click, a)
+      S.spamAttempts = S.spamAttempts + 1
+      local ok, err = pcall(send, a, 1)
       if not ok then
         S.transportErrors = S.transportErrors + 1
         report(err)
@@ -1862,7 +1874,10 @@ local function startSpamMotor(a)
       local elapsed = clock() - sampleAt
       if elapsed >= 0.5 then
         D.spamMeasuredCps = count / elapsed
+        D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
+        D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
         sampleAt, count = clock(), 0
+        sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
       end
       task.wait(max(0, interval - (clock() - now)))
     end
@@ -1887,7 +1902,7 @@ end
 
 -- Main close-pass gate runs first. History and cadence are independent fallbacks.
 local function autoSpam(a, now)
-  if not a then return false end
+  if not a or type(a.SendPress) ~= "function" then return false end
   if spam.ability then
     if checkSpamStop(now) then return false end
     return true
