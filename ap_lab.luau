@@ -1482,13 +1482,19 @@ function M.clientDeflect(a)
   table.insert(a.ClickInstances, M.newLocalClick())
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
-    M.animation:SendStatus("BlockStatus", 1)
+    -- Presentation errors must not cancel an otherwise admitted input.
+    local animated, animationError = pcall(M.animation.SendStatus, M.animation, "BlockStatus", 1)
+    if not animated then report(animationError) end
     local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
     if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
       radius = a.BaseDistance
     end
-    local predicted = M.ballFeel.TryPredictParry(radius)
-    local speed = M.rep.syncData and M.rep.syncData.Speed
+    local predictionOk, predicted = pcall(M.ballFeel.TryPredictParry, radius)
+    if not predictionOk then
+      report(predicted)
+      predicted = false
+    end
+    local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
     speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16)
     local duration = window(speed, false)
     if predicted then
@@ -1500,13 +1506,16 @@ function M.clientDeflect(a)
       a.PendingPredictUntil = pressAt + duration
       a.PendingPredictRange, a.PendingPressAt = radius, pressAt
     end
-    local feedback = false
-    if not predicted then
-      local distance = a:GetBallDistance() - radius
-      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
-    end
-    local remaining = a.PendingPredictUntil and max(0, a.PendingPredictUntil - clock()) or 0
-    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
+    local feedbackOk, feedbackError = pcall(function()
+      local feedback = false
+      if not predicted then
+        local distance = a:GetBallDistance() - radius
+        feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
+      end
+      local remaining = a.PendingPredictUntil and max(0, a.PendingPredictUntil - clock()) or 0
+      M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
+    end)
+    if not feedbackOk then report(feedbackError) end
   end
   a:SendPress(1)
   return true
