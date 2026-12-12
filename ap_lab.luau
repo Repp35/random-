@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 5,
   clickCps = 125,
-  spamCps = 125,
+  spamCps = 90,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1696,18 +1696,16 @@ do
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
       if now < nextAt then return end
-      local allowed, cap = nativeInputBudget(a, now)
-      local rate = min(CONFIG.spamCps, cap)
-      D.spamEffectiveTargetCps = rate
-      if not allowed or rate <= 0 then
+      local allowed = nativeInputBudget(a, now)
+      D.spamEffectiveTargetCps = CONFIG.spamCps
+      if not allowed then
         -- Wait for the native queue to drain; never stop the clash here.
         nextAt = now + 0.008
         return
       end
-      local interval = max(0.008, 1 / rate)
-      -- Preserve cadence across ordinary frame rounding, but discard overdue
-      -- slots. Never send more than one call per frame or violate the budget.
-      nextAt = max(nextAt + interval, now + 0.008)
+      -- Fixed nominal cadence; skip overdue slots without catch-up bursts.
+      -- Native admission remains intact.
+      nextAt = now + 1 / CONFIG.spamCps
       local ok, e = pcall(sendMatch, a)
       if not ok then
         S.transportErrors = S.transportErrors + 1
