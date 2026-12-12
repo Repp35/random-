@@ -1462,10 +1462,75 @@ local function checkSpamStop(now, observedActive, observedSource)
 end
 
 -- Native BLOCK entry point: same method as the mouse handler in DeflectAbility.
+function M.nativeInputBudget(a, now)
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  limit = finite(limit) and max(0, floor(limit)) or 50
+  local cap = limit > 1 and limit - 1 or limit
+  local clicks = a and a.ClickInstances
+  local count = type(clicks) == "table" and #clicks or nil
+  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
+  if cap <= 0 or count == nil or count >= cap then
+    D.nativeInputWaiting = true
+    return false, cap
+  end
+  local last = a.LastDeflectCallAt
+  local ready = not finite(last) or now - last >= 0.008
+  D.nativeInputWaiting = not ready
+  return ready, cap
+end
+
 function M.nativeBlock(a)
-  if not a or type(a.Deflect) ~= "function" then return false end
-  a:Deflect()
-  return true
+  local native = a.Deflect
+  if M.focusDeflectSource ~= native then
+    M.focusDeflectSource, M.focusDeflect = native, nil
+    local ok, result = pcall(function()
+      local clone = env.clonefunction or clonefunction
+      local get = debug.getupvalues
+      local set = debug.setupvalue
+      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
+        error("private function copy unavailable", 0)
+      end
+      local uis = game:GetService("UserInputService")
+      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+      if not chat then error("chat configuration unavailable", 0) end
+      local original = get(native)
+      local uiIndex, chatIndex
+      for i, v in pairs(original) do
+        if type(i) == "number" then
+          if v == uis then uiIndex = i end
+          if v == chat then chatIndex = i end
+        end
+      end
+      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
+      local copy = clone(native)
+      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
+      local uiProxy = { GetFocusedTextBox = function() return nil end }
+      local chatProxy = { IsFocused = false }
+      local changed, why = pcall(function()
+        set(copy, uiIndex, uiProxy)
+        set(copy, chatIndex, chatProxy)
+        local values = get(copy)
+        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
+          error("private copy did not accept focus dependencies", 0)
+        end
+      end)
+      local actual = get(native)
+      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
+      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
+      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
+      if shared then error("shared focus dependencies; original restored", 0) end
+      if not changed then error(why, 0) end
+      return copy
+    end)
+    if ok then
+      M.focusDeflect = result
+      D.focusGateMode, D.focusGateError = "private-copy", nil
+    else
+      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
+    end
+  end
+  local invoke = M.focusDeflect or native
+  invoke(a)
 end
 local function lastClientClick(a)
   local q = a and a.ClickInstances
@@ -1832,35 +1897,53 @@ end
 
 function M.startSpamSender(a)
   M.stopSpamSender()
-  local epoch, nextAt, sending = spamEpoch, clock(), false
-  local function tick()
-    if sending or not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+  local epoch, nextAt = spamEpoch, clock()
+  D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
+  D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
+  D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
+  D.spamNominalCps = CONFIG.spamCps
+  M.spamHeartbeat = track(Run.Heartbeat:Connect(function()
+    if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
     local now = clock()
+    local checked, stopped = pcall(checkSpamStop)
+    if not checked then
+      report(stopped)
+      if spam.ability == a then stopSpam("runtime-error") end
+      return
+    end
+    if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
     if now < nextAt then return end
-    if checkSpamStop(now) then return end
-    local limit = workspace:GetAttribute("CPS_LIMIT")
-    if not finite(limit) then limit = 50 end
-    local rate = min(CONFIG.spamCps, limit, 125)
-    if rate <= 0 then return end
-    if type(a.ClickInstances) == "table" and #a.ClickInstances >= limit then return end
-    if finite(a.LastDeflectCallAt) and now - a.LastDeflectCallAt < 0.008 then return end
-    nextAt = now + 1 / rate
-    sending = true
-    local previous = lastClientClick(a)
+    local allowed, cap = M.nativeInputBudget(a, now)
+    local rate = min(CONFIG.spamCps, cap)
+    D.spamEffectiveTargetCps = rate
+    if not allowed or rate <= 0 then
+      S.spamBudgetWaitFrames = (S.spamBudgetWaitFrames or 0) + 1
+      nextAt = now
+      return
+    end
+    local interval = max(0.008, 1 / rate)
+    nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
+    if D.lastSpamAttemptAt then
+      local gapMs = (now - D.lastSpamAttemptAt) * 1000
+      D.lastSpamAttemptGapMs = gapMs
+      D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
+    end
+    D.lastSpamAttemptAt = now
     S.spamAttempts = S.spamAttempts + 1
-    local ok, err = pcall(M.nativeBlock, a)
-    sending = false
-    if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
-    if not ok then report(err); stopSpam("runtime-error"); return end
+    local previous = lastClientClick(a)
+    local ok, e = pcall(M.nativeBlock, a)
     local current = lastClientClick(a)
-    if current ~= nil and current ~= previous then
+    if ok and current ~= nil and current ~= previous then
       S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+      D.lastSpamAdmittedAt = clock()
       S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
     end
-  end
-  M.spamHeartbeat = track(Run.Heartbeat:Connect(tick))
-  M.spamPhase = track(Run.PreSimulation:Connect(tick))
-  tick()
+    if not ok then
+      S.transportErrors = S.transportErrors + 1
+      report(e)
+      stopSpam("runtime-error")
+    end
+  end))
 end
 -- Auto spam: confirmed reciprocal admission only.
 local function autoSpam(a, now)
@@ -1943,21 +2026,27 @@ local function dispatch(f, a)
     cancel()
     return
   end
-  if f ~= match or observeMatch() ~= true or not a then return end
-  local now = clock()
-  local shot = guard:reserve(now, server())
-  local previous = lastClientClick(a)
-  local hasHistory = type(a.ClickInstances) == "table"
-  local ok, result = pcall(M.nativeBlock, a)
-  local current = lastClientClick(a)
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, current
-  if not ok or not result or (hasHistory and (current == nil or current == previous)) then
-    release(f, shot)
-    if not ok then report(result) end
-    schedule(clock() + max(frame, 0.008))
+  if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
     return
   end
+  local now = clock()
+  local allowed = M.nativeInputBudget(a, now)
+  if not allowed then
+    D.status = "aguardando orcamento nativo de defesa"
+    schedule(now + max(0.008, frame))
+    return
+  end
+  local shot = guard:reserve(now, server())
+  local ok, result = pcall(M.nativeBlock, a)
+  if not ok then
+    release(f, shot)
+    S.transportErrors = S.transportErrors + 1
+    report(result)
+    return
+  end
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
   S.calls, D.status = S.calls + 1, "defesa solicitada"
+  log("press", mode)
   cancel()
   queueWake()
 end
