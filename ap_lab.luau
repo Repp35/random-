@@ -45,6 +45,8 @@ local CONFIG = {
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
   spamCooldownGrace = 0.15, -- From activation of the current clash spam.
+  spamCooldownFast = 0.15, -- Continuous cooldown at maximum ball speed.
+  spamCooldownSlow = 0.25, -- Continuous cooldown at base ball speed.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -1337,7 +1339,15 @@ local function spamExitReason(a, now)
   D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
   local remaining = localCooldown(a, now)
   local hasCooldown = remaining > 0 or (not finite(a.Cooldown) and spam.uiActive == true)
-  if not protected and hasCooldown then return "cooldown" end
+  local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
+  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
+  local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
+  local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
+  -- Continuous cooldown duration is independent of clash age and radius.
+  spam.cooldownGateAt = hasCooldown and (spam.cooldownGateAt or now) or nil
+  local elapsed = spam.cooldownGateAt and max(0, now - spam.cooldownGateAt) or 0
+  D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = elapsed * 1000, timeout * 1000
+  if not protected and hasCooldown and elapsed >= timeout then return "cooldown" end
   -- A confirmed outbound ball far beyond the clash is no longer a close rally,
   -- even when the two characters remain near each other.
   if finite(target) and target ~= uid and D.spamBallDistanceSq > (fullRadius * 2)^2 then
@@ -1456,8 +1466,8 @@ end
 local function cooldownChanged()
   if running and spam.ability then
     observeCooldown()
-    -- Positive cooldown is an immediate exit after the initial grace period.
-    -- Do not wait for the deferred evaluator or the next scheduled click.
+    -- Observe cooldown transitions immediately; the exit requires sustained
+    -- cooldown and expiry of the initial clash grace.
     local ok, stopped = pcall(checkSpamStop)
     if not ok then
       report(stopped)
@@ -1502,6 +1512,7 @@ local function resetSpam()
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
   D.spamCooldownGraceRemainingMs, D.spamCooldownProtected = nil, nil
+  D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = nil, nil
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
@@ -1519,6 +1530,7 @@ stopSpam = function(reason)
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
+  spam.cooldownGateAt = nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
