@@ -1772,17 +1772,19 @@ do
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
       if now < nextAt then return end
-      local allowed = nativeInputBudget(a, now)
-      D.spamEffectiveTargetCps = CONFIG.spamCps
-      if not allowed then
+      local allowed, cap = nativeInputBudget(a, now)
+      local rate = min(CONFIG.spamCps, cap)
+      D.spamEffectiveTargetCps = rate
+      if not allowed or rate <= 0 then
         S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
-        -- Wait for the native queue to drain; never stop the clash here.
-        nextAt = now + 0.008
+        -- Discard missed slots, rather than spending the budget in a burst.
+        nextAt = now
         return
       end
-      -- Fixed nominal cadence; skip overdue slots without catch-up bursts.
-      -- Native admission remains intact.
-      nextAt = now + 1 / CONFIG.spamCps
+      local interval = max(0.008, 1 / rate)
+      -- Keep the cadence phase through frame rounding, with no catch-up loop.
+      -- Bound correction to half a slot and preserve the native minimum gap.
+      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
       if D.lastSpamAttemptAt then
         local gapMs = (now - D.lastSpamAttemptAt) * 1000
         D.lastSpamAttemptGapMs = gapMs
