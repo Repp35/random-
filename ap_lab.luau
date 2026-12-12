@@ -36,6 +36,8 @@ local CONFIG = {
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
   trainGap = 0.03,
+  trainInstantRedFraction = 0.8, -- 480 at native max speed 600.
+  trainPredictPadding = 1, -- Native training client prediction allowance.
   matchAge = 0.5,
   trainAge = 0.6,
   step = 1 / 128,
@@ -373,7 +375,14 @@ local function predict(f, age, own, velocity, radius, horizon, h)
   age, horizon = clamp(age, 0, 1), clamp(horizon, 0, 1)
   local radiusSq = radius * radius
   if s.training then
-    local p = s.position + s.velocity * age - own
+    -- The training renderer clamps extrapolation to the target on contact.
+    -- Check the elapsed segment too, rather than losing a fast crossing.
+    local elapsed = min(age, 0.25)
+    local previous = s.position - (own - velocity * elapsed)
+    local p = s.position + s.velocity * elapsed - own
+    if s.targetId ~= 0 and contact(previous, p, radiusSq) ~= nil then
+      return 0
+    end
     local hit = contact(p, p + (s.velocity - velocity) * horizon, radiusSq)
     return hit and hit * horizon
   end
@@ -2233,7 +2242,25 @@ local function evaluate()
   local radius, w = s.training and T.DeflectDistance or range(), window(s.speed, s.training)
   local uncertainty = (s.training and min(frame, 0.05) or min(frame * 0.5, 0.025)) + min(jitter * 2, 0.05)
   local early = max(0, w - uncertainty)
-  if not s.training then
+  if s.training then
+    local cap = finite(T.MaxSpeed) and max(1, T.MaxSpeed) or 600
+    local base = finite(T.BaseSpeed) and T.BaseSpeed or 16
+    local threshold = cap * CONFIG.trainInstantRedFraction
+    local weight = clamp((s.speed - base) / max(1, threshold - base), 0, 1)
+    radius = radius + CONFIG.trainPredictPadding * weight
+    -- Use progressively more of the native defense window as speed increases.
+    -- Do not extend the actual server window or change the native radius.
+    early = max(0, w - uncertainty * (1 - 0.85 * weight))
+    D.trainingRadius, D.trainingWindowMs = radius, w * 1000
+    D.trainingEarlyMs, D.trainingInstantRedSpeed = early * 1000, threshold
+    D.trainingEffectiveReach = radius + s.speed * (ping + early)
+    D.trainingInstantRed = s.speed >= threshold and s.targetId == uid
+    if D.trainingInstantRed then
+      D.status = "treino: defesa imediata no vermelho"
+      dispatch(f, a)
+      return
+    end
+  else
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
     local speedLead
     early, speedLead = guard:matchEarly(s.speed, radius, w, early)
