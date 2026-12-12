@@ -1332,8 +1332,27 @@ local function lastClientClick(a)
   return type(q) == "table" and q[#q] or nil
 end
 
--- Same method invoked by native MouseButton1. No remote, input emulation,
--- CPS checks, cooldown checks, or acceptance checks in this sender.
+-- Read the native input budget without changing any native validation/state.
+-- Keep one slot free when possible for manual input and scheduling jitter.
+local function nativeInputBudget(a, now)
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  limit = finite(limit) and max(0, floor(limit)) or 50
+  local cap = limit > 1 and limit - 1 or limit
+  local clicks = a and a.ClickInstances
+  local count = type(clicks) == "table" and #clicks or nil
+  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
+  if cap <= 0 or count == nil or count >= cap then
+    D.nativeInputWaiting = true
+    return false, cap
+  end
+  local last = a.LastDeflectCallAt
+  local ready = not finite(last) or now - last >= 0.008
+  D.nativeInputWaiting = not ready
+  return ready, cap
+end
+
+-- Same method invoked by native MouseButton1. The scheduler respects the
+-- native budget before calling; the sender itself is unchanged.
 local function sendMatch(a)
   a:Deflect()
 end
@@ -1670,7 +1689,6 @@ do
   startSpamMotor = function(a)
     stopSpamMotor()
     local epoch, nextAt = spamEpoch, clock()
-    local interval = 1 / CONFIG.spamCps
     spam.motorEpoch = epoch
     D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
     D.spamNominalCps = CONFIG.spamCps
@@ -1678,9 +1696,18 @@ do
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
       if now < nextAt then return end
-      -- At most one attempt per frame. Drop missed slots rather than bursting.
-      -- Anchor the next slot to the actual call, not the old deadline.
-      nextAt = now + interval
+      local allowed, cap = nativeInputBudget(a, now)
+      local rate = min(CONFIG.spamCps, cap)
+      D.spamEffectiveTargetCps = rate
+      if not allowed or rate <= 0 then
+        -- Wait for the native queue to drain; never stop the clash here.
+        nextAt = now + 0.008
+        return
+      end
+      local interval = max(0.008, 1 / rate)
+      -- Preserve cadence across ordinary frame rounding, but discard overdue
+      -- slots. Never send more than one call per frame or violate the budget.
+      nextAt = max(nextAt + interval, now + 0.008)
       local ok, e = pcall(sendMatch, a)
       if not ok then
         S.transportErrors = S.transportErrors + 1
@@ -1763,6 +1790,12 @@ local function dispatch(f, a)
     at = max(ready(b, now, limit, gap), lockout, trainPending)
   else
     if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
+      return
+    end
+    local allowed = nativeInputBudget(a, now)
+    if not allowed then
+      D.status = "aguardando orcamento nativo de defesa"
+      schedule(now + max(0.008, frame))
       return
     end
     at = now
