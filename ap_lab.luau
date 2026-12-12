@@ -1443,8 +1443,34 @@ local function checkSpamStop(now, observedActive, observedSource)
   return false
 end
 
+-- Keep the native rate limit in both input paths. During a clash, exceeding
+-- it must discard the input rather than run the native fake-deflect branch.
+function M.clientClickLimitReached(a)
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  if type(limit) ~= "number" then limit = 50 end
+  return limit <= #a.ClickInstances
+end
+
+M.clientPenaltyHooks = setmetatable({}, { __mode = "k" })
+function M.bindClientPenaltyGuard(a)
+  if M.clientPenaltyHooks[a] then return end
+  local original, own = a.Deflect, rawget(a, "Deflect")
+  local wrapper = function(self, ...)
+    if running and type(self.ClickInstances) == "table"
+      and M.clientClickLimitReached(self)
+      and (spam.ability == self or (M.game and self.Owner == player and M.game:IsInClash(player))) then
+      D.nativeClashPenaltyPrevented = (D.nativeClashPenaltyPrevented or 0) + 1
+      return nil
+    end
+    return original(self, ...)
+  end
+  hooks[#hooks + 1] = { object = a, method = "Deflect", original = own, wrapper = wrapper }
+  a.Deflect = wrapper
+  M.clientPenaltyHooks[a] = true
+end
+
 -- Automated input retains the normal prediction/animation/network path.
--- Manual input and server validation are not modified.
+-- Server validation and native inputs outside the clash remain unchanged.
 local function resolveTransport()
   local a = ability()
   local ready = a ~= nil and type(a.SendPress) == "function"
@@ -1455,6 +1481,7 @@ local function resolveTransport()
   D.transportReady = ready and true or false
   D.matchTransport, D.requestedCps = "Deflect client limited", CONFIG.clickCps
   D.localClickLimitRemoved = false
+  if D.transportReady then M.bindClientPenaltyGuard(a) end
   return D.transportReady
 end
 
@@ -1480,9 +1507,7 @@ function M.clientDeflect(a)
   if now - (a.LastDeflectCallAt or -INF) < 0.008 then return false end
   a.LastDeflectCallAt = now
   if not a:IsOwnerAlive() then return false end
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  if type(limit) ~= "number" then limit = 50 end
-  if limit <= #a.ClickInstances then return false end
+  if M.clientClickLimitReached(a) then return false end
   table.insert(a.ClickInstances, M.newLocalClick())
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
