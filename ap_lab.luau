@@ -1613,6 +1613,8 @@ local function bindDeflectCooldown(a)
       if previous ~= spam.uiActive then
         M.checkObservedCooldown(now, observedActive, observedSource)
       end
+      -- Native tick has finished updating and expiring click instances.
+      if spam.ability == object and M.spamTick then M.spamTick(true) end
     end)
   end
   cooldownHooks[a] = true
@@ -1927,6 +1929,7 @@ local startSpamMotor
 do
   local motor, phaseMotor
   stopSpamMotor = function()
+    M.spamTick = nil
     if motor then
       connections[motor] = nil
       motor:Disconnect()
@@ -1989,12 +1992,15 @@ do
       end
       if count >= budget or count >= limit then
         D.spamLimitWaits = D.spamLimitWaits + 1
+        -- Discard accumulated timing debt while the native history is full.
+        nextAt = now
         return
       end
-      -- Recover up to half a slot of scheduling delay without a burst.
-      -- Keep the native 8 ms minimum and never replay missed slots.
+      -- Carry cadence phase through scheduler rounding, but never replay a
+      -- missed slot or violate the native minimum gap.
+      local slot = nextAt
       sending = true
-      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
+      nextAt = max(slot + interval, now + 0.008)
       S.spamAttempts = S.spamAttempts + 1
       D.lastSpamAttemptAt = now
       local ok, admitted = pcall(sendMatch, a)
@@ -2006,9 +2012,15 @@ do
       elseif spamEpoch == epoch and spam.ability == a then
         if admitted == true then
           S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-          D.lastSpamAdmittedAt = clock()
+          local admittedAt = a.LastDeflectCallAt
+          if not finite(admittedAt) or admittedAt < now then admittedAt = now end
+          D.lastSpamAdmittedAt = admittedAt
+          nextAt = max(slot + interval, admittedAt + 0.008)
         else
           D.spamRejectedCalls = D.spamRejectedCalls + 1
+          -- A rejected call does not consume an average-rate slot.
+          local lastCall = a.LastDeflectCallAt
+          nextAt = max(clock(), finite(lastCall) and lastCall + 0.008 or now + 0.008)
         end
       end
     end
@@ -2016,6 +2028,8 @@ do
     -- Share the exact same clock and in-flight guard across both phases.
     -- Missed slots are discarded, never replayed in a burst.
     phaseMotor = track(Run.PreSimulation:Connect(function() tick(true) end))
+    -- Use the same scheduler after the native history tick as well.
+    M.spamTick = tick
     -- First eligible press runs in the activation callback itself.
     tick(false)
   end
