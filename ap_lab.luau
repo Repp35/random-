@@ -397,31 +397,42 @@ local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stat
   local q, count, index = cache.work, floor(age / CONFIG.step), 0
   local movingHistory = apMotion ~= nil and velocity.Magnitude > 0.01
   local reusable = not movingHistory and cache.sample == s and cache.root == own and cache.helpers == h and cache.count <= count
-  if reusable then
-    copyMotion(q, cache.state)
-    index = cache.count
+  local sameHistory = cache.historySample == s and cache.historyRoot == own
+    and cache.historyHelpers == h and cache.historyAge == age
+    and cache.historyVelocity == (movingHistory and velocity or ZERO)
+  if sameHistory then
+    copyMotion(q, cache.historyState)
   else
-    q.p, q.d, q.speed, q.accel, q.cap =
-      s.position, s.predictDirection or (s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD), s.speed, s.accel, max(s.maxSpeed, s.speed)
-    q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
-    q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
-  end
-  while index < count do
-    local goal = own
-    if movingHistory then
-      goal = own - velocity * max(0, age - (index + 1) * CONFIG.step)
+    if reusable then
+      copyMotion(q, cache.state)
+      index = cache.count
+    else
+      q.p, q.d, q.speed, q.accel, q.cap =
+        s.position, s.predictDirection or (s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD), s.speed, s.accel, max(s.maxSpeed, s.speed)
+      q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
+      q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
     end
-    step(q, CONFIG.step, goal, h)
-    index = index + 1
-  end
-  -- Motion-dependent reconstruction cannot share the stationary history cache.
-  if not movingHistory and (not reusable or cache.count ~= count) then
-    copyMotion(cache.state, q)
-    cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
-  end
-  local remainder = age - count * CONFIG.step
-  if remainder > 0.0001 then
-    step(q, remainder, own, h)
+    while index < count do
+      local goal = own
+      if movingHistory then
+        goal = own - velocity * max(0, age - (index + 1) * CONFIG.step)
+      end
+      step(q, CONFIG.step, goal, h)
+      index = index + 1
+    end
+    -- Motion-dependent reconstruction cannot share the stationary history cache.
+    if not movingHistory and (not reusable or cache.count ~= count) then
+      copyMotion(cache.state, q)
+      cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
+    end
+    local remainder = age - count * CONFIG.step
+    if remainder > 0.0001 then
+      step(q, remainder, own, h)
+    end
+    cache.historyState = cache.historyState or {}
+    copyMotion(cache.historyState, q)
+    cache.historySample, cache.historyRoot, cache.historyHelpers, cache.historyAge = s, own, h, age
+    cache.historyVelocity = movingHistory and velocity or ZERO
   end
   local delta = q.p - own
   if delta:Dot(delta) <= radiusSq then
@@ -1802,12 +1813,9 @@ local function observeCooldown(now)
 end
 function M.checkObservedCooldown(now, observedActive, observedSource)
   if running and spam.ability then
-    -- Reuse the observation made in this synchronous callback.
-    local ok, stopped = pcall(checkSpamStop, now, observedActive, observedSource)
-    if not ok then
-      report(stopped)
-      if spam.ability then stopSpam("runtime-error") end
-    end
+    -- Cooldown is diagnostic, not an independent stop condition. The existing
+    -- preflight and motor still evaluate the complete gate before each click.
+    D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
     queueWake()
   end
 end
@@ -2035,7 +2043,7 @@ for _, name in ipairs({ "BallSyncData", "BallSnapshot" }) do
     if not ok then
       report(s)
     elseif acceptMatch(s, name) then
-      wake()
+      queueWake()
     end
   end
 end
@@ -2576,7 +2584,13 @@ local function evaluate()
     -- the same elapsed ball trajectory. Only their future player paths differ.
     -- A movement prediction may delay a click, never advance it.
     local stationary = predict(f, age, own, velocity, radius, horizon, H, apMotion, true)
-    local moving = stationary ~= nil and predict(f, age, own, velocity, radius, horizon, H, apMotion) or nil
+    local moving
+    if stationary == 0 or (apMotion == ZERO and velocity.Y == 0) then
+      -- Both trajectories already touch, or their future player paths coincide.
+      moving = stationary
+    elseif stationary ~= nil then
+      moving = predict(f, age, own, velocity, radius, horizon, H, apMotion)
+    end
     D.apStationaryImpactMs = stationary and stationary * 1000 or nil
     D.apMovingImpactMs = moving and moving * 1000 or nil
     impact = stationary ~= nil and moving ~= nil and max(stationary, moving) or nil
@@ -2619,6 +2633,7 @@ wake = function()
     return
   end
   busy = true
+  local started = clock()
   -- Drain one pending update immediately without recursive entry or unbounded loops.
   local ok, e = xpcall(evaluate, debug.traceback)
   if ok and pending and running then
@@ -2626,6 +2641,9 @@ wake = function()
     ok, e = xpcall(evaluate, debug.traceback)
   end
   busy = false
+  local elapsed = (clock() - started) * 1000
+  D.lastEvaluationMs = elapsed
+  D.maxEvaluationMs = max(D.maxEvaluationMs or 0, elapsed)
   if not ok then
     if spam.ability then stopSpam("runtime-error") else cancel() end
     report(e)
@@ -2720,7 +2738,7 @@ local function invalidateClash()
       if spam.ability then stopSpam("runtime-error") end
     end
   end
-  wake()
+  queueWake()
 end
 for _, a in ipairs(Tags:GetTagged(T.Tag)) do
   areas[a] = {}
@@ -2777,13 +2795,15 @@ track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
   end
   invalidateClash()
 end))
-track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(wake))
-track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(wake))
+track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(queueWake))
+track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(queueWake))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   track(player:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
 track(Run.Heartbeat:Connect(function(dt)
   -- wake() checks the exit gate before evaluation, including when busy.
+  D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
+  if dt >= 0.05 then S.frameStalls = (S.frameStalls or 0) + 1 end
   frame = frame * 0.8 + clamp(dt, 0.001, 0.1) * 0.2
   if clock() - lastPing >= 0.1 then
     local ok, e = pcall(maintenance)
@@ -2939,6 +2959,10 @@ do
     while running do
       task.wait(CONFIG.autoUpdateInterval)
       if not running or env.AutoParryLabStop ~= stop then return end
+      if workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+        D.updateStatus = "deferred-match"
+        continue
+      end
       D.lastUpdateCheck = clock()
       local candidateRevision
       local ok, chunk, revision, date, source = pcall(function()
@@ -2950,9 +2974,15 @@ do
         if sha == D.currentRevision or (type(rejected) == "table" and rejected.revision == sha) then
           return nil, sha
         end
+        if workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+          return nil, nil
+        end
         local text = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab.luau", true)
         assert(type(text) == "string" and #text > 0, "Versao vazia")
         if text == loadedSource then return nil, sha end
+        if workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+          return nil, nil
+        end
         candidateRevision = sha
         assert(type(loadstring) == "function", "loadstring indisponivel")
         local compiled, compileError = loadstring(text)
@@ -2960,6 +2990,14 @@ do
         return compiled, sha, feedText:match("<updated>(.-)</updated>"), text
       end)
       if not running or env.AutoParryLabStop ~= stop then return end
+      if workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+        D.updateStatus = "deferred-match"
+        continue
+      end
+      if ok and not chunk and revision == nil then
+        D.updateStatus = "deferred-match"
+        continue
+      end
       if not ok then
         if candidateRevision then
           env.AutoParryLabFailedUpdate = { revision = candidateRevision, error = tostring(chunk) }
