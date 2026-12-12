@@ -46,6 +46,7 @@ local CONFIG = {
   maxRadius = 16,
   rallyAge = 2,
   apWindowFactor = 0.4,
+  apWindowFactorMax = 0.85, -- Match AP only; bounded by native window minus uncertainty.
   apSpeedDivisor = 9.5,
   spamCooldownGrace = 0.15, -- From activation of the current clash spam.
   spamCooldownFast = 0.05, -- Continuous cooldown outside full radius at maximum ball speed.
@@ -1250,10 +1251,29 @@ local function rootVelocity()
   return vector(v) and v or ZERO
 end
 -- Both normal AP and miss rescue use precisely the same match timing.
-function guard:matchEarly(speed, radius, w, early)
+function guard:matchEarly(speed, radius, w, early, factor)
   local speedRadius = clamp(1 + floor(speed / CONFIG.apSpeedDivisor), 1, 300)
   local speedLead = max(0, (speedRadius - radius) / max(speed, 1))
-  return min(early, max(0, w * CONFIG.apWindowFactor, speedLead)), speedLead
+  return min(early, max(0, w * (factor or CONFIG.apWindowFactor), speedLead)), speedLead
+end
+
+-- Choose once per incoming flight so reevaluations do not shift its deadline randomly.
+function guard:flightWindowFactor(f)
+  if f.apFactorEpoch ~= f.epoch then
+    local low, high = CONFIG.apWindowFactor, CONFIG.apWindowFactorMax
+    local middle = (low + high) * 0.5
+    local previous = self.lastAPWindowFactor
+    local from, to = low, low + (high - low) * 0.3
+    if previous == nil then
+      from, to = low, high
+    elseif previous < middle then
+      from, to = high - (high - low) * 0.3, high
+    end
+    f.apWindowFactor = from + (to - from) * math.random()
+    f.apFactorEpoch = f.epoch
+    self.lastAPWindowFactor = f.apWindowFactor
+  end
+  return f.apWindowFactor
 end
 -- Fierce requires server-corroborated recovery, not a local timeout alone.
 function guard:rescueEvidence(a, now)
@@ -2372,7 +2392,9 @@ local function evaluate()
   else
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
     local speedLead
-    early, speedLead = guard:matchEarly(s.speed, radius, w, early)
+    local factor = guard:flightWindowFactor(f)
+    early, speedLead = guard:matchEarly(s.speed, radius, w, early, factor)
+    D.apWindowFactor, D.apWindowFactorEpoch = factor, f.epoch
     D.speedLeadMs = speedLead * 1000
     D.roundTripMs, D.earlyMs, D.rallyWeight, D.windowMs = round and round * 1000 or nil, early * 1000, 0, w * 1000
     D.syncTarget, D.snapshotTarget = M.rep.syncData and M.rep.syncData.TargetPlayerID, s.targetId
