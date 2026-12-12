@@ -1,54 +1,37 @@
 -- [[ auto parry lab ]]
 
--- Strict reload: destroy the current instance before fetching or starting another.
+-- auto loader: resolve main to an immutable commit before running the script
 local loadedMarker, loadedCommitDate, loadedRevision, loadedSource = ...
-local function launchLatest(env)
-  local token = {}
-  env.AutoParryLabLaunchToken = token
-  local previous = env.AutoParryLabStop
-  if type(previous) == "function" then
-    previous()
-    assert(env.AutoParryLabStop == nil, "Instancia anterior nao encerrou")
-  end
-  env.AutoParryLabFailedUpdate = nil
-  local http = game:GetService("HttpService")
-  local api = "https://api.github.com/repos/Repp35/random-/commits/main"
-  local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
-  local commit = http:JSONDecode(response)
-  local revision = commit.sha
-  assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
-  local source = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau", true)
-  assert(type(source) == "string" and #source > 0, "Versao vazia")
-  assert(type(loadstring) == "function", "loadstring indisponivel neste ambiente")
-  local chunk, compileError = loadstring(source)
-  assert(type(chunk) == "function", compileError or "Falha ao compilar")
-  if env.AutoParryLabLaunchToken ~= token then return end
-  local date = commit.commit and commit.commit.committer and commit.commit.committer.date
-  local ok, result = pcall(chunk, "AutoParryLabLoader:v2", date, revision, source)
-  if env.AutoParryLabLaunchToken ~= token then return end
-  if not ok or type(result) ~= "function" or env.AutoParryLabStop ~= result then
-    local cleanup = env.AutoParryLabStop
-    if type(cleanup) == "function" then pcall(cleanup) end
-    error(ok and "A nova versao nao iniciou" or tostring(result), 0)
-  end
-  return result
-end
 do
-  if loadedMarker ~= "AutoParryLabLoader:v2" and loadedMarker ~= "__AP_TEST__" then
-    local env = _G
-    if type(getgenv) == "function" then
-      local ok, value = pcall(getgenv)
-      if ok and type(value) == "table" then env = value end
+  local marker = "AutoParryLabLoader:v2"
+  if loadedMarker ~= marker and loadedMarker ~= "__AP_TEST__" then
+    local ok, chunk, commitDate, revision, source = pcall(function()
+      local http = game:GetService("HttpService")
+      local api = "https://api.github.com/repos/Repp35/random-/commits/main"
+      local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
+      local commit = http:JSONDecode(response)
+      local revision = commit.sha
+      assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
+      local url = "https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau"
+      local source = game:HttpGet(url, true)
+      assert(type(loadstring) == "function", "loadstring indisponivel neste ambiente")
+      local compiled, err = loadstring(source)
+      assert(type(compiled) == "function", err or "Falha ao compilar")
+      local date = commit.commit and commit.commit.committer and commit.commit.committer.date
+      return compiled, type(date) == "string" and date or nil, revision, source
+    end)
+    if ok then
+      return chunk(marker, commitDate, revision, source)
     end
-    return launchLatest(env)
+    warn("[Auto Parry] Loader indisponivel; usando versao local: " .. tostring(chunk))
   end
 end
 
 -- configuration
 local CONFIG = {
-  autoUpdateInterval = 5,
+  autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 125,
+  spamCps = 150,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -62,9 +45,9 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownGrace = 0.15, -- Initial clash cooldown protection.
-  spamCooldownFast = 0.03, -- Continuous cooldown outside full radius at maximum ball speed.
-  spamCooldownSlow = 0.03 * (250 / 150), -- Preserve the original speed scaling.
+  spamCooldownGrace = 0.15, -- From activation of the current clash spam.
+  spamCooldownFast = 0.035, -- Continuous cooldown outside full radius at maximum ball speed.
+  spamCooldownSlow = 0.035 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -275,7 +258,7 @@ local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
   end
   return "stop", "unsafe-new-window"
 end
-local function recover(f, g, a, now, window, padding, spamActive)
+local function recover(f, g, a, now, window, padding)
   if g.ability ~= a then
     table.clear(g)
     g.ability = a
@@ -291,7 +274,7 @@ local function recover(f, g, a, now, window, padding, spamActive)
     end
     g.deadline = max(g.deadline, pending + padding, predicted)
   end
-  local missed = not spamActive and cd > 0 and now >= (g.deadline or INF) and not g.miss
+  local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
   if missed then
     g.miss = true
   end
@@ -512,8 +495,8 @@ do
 end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
-local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { spamMotorReady = true, transportReady = false, version = "8.27.3-Radius130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
+local D = { spamMotorReady = true, version = "8.27.3-Radius130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -678,6 +661,7 @@ stop = function()
     pcall(task.cancel, M.updateThread)
   end
   M.updateThread = nil
+  if stopSpamMotor then stopSpamMotor() end
   cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
@@ -701,13 +685,7 @@ stop = function()
   if env.AutoParryLabStats == statsFunction then
     env.AutoParryLabStats = nil
   end
-  if env.AutoParryLabDiagnostics == D then env.AutoParryLabDiagnostics = nil end
-  local playerGui = player:FindFirstChildOfClass("PlayerGui")
-  local notice = playerGui and playerGui:FindFirstChild("AutoParryLabStartupNotice")
-  if notice then notice:Destroy() end
 end
--- Register cleanup before initialization that may fail.
-env.AutoParryLabStop = stop
 
 -- limits
 local function budget() return { q = {}, head = 1, tail = 0, last = -INF } end
@@ -1461,80 +1439,47 @@ local function checkSpamStop(now, observedActive, observedSource)
   return false
 end
 
--- Native BLOCK entry point: same method as the mouse handler in DeflectAbility.
-function M.nativeInputBudget(a, now)
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  limit = finite(limit) and max(0, floor(limit)) or 50
-  local cap = limit > 1 and limit - 1 or limit
-  local clicks = a and a.ClickInstances
-  local count = type(clicks) == "table" and #clicks or nil
-  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
-  if cap <= 0 or count == nil or count >= cap then
-    D.nativeInputWaiting = true
-    return false, cap
+-- Observe successful completion of the native local send path, preserving its arguments and returns.
+M.pressObservers = setmetatable({}, { __mode = "k" })
+function M.bindPressObserver(a)
+  if M.pressObservers[a] or type(a.SendPress) ~= "function" then return end
+  local original, own = a.SendPress, rawget(a, "SendPress")
+  local function finish(self, value, ...)
+    if running then
+      if value == 1 and spam.ability == self then
+        S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
+        D.lastSpamLocalRequestAt = clock()
+      elseif value == 0 then
+        S.nativeFakePresses = S.nativeFakePresses + 1
+      end
+    end
+    return ...
   end
-  local last = a.LastDeflectCallAt
-  local ready = not finite(last) or now - last >= 0.008
-  D.nativeInputWaiting = not ready
-  return ready, cap
+  local wrapper = function(self, value, ...)
+    return finish(self, value, original(self, value, ...))
+  end
+  hooks[#hooks + 1] = { object = a, method = "SendPress", original = own, wrapper = wrapper }
+  a.SendPress = wrapper
+  M.pressObservers[a] = true
 end
 
-function M.nativeBlock(a)
-  local native = a.Deflect
-  if M.focusDeflectSource ~= native then
-    M.focusDeflectSource, M.focusDeflect = native, nil
-    local ok, result = pcall(function()
-      local clone = env.clonefunction or clonefunction
-      local get = debug.getupvalues
-      local set = debug.setupvalue
-      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
-        error("private function copy unavailable", 0)
-      end
-      local uis = game:GetService("UserInputService")
-      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
-      if not chat then error("chat configuration unavailable", 0) end
-      local original = get(native)
-      local uiIndex, chatIndex
-      for i, v in pairs(original) do
-        if type(i) == "number" then
-          if v == uis then uiIndex = i end
-          if v == chat then chatIndex = i end
-        end
-      end
-      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
-      local copy = clone(native)
-      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
-      local uiProxy = { GetFocusedTextBox = function() return nil end }
-      local chatProxy = { IsFocused = false }
-      local changed, why = pcall(function()
-        set(copy, uiIndex, uiProxy)
-        set(copy, chatIndex, chatProxy)
-        local values = get(copy)
-        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
-          error("private copy did not accept focus dependencies", 0)
-        end
-      end)
-      local actual = get(native)
-      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
-      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
-      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
-      if shared then error("shared focus dependencies; original restored", 0) end
-      if not changed then error(why, 0) end
-      return copy
-    end)
-    if ok then
-      M.focusDeflect = result
-      D.focusGateMode, D.focusGateError = "private-copy", nil
-    else
-      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
-    end
-  end
-  local invoke = M.focusDeflect or native
-  invoke(a)
+-- The dump routes mouse, keyboard and TouchTap to Deflect().
+-- One call is one click; all game input behavior stays inside that method.
+local function resolveTransport()
+  local a = ability()
+  D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
+  if D.transportReady then M.bindPressObserver(a) end
+  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
+  return D.transportReady
 end
 local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
+end
+local function sendMatch(a)
+  if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
+  a:Deflect()
+  return true
 end
 
 -- cooldown tracking
@@ -1595,9 +1540,9 @@ end
 
 -- spam state
 local function resetSpam()
-  if M.stopSpamSender then M.stopSpamSender() end
   cancel()
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
@@ -1611,8 +1556,8 @@ local function resetSpam()
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
-  if M.stopSpamSender then M.stopSpamSender() end
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   if spam.ability then D.spamRearmAt = clock() + 0.1 end
   local at = spam.cooldownAt
   clash:forget()
@@ -1887,71 +1832,64 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
-function M.stopSpamSender()
-  for _, key in ipairs({ "spamHeartbeat", "spamPhase" }) do
-    local c = M[key]
-    M[key] = nil
-    if c then connections[c] = nil; c:Disconnect() end
-  end
+-- One native value-1 request per attempt. Native SendPress owns packet encoding,
+-- sequence numbers, timestamps and transport redundancy; the server owns acceptance.
+-- A single yielding worker; no per-frame bursts or accumulated backlog.
+stopSpamMotor = function()
+  local thread = M.spamThread
+  M.spamThread = nil
+  if thread and thread ~= coroutine.running() then pcall(task.cancel, thread) end
+end
+local function startSpamMotor(a)
+  stopSpamMotor()
+  local epoch = spamEpoch
+  local send = a.SendPress
+  local interval = 1 / max(1, CONFIG.spamCps)
+  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
+  D.spamInputMethod, D.spamMode = "native SendPress(1)", "CPS"
+  D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
+  D.spamRequestCps, D.spamConfirmedCps = 0, 0
+  M.spamThread = task.spawn(function()
+    local sampleAt, count = clock(), 0
+    local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+    while running and epoch == spamEpoch and spam.ability == a do
+      local checked, stopped = pcall(checkSpamStop)
+      if not checked then report(stopped); stopSpam("runtime-error"); return end
+      if stopped then return end
+      local now = clock()
+      if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
+      D.lastSpamAttemptAt = now
+      S.spamAttempts = S.spamAttempts + 1
+      local ok, err = pcall(send, a, 1)
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(err)
+        stopSpam("runtime-error")
+        return
+      end
+      if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+      count = count + 1
+      local elapsed = clock() - sampleAt
+      if elapsed >= 0.5 then
+        D.spamMeasuredCps = count / elapsed
+        D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
+        D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
+        sampleAt, count = clock(), 0
+        sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+      end
+      task.wait(max(0, interval - (clock() - now)))
+    end
+  end)
 end
 
-function M.startSpamSender(a)
-  M.stopSpamSender()
-  local epoch, nextAt = spamEpoch, clock()
-  D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
-  D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
-  D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
-  D.spamNominalCps = CONFIG.spamCps
-  M.spamHeartbeat = track(Run.Heartbeat:Connect(function()
-    if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-    local now = clock()
-    local checked, stopped = pcall(checkSpamStop)
-    if not checked then
-      report(stopped)
-      if spam.ability == a then stopSpam("runtime-error") end
-      return
-    end
-    if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-    if now < nextAt then return end
-    local allowed, cap = M.nativeInputBudget(a, now)
-    local rate = min(CONFIG.spamCps, cap)
-    D.spamEffectiveTargetCps = rate
-    if not allowed or rate <= 0 then
-      S.spamBudgetWaitFrames = (S.spamBudgetWaitFrames or 0) + 1
-      nextAt = now
-      return
-    end
-    local interval = max(0.008, 1 / rate)
-    nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
-    if D.lastSpamAttemptAt then
-      local gapMs = (now - D.lastSpamAttemptAt) * 1000
-      D.lastSpamAttemptGapMs = gapMs
-      D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
-    end
-    D.lastSpamAttemptAt = now
-    S.spamAttempts = S.spamAttempts + 1
-    local previous = lastClientClick(a)
-    local ok, e = pcall(M.nativeBlock, a)
-    local current = lastClientClick(a)
-    if ok and current ~= nil and current ~= previous then
-      S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-      D.lastSpamAdmittedAt = clock()
-      S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
-    end
-    if not ok then
-      S.transportErrors = S.transportErrors + 1
-      report(e)
-      stopSpam("runtime-error")
-    end
-  end))
-end
+
 -- Auto spam: confirmed reciprocal admission only.
 local function autoSpam(a, now)
   if not a then
     resetSpam()
     return false
   end
-  if type(a.Deflect) ~= "function" then return false end
+  if type(a.SendPress) ~= "function" then return false end
   if spam.ability == a then
     if checkSpamStop(now) then return false end
     return true
@@ -1996,59 +1934,68 @@ local function autoSpam(a, now)
   D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
   if demand then log("spam-pressure", reason) end
   D.spamGate, D.spamGateReason, D.status = "run", nil, "spam de clash local"
-  M.startSpamSender(a)
+  startSpamMotor(a)
   return spam.ability == a
 end
 
 
 -- dispatch
 local function dispatch(f, a)
-  if f.spent or f.red ~= true or not running then return end
-  if mode == "training" then
-    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return end
-    local now = clock()
-    local b = budgets.training
-    local at = max(now, b.last + CONFIG.trainGap, lockout, trainPending)
-    if at > now then schedule(at); return end
-    local shot = reserve(f, now, server())
-    local ok, result = pcall(tap.Fire, tap)
-    D.trainingTransport = "TouchTap"
-    if not ok then
-      release(f, shot)
-      S.transportErrors = S.transportErrors + 1
-      report(result)
+  if f.spent or f.red ~= true or not running then
+    return
+  end
+  local now, training = clock(), mode == "training"
+  local b = budgets[mode]
+  local at
+  if training then
+    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
       return
     end
-    trainPending = now + T.MissCooldown
-    record(b, now, false)
-    S.calls, D.status = S.calls + 1, "defesa solicitada"
-    log("press", mode)
-    cancel()
+    at = max(now, b.last + CONFIG.trainGap, lockout, trainPending)
+  else
+    if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
+      return
+    end
+    at = now
+  end
+  if at > now then
+    schedule(at)
     return
   end
-  if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
-    return
+  local shot = training and reserve(f, now, server()) or guard:reserve(now, server())
+  local ok, result
+  if training then
+    ok, result = pcall(tap.Fire, tap)
+    D.trainingTransport = "TouchTap"
+    if ok then
+      trainPending = now + T.MissCooldown
+    end
+  else
+    ok, result = pcall(sendMatch, a)
   end
-  local now = clock()
-  local allowed = M.nativeInputBudget(a, now)
-  if not allowed then
-    D.status = "aguardando orcamento nativo de defesa"
-    schedule(now + max(0.008, frame))
-    return
-  end
-  local shot = guard:reserve(now, server())
-  local ok, result = pcall(M.nativeBlock, a)
   if not ok then
     release(f, shot)
     S.transportErrors = S.transportErrors + 1
     report(result)
     return
   end
-  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
+  if not training and result == false then
+    release(f, shot)
+    D.status = "defesa nao admitida"
+    return
+  end
+  if training then
+    record(b, now, false)
+  else
+    -- Telemetry is observational; native acceptance is not a sender gate.
+    lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
+  end
   S.calls, D.status = S.calls + 1, "defesa solicitada"
   log("press", mode)
   cancel()
-  queueWake()
+  if not training then
+    queueWake()
+  end
 end
 
 -- evaluation
@@ -2103,7 +2050,7 @@ local function evaluate()
     end
     local recoveryAt
     if a then
-      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding(), spam.ability == a)
+      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
       recoveryAt, D.missLockout = at, blocked
       if missed then
         log("recovery-timeout", "janela local encerrada; sem confirmacao de miss do servidor")
@@ -2290,6 +2237,7 @@ local function maintenance()
   if now - lastMaintenance >= 0.2 then
     lastMaintenance = now
     bindTraining()
+    resolveTransport()
     requestModules()
     if D.matchReady then
       bindReaders()
@@ -2311,8 +2259,8 @@ statsFunction = function(includeTrace)
   out.phase, out.spent = active and active.epoch, active and active.spent or false
   out.snapshotTarget, out.target = active and active.sample and active.sample.targetId, active and active.red and uid or nil
   out.matchSources, out.matchAcceptedSources, out.ballColor = table.clone(sources), table.clone(accepted), D.matchColor
-  out.transportReady = mode == "match" and ability() ~= nil or mode == "training" and tap ~= nil and tap.Parent ~= nil and tap:IsA("BindableEvent") or false
-  out.fastTransportReady, out.requestedCps = out.transportReady, CONFIG.clickCps
+  out.transportReady = mode == "match" and D.transportReady and ability() ~= nil or mode == "training" and remote(block) or false
+  out.fastTransportReady, out.requestedCps = D.transportReady == true, CONFIG.clickCps
   out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
     out.trace = {}
@@ -2456,6 +2404,7 @@ end
 env.AutoParryLabDiagnostics, env.AutoParryLabStop, env.AutoParryLabStats = D, stop, statsFunction
 D.ready, D.phase, lastParry = true, "running", workspace:GetAttribute("LastParryAt")
 bindTraining()
+resolveTransport()
 requestModules()
 do
   local stamp = "horario indisponivel"
@@ -2520,38 +2469,77 @@ task.spawn(function()
   end)
 end)
 
--- Check for a changed revision every five seconds. A confirmed change always
--- goes through the same stop-first, fresh-start loader. Never restore old code.
+-- Check the public commit feed instead of spending the REST API quota every
+-- five seconds. A changed revision is fetched by immutable SHA and compiled
+-- before the running instance is replaced.
 do
   D.currentRevision, D.autoUpdateInterval = loadedRevision, CONFIG.autoUpdateInterval
   D.updateStatus = "waiting"
   local http = game:GetService("HttpService")
+  local function updateError(detail)
+    detail = tostring(detail)
+    if detail ~= D.lastUpdateError then warn("[Auto Parry] Atualizacao: " .. detail) end
+    D.lastUpdateError, D.updateStatus = detail, "retry"
+  end
   M.updateThread = task.spawn(function()
     while running do
       task.wait(CONFIG.autoUpdateInterval)
       if not running or env.AutoParryLabStop ~= stop then return end
       D.lastUpdateCheck = clock()
-      local ok, revision = pcall(function()
+      local candidateRevision
+      local ok, chunk, revision, date, source = pcall(function()
         local feedUrl = "https://github.com/Repp35/random-/commits/main.atom?_=" .. http:GenerateGUID(false)
         local feedText = game:HttpGet(feedUrl, true)
         local sha = feedText:match("Grit::Commit/(%x+)") or feedText:match("/commit/(%x+)")
         assert(type(sha) == "string" and #sha == 40, "Feed de commits indisponivel")
-        return sha
+        local rejected = env.AutoParryLabFailedUpdate
+        if sha == D.currentRevision or (type(rejected) == "table" and rejected.revision == sha) then
+          return nil, sha
+        end
+        local text = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab.luau", true)
+        assert(type(text) == "string" and #text > 0, "Versao vazia")
+        if text == loadedSource then return nil, sha end
+        candidateRevision = sha
+        assert(type(loadstring) == "function", "loadstring indisponivel")
+        local compiled, compileError = loadstring(text)
+        assert(type(compiled) == "function", compileError or "Falha ao compilar atualizacao")
+        return compiled, sha, feedText:match("<updated>(.-)</updated>"), text
       end)
       if not running or env.AutoParryLabStop ~= stop then return end
       if not ok then
-        local detail = tostring(revision)
-        if detail ~= D.lastUpdateError then warn("[Auto Parry] Atualizacao: " .. detail) end
-        D.lastUpdateError, D.updateStatus = detail, "retry"
-      elseif revision == D.currentRevision then
-        D.updateStatus, D.lastUpdateError = "current", nil
+        if candidateRevision then
+          env.AutoParryLabFailedUpdate = { revision = candidateRevision, error = tostring(chunk) }
+        end
+        updateError(chunk)
+      elseif not chunk then
+        local rejected = env.AutoParryLabFailedUpdate
+        if type(rejected) == "table" and rejected.revision == revision then
+          D.updateStatus = "rejected"
+        else
+          D.currentRevision, D.updateStatus, D.lastUpdateError = revision, "current", nil
+        end
       else
         D.updateStatus = "applying"
-        local applied, failure = pcall(launchLatest, env)
-        if not applied then
-          warn("[Auto Parry] Atualizacao interrompida: " .. tostring(failure))
+        local applied, result = pcall(chunk, "AutoParryLabLoader:v2", date, revision, source)
+        if applied and env.AutoParryLabStop ~= stop and type(env.AutoParryLabStop) == "function" then
+          env.AutoParryLabFailedUpdate = nil
+          return
         end
-        return
+        local detail = applied and "A nova versao nao iniciou" or tostring(result)
+        env.AutoParryLabFailedUpdate = { revision = revision, error = detail }
+        updateError(detail)
+        if not running then
+          if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
+          if type(loadedSource) == "string" then
+            local restored, restoreError = pcall(function()
+              local previous, compileError = loadstring(loadedSource)
+              assert(type(previous) == "function", compileError)
+              return previous("AutoParryLabLoader:v2", loadedCommitDate, loadedRevision, loadedSource)
+            end)
+            if not restored then updateError("Falha ao recuperar versao anterior: " .. tostring(restoreError)) end
+          end
+          return
+        end
       end
     end
   end)
