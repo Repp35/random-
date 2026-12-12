@@ -1042,6 +1042,8 @@ local function matchMiss()
       lastParryEventAgeMs = D.lastServerParryEventAt and (clock() - D.lastServerParryEventAt) * 1000,
       lastAttemptGapMs = D.lastSpamAttemptGapMs,
       maxAttemptGapMs = D.maxSpamAttemptGapMs,
+      measuredCps = D.spamMeasuredCps, heartbeatHz = D.spamMeasuredHz,
+      clashWindowMs = D.spamClashWindowMs,
       nativeClickCount = D.nativeClickCount, clientCpsLimit = D.clientCpsLimit,
       frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
       clashHits = workspace:GetAttribute("ClashHits"),
@@ -1458,12 +1460,13 @@ local function lastClientClick(a)
 end
 
 -- Preserve the native tick's click-history interface.
+M.localClickMethods = {
+  Update = function(self, dt) self.Time = self.Time - dt end,
+  IsExpired = function(self) return self.Time <= 0 end,
+}
+M.localClickMeta = { __index = M.localClickMethods }
 function M.newLocalClick()
-  return {
-    Time = 1,
-    Update = function(self, dt) self.Time = self.Time - dt end,
-    IsExpired = function(self) return self.Time <= 0 end,
-  }
+  return setmetatable({ Time = 1 }, M.localClickMeta)
 end
 
 local function sendMatch(a)
@@ -1873,6 +1876,8 @@ do
   startSpamMotor = function(a)
     stopSpamMotor()
     local epoch, nextAt = spamEpoch, clock()
+    local sampleAt, sampleSent, sampleFrames = nextAt, 0, 0
+    D.spamMeasuredCps, D.spamMeasuredHz, D.spamClashWindowMs = nil, nil, nil
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
     D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
     spam.motorEpoch = epoch
@@ -1889,14 +1894,27 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
+      sampleFrames = sampleFrames + 1
+      local sampleElapsed = now - sampleAt
+      if sampleElapsed >= 0.5 then
+        D.spamMeasuredCps = sampleSent / sampleElapsed
+        D.spamMeasuredHz = sampleFrames / sampleElapsed
+        local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
+        if finite(speed) then
+          local valid, w = pcall(window, speed, false)
+          D.spamClashWindowMs = valid and w * 1000 or nil
+        end
+        sampleAt, sampleSent, sampleFrames = now, 0, 0
+      end
       if now < nextAt then return end
       local rate = CONFIG.spamCps
       D.spamEffectiveTargetCps = rate
       D.clientCpsLimit, D.nativeClickCount = workspace:GetAttribute("CPS_LIMIT"), #a.ClickInstances
       if rate <= 0 then return end
       local interval = 1 / rate
-      -- No catch-up bursts: one attempt per Heartbeat as in the stable motor.
-      nextAt = max(nextAt + interval, now + interval * 0.5)
+      -- Keep the cadence phase without accumulating a backlog.
+      -- Never send more than one attempt per Heartbeat.
+      nextAt = max(nextAt + interval, now)
       if D.lastSpamAttemptAt then
         local gapMs = (now - D.lastSpamAttemptAt) * 1000
         D.lastSpamAttemptGapMs = gapMs
@@ -1906,6 +1924,7 @@ do
       S.spamAttempts = S.spamAttempts + 1
       local previous = lastClientClick(a)
       local ok, e = pcall(sendMatch, a)
+      if ok and e == true then sampleSent = sampleSent + 1 end
       local current = lastClientClick(a)
       if ok and current ~= nil and current ~= previous then
         S.spamAdmittedLocal = S.spamAdmittedLocal + 1
