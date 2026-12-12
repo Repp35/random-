@@ -45,9 +45,8 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownGrace = 0.15, -- From activation of the current clash spam.
-  spamCooldownFast = 0.035, -- Continuous cooldown outside full radius at maximum ball speed.
-  spamCooldownSlow = 0.035 * (250 / 150), -- Preserve the original speed scaling.
+  spamCooldownFast = 0.03, -- Continuous cooldown outside full radius at maximum ball speed.
+  spamCooldownSlow = 0.03 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -258,7 +257,7 @@ local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
   end
   return "stop", "unsafe-new-window"
 end
-local function recover(f, g, a, now, window, padding)
+local function recover(f, g, a, now, window, padding, spamActive)
   if g.ability ~= a then
     table.clear(g)
     g.ability = a
@@ -274,7 +273,7 @@ local function recover(f, g, a, now, window, padding)
     end
     g.deadline = max(g.deadline, pending + padding, predicted)
   end
-  local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
+  local missed = not spamActive and cd > 0 and now >= (g.deadline or INF) and not g.miss
   if missed then
     g.miss = true
   end
@@ -1243,7 +1242,7 @@ function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
+  if not self.recovery.confirmedMiss or not root or f.red ~= true or not s or s.targetId ~= uid
     or (finite(target) and target ~= uid) or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or (ballData and ballData:GetAttribute("Frozen") == true) then
@@ -1407,10 +1406,9 @@ local function spamExitReason(a, now, observedActive, observedSource)
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
   -- Full radius protects only the cooldown gate; miss and other exits remain independent.
-  local clashAge = max(0, now - (spam.clickAt or now))
-  local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
+  local protected = spam.inFullRadius
   D.spamCooldownProtected = protected
-  D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
+  D.spamCooldownGraceRemainingMs = 0
   local hasCooldown, source = observedActive, observedSource
   if source == nil then hasCooldown, source = M.readSpamCooldown(a, now) end
   D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
@@ -2098,7 +2096,7 @@ local function evaluate()
     end
     local recoveryAt
     if a then
-      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
+      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding(), spam.ability == a)
       recoveryAt, D.missLockout = at, blocked
       if missed then
         log("recovery-timeout", "janela local encerrada; sem confirmacao de miss do servidor")
@@ -2111,7 +2109,8 @@ local function evaluate()
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         local rescueAt
-        if guard.recovery.miss and not guard.recovery.rescueAttempted
+        if guard.recovery.confirmedMiss and not guard.recovery.rescueAttempted
+          and localCooldown(a, now) > 0
           and not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
