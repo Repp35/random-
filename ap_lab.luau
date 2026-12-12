@@ -1239,12 +1239,21 @@ function guard:matchEarly(speed, radius, w, early)
   local speedLead = max(0, (speedRadius - radius) / max(speed, 1))
   return min(early, max(0, w * CONFIG.apWindowFactor, speedLead)), speedLead
 end
+-- Fierce requires server-corroborated recovery, not a local timeout alone.
+function guard:rescueEvidence(a, now)
+  local g, lock = self.recovery, self.fierceServerLock
+  return a ~= nil and g.ability == a and g.miss == true
+    and finite(g.started) and finite(g.deadline) and now >= g.deadline
+    and lock ~= nil and lock.ability == a and lock.at >= g.started - 0.02
+    and lock.untilAt > now and localCooldown(a, now) > 0
+    and a:IsOwnerAlive() and a:IsAvailable(true) == false
+end
 function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
-    or (finite(target) and target ~= uid) or s.locked
+  if not self:rescueEvidence(ability(), now) or not root or f.red ~= true or not s or s.targetId ~= uid
+    or target ~= uid or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or (ballData and ballData:GetAttribute("Frozen") == true) then
     return false, nil
@@ -1589,6 +1598,16 @@ end
 -- ability events
 local function abilityEvent(id, event, remaining)
   if id == 1 then
+    -- Independent evidence for Fierce; never changes the normal AP or spam cooldown.
+    if event == 5.93848805167512e76 and finite(remaining) then
+      local observedAt, a = clock(), ability()
+      guard.fierceServerLock = remaining > 0 and a
+        and { ability = a, at = observedAt, untilAt = observedAt + remaining } or nil
+      if not spam.ability then queueWake() end
+    elseif event == 6.60750295352893e76 then
+      guard.fierceServerLock = nil
+      if not spam.ability then queueWake() end
+    end
     if spam.ability then
       local now = clock()
       if event == 5.93848805167512e76 and finite(remaining) then
@@ -1652,6 +1671,7 @@ local function parryConfirm()
     S.confirmations = S.confirmations + 1
   end
   table.clear(guard.recovery)
+  guard.fierceServerLock = nil
   -- A confirmed parry resets the server cooldown in OnParried.
   spam.cooldownAt, spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil, nil
   wake()
@@ -2063,12 +2083,12 @@ local function evaluate()
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         local rescueAt
-        if guard.recovery.miss and not guard.recovery.rescueAttempted
+        if guard:rescueEvidence(a, now) and not guard.recovery.rescueAttempted
           and not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
           local due, deadline = guard:rescueDue(f, now)
-          if due then
+          if due and guard:rescueEvidence(a, clock()) then
             guard:bind()
             guard.recovery.rescueAttempted = true
             guard.fierceCallThread = coroutine.running()
@@ -2223,6 +2243,7 @@ local function observeParry()
     end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
     table.clear(guard.recovery)
+    guard.fierceServerLock = nil
   end
 end
 local function maintenance()
@@ -2275,6 +2296,7 @@ end
 local function resetMatch()
   resetSpam()
   table.clear(guard.recovery)
+  guard.fierceServerLock = nil
   table.clear(guard.active)
   guard.fierceCallThread, guard.fierceOwnedUntil = nil, nil
   guard.seededRoot = nil
