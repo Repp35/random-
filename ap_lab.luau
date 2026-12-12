@@ -32,8 +32,6 @@ local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 150,
-  clashEntryMargin = 3.5,
-  clashReactionReach = 0,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -52,8 +50,8 @@ local CONFIG = {
   spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashActivationMaxDistance = 43.5,
-  clashPlayerDistance = 38.5,
+  clashActivationMaxDistance = 40,
+  clashPlayerDistance = 35,
 }
 
 -- helpers
@@ -498,7 +496,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { spamMotorReady = true, version = "8.27.0-NativeParryRequests", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "8.27.1-FullRadiusEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1299,18 +1297,14 @@ local function localClash(now)
   if s and (s.locked or (s.possessed and not s.grace)) then return end
   local who, other = liveOpponent(id)
   if not who then return end
-  local speed = s and s.speed or M.rep.syncData and M.rep.syncData.Speed or 0
-  speed = finite(speed) and max(0, speed) or 0
-  local reach = min(CONFIG.clashActivationMaxDistance, range() + range(who) + H.kill
-    + CONFIG.clashEntryMargin + min(CONFIG.clashReactionReach, speed * (ping + min(frame * 2, 0.06))))
+  local reach = range() + range(who)
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
   local position = ball and ball.Parent and ball.Position
   if not position and fresh(s, now, stamp) then position = s.position end
   if not position then return end
   local ballDelta = position - root.Position
-  local ballReach = reach + min(CONFIG.clashReactionReach, speed * ping)
-  if ballDelta:Dot(ballDelta) > ballReach * ballReach then return end
+  if ballDelta:Dot(ballDelta) > reach * reach then return end
   D.spamEntryReach = reach
   return true, id, "incoming-close"
 end
@@ -1921,10 +1915,16 @@ local function autoSpam(a, now)
   if not admitted then admitted, partner, reason = historyEntry(a, now) end
   if not admitted then admitted, partner, reason = pressureEntry(a, now) end
   if not admitted or not finite(partner) then return false end
-  local _, other = liveOpponent(partner)
+  local who, other = liveOpponent(partner)
   if not root or not other then return false end
+  -- Shared by every gate: the two effective parry radii must touch.
+  local fullRadius = range() + range(who)
   local delta = root.Position - other.Position
-  if delta:Dot(delta) > CONFIG.clashActivationMaxDistance ^ 2 then return false end
+  D.spamEntryReach, D.spamActivationRadius = fullRadius, fullRadius
+  if delta:Dot(delta) > fullRadius * fullRadius then
+    D.spamGateReason = "outside-full-radius"
+    return false
+  end
   resetSpam()
   spam.ability, spam.partnerId, spam.clickAt = a, partner, now
   bindDeflectCooldown(a)
