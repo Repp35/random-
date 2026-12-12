@@ -1832,9 +1832,8 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- One native value-1 request per attempt. Native SendPress owns packet encoding,
--- sequence numbers, timestamps and transport redundancy; the server owns acceptance.
--- A single yielding worker; no per-frame bursts or accumulated backlog.
+-- Use the same Deflect method as native player input.
+-- No accumulated backlog or synthetic clicks; respect native admission limits.
 stopSpamMotor = function()
   local thread = M.spamThread
   M.spamThread = nil
@@ -1842,39 +1841,60 @@ stopSpamMotor = function()
 end
 local function startSpamMotor(a)
   stopSpamMotor()
+  if type(a.Deflect) ~= "function" then stopSpam("transport-unavailable"); return end
+  M.bindPressObserver(a)
   local epoch = spamEpoch
-  local send = a.SendPress
-  local interval = 1 / max(1, CONFIG.spamCps)
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMode = "native SendPress(1)", "CPS"
-  D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
-  D.spamRequestCps, D.spamConfirmedCps = 0, 0
+  D.spamNominalCps = CONFIG.spamCps
+  D.spamInputMethod, D.spamMode = "native Deflect", "CPS"
+  D.lastSpamAttemptAt, D.lastSpamAttemptGapMs, D.lastSpamAdmittedAt = nil, nil, nil
+  D.spamMeasuredCps, D.spamAdmittedCps, D.spamRequestCps, D.spamConfirmedCps = 0, 0, 0, 0
+  D.spamRateLimited = nil
   M.spamThread = task.spawn(function()
-    local sampleAt, count = clock(), 0
+    local sampleAt = clock()
+    local sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
     local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
     while running and epoch == spamEpoch and spam.ability == a do
       local checked, stopped = pcall(checkSpamStop)
       if not checked then report(stopped); stopSpam("runtime-error"); return end
       if stopped then return end
       local now = clock()
-      if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
-      D.lastSpamAttemptAt = now
-      S.spamAttempts = S.spamAttempts + 1
-      local ok, err = pcall(send, a, 1)
-      if not ok then
-        S.transportErrors = S.transportErrors + 1
-        report(err)
-        stopSpam("runtime-error")
-        return
+      local nativeLimit = workspace:GetAttribute("CPS_LIMIT")
+      if not finite(nativeLimit) then nativeLimit = 50 end
+      local target = max(0, min(CONFIG.spamCps, nativeLimit, 125))
+      local interval = target > 0 and max(0.008, 1 / target) or 0.008
+      D.spamNativeCpsLimit, D.spamEffectiveTargetCps = nativeLimit, target
+      local clicks = a.ClickInstances
+      local last = a.LastDeflectCallAt
+      local gapReady = not finite(last) or now - last >= 0.008
+      local budgetReady = target > 0 and (type(clicks) ~= "table" or #clicks < nativeLimit)
+      D.spamRateLimited = not budgetReady and "native-cps" or not gapReady and "native-interval" or nil
+      if budgetReady and gapReady then
+        local previous = lastClientClick(a)
+        if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
+        D.lastSpamAttemptAt = now
+        S.spamAttempts = S.spamAttempts + 1
+        local ok, err = pcall(a.Deflect, a)
+        if not ok then
+          S.transportErrors = S.transportErrors + 1
+          report(err)
+          if epoch == spamEpoch and spam.ability == a then stopSpam("runtime-error") end
+          return
+        end
+        if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+        local click = lastClientClick(a)
+        if click ~= nil and click ~= previous then
+          S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+          D.lastSpamAdmittedAt = clock()
+        end
       end
-      if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
-      count = count + 1
       local elapsed = clock() - sampleAt
       if elapsed >= 0.5 then
-        D.spamMeasuredCps = count / elapsed
+        D.spamMeasuredCps = (S.spamAttempts - sampleAttempts) / elapsed
+        D.spamAdmittedCps = (S.spamAdmittedLocal - sampleAdmitted) / elapsed
         D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
         D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
-        sampleAt, count = clock(), 0
+        sampleAt = clock()
+        sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
         sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
       end
       task.wait(max(0, interval - (clock() - now)))
