@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 130,
+  spamCps = 1200,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1947,7 +1947,8 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- One motor, one native method call per scheduled attempt.
+-- Direct native Deflect attempts; admission and exit gates remain independent.
+-- Fractional frame credit targets the configured call rate without replaying stalls.
 local startSpamMotor
 do
   local motor
@@ -1962,16 +1963,16 @@ do
 
   startSpamMotor = function(a)
     stopSpamMotor()
-    local epoch, nextAt = spamEpoch, clock()
+    local epoch, credit = spamEpoch, 0
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
     D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
     spam.motorEpoch = epoch
     D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
-    D.spamNominalCps = CONFIG.spamCps
-    motor = track(Run.Heartbeat:Connect(function()
+    D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
+    D.spamMeasuredCps = 0
+    local sampleAt, sampleAttempts = clock(), S.spamAttempts
+    motor = track(Run.Heartbeat:Connect(function(dt)
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      local now = clock()
-      -- Cancellation is independent of evaluation, cooldown and CPS scheduling.
       local checked, stopped = pcall(checkSpamStop)
       if not checked then
         report(stopped)
@@ -1979,39 +1980,26 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      if D.spamGate == "hold" then nextAt = now; return end
-      if now < nextAt then return end
-      local allowed, cap = nativeInputBudget(a, now)
-      local rate = min(CONFIG.spamCps, cap)
-      D.spamEffectiveTargetCps = rate
-      if not allowed or rate <= 0 then
-        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
-        -- Discard missed slots, rather than spending the budget in a burst.
-        nextAt = now
-        return
+      if D.spamGate == "hold" then credit = 0; return end
+      credit = credit + min(max(0, dt), 0.05) * CONFIG.spamCps
+      local attempts = floor(credit)
+      credit = credit - attempts
+      for _ = 1, attempts do
+        if not running or spamEpoch ~= epoch or spam.ability ~= a or D.spamGate == "hold" then return end
+        S.spamAttempts = S.spamAttempts + 1
+        D.lastSpamAttemptAt = clock()
+        local ok, err = pcall(a.Deflect, a)
+        if not ok then
+          S.transportErrors = S.transportErrors + 1
+          report(err)
+          stopSpam("runtime-error")
+          return
+        end
       end
-      local interval = max(0.008, 1 / rate)
-      -- Keep the cadence phase through frame rounding, with no catch-up loop.
-      -- Bound correction to half a slot and preserve the native minimum gap.
-      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
-      if D.lastSpamAttemptAt then
-        local gapMs = (now - D.lastSpamAttemptAt) * 1000
-        D.lastSpamAttemptGapMs = gapMs
-        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
-      end
-      D.lastSpamAttemptAt = now
-      S.spamAttempts = S.spamAttempts + 1
-      local previous = lastClientClick(a)
-      local ok, e = pcall(sendMatch, a)
-      local current = lastClientClick(a)
-      if ok and e == true and current ~= nil and current ~= previous then
-        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-        D.lastSpamAdmittedAt = clock()
-      end
-      if not ok then
-        S.transportErrors = S.transportErrors + 1
-        report(e)
-        stopSpam("runtime-error")
+      local now = clock()
+      if now - sampleAt >= 0.5 then
+        D.spamMeasuredCps = (S.spamAttempts - sampleAttempts) / (now - sampleAt)
+        sampleAt, sampleAttempts = now, S.spamAttempts
       end
     end))
   end
