@@ -1466,6 +1466,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
     D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
   end
   local stamp, s = server(), match.sample
+  D.spamExitUncertain = nil
   local nativeClash = M.game and M.game:IsInClash(player)
   if nativeClash then spam.nativeClashSeen = true end
   D.spamNativeClash = nativeClash == true
@@ -1477,10 +1478,25 @@ local function spamExitReason(a, now, observedActive, observedSource)
     return nil
   end
   D.spamGateNativeClose = false
-  if not fresh(s, now, stamp) then return "flight-stale", "hold" end
-  if target ~= uid and target ~= spam.partnerId then return "target-unconfirmed", "hold" end
-  if s.targetId ~= target then return "flight-target-transition", "hold" end
-  if s.locked or not finite(s.speed) or s.speed <= 0 then return "flight-unavailable", "hold" end
+  -- Missing, outdated or mismatched replication is not evidence of clash exit.
+  -- Never pause/stop on an uncertain flight; wait for a current snapshot.
+  local lastParryAt = workspace:GetAttribute("LastParryAt")
+  local uncertain
+  if not fresh(s, now, stamp) then
+    uncertain = "flight-stale"
+  elseif finite(lastParryAt) and s.serverTime < lastParryAt then
+    uncertain = "flight-before-latest-parry"
+  elseif target ~= uid and target ~= spam.partnerId then
+    uncertain = "target-unconfirmed"
+  elseif s.targetId ~= target then
+    uncertain = "flight-target-transition"
+  elseif s.locked or not finite(s.speed) or s.speed <= 0 then
+    uncertain = "flight-unavailable"
+  end
+  if uncertain then
+    D.spamExitUncertain = uncertain
+    return nil
+  end
   if spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
     return "native-clash-ended"
   end
