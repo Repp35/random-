@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 150,
+  spamCps = 140,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1485,9 +1485,80 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
+-- Read the native input budget without changing any native validation/state.
+-- Keep one slot free when possible for manual input and scheduling jitter.
+local function nativeInputBudget(a, now)
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  limit = finite(limit) and max(0, floor(limit)) or 50
+  local cap = limit > 1 and limit - 1 or limit
+  local clicks = a and a.ClickInstances
+  local count = type(clicks) == "table" and #clicks or nil
+  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
+  if cap <= 0 or count == nil or count >= cap then
+    D.nativeInputWaiting = true
+    return false, cap
+  end
+  local last = a.LastDeflectCallAt
+  local ready = not finite(last) or now - last >= 0.008
+  D.nativeInputWaiting = not ready
+  return ready, cap
+end
+
+-- Keep the original mouse handler intact. Only automated calls may use
+-- a private copy of Deflect with its two input-focus dependencies replaced.
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
-  a:Deflect()
+  local native = a.Deflect
+  if M.focusDeflectSource ~= native then
+    M.focusDeflectSource, M.focusDeflect = native, nil
+    local ok, result = pcall(function()
+      local clone = env.clonefunction or clonefunction
+      local get = debug.getupvalues
+      local set = debug.setupvalue
+      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
+        error("private function copy unavailable", 0)
+      end
+      local uis = game:GetService("UserInputService")
+      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+      if not chat then error("chat configuration unavailable", 0) end
+      local original = get(native)
+      local uiIndex, chatIndex
+      for i, v in pairs(original) do
+        if type(i) == "number" then
+          if v == uis then uiIndex = i end
+          if v == chat then chatIndex = i end
+        end
+      end
+      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
+      local copy = clone(native)
+      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
+      local uiProxy = { GetFocusedTextBox = function() return nil end }
+      local chatProxy = { IsFocused = false }
+      local changed, why = pcall(function()
+        set(copy, uiIndex, uiProxy)
+        set(copy, chatIndex, chatProxy)
+        local values = get(copy)
+        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
+          error("private copy did not accept focus dependencies", 0)
+        end
+      end)
+      local actual = get(native)
+      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
+      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
+      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
+      if shared then error("shared focus dependencies; original restored", 0) end
+      if not changed then error(why, 0) end
+      return copy
+    end)
+    if ok then
+      M.focusDeflect = result
+      D.focusGateMode, D.focusGateError = "private-copy", nil
+    else
+      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
+    end
+  end
+  local invoke = M.focusDeflect or native
+  invoke(a)
   return true
 end
 
@@ -1852,8 +1923,7 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- One native value-1 request per attempt. Native SendPress owns packet encoding,
--- sequence numbers, timestamps and transport redundancy; the server owns acceptance.
+-- One native Deflect call per admitted attempt, respecting the native input budget.
 -- A single yielding worker; no per-frame bursts or accumulated backlog.
 stopSpamMotor = function()
   local thread = M.spamThread
@@ -1863,10 +1933,9 @@ end
 local function startSpamMotor(a)
   stopSpamMotor()
   local epoch = spamEpoch
-  local send = a.SendPress
-  local interval = 1 / max(1, CONFIG.spamCps)
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMode = "native SendPress(1)", "CPS"
+  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, 0
+  D.spamInputMethod, D.spamMode, D.spamPower = "native Deflect", "CPS", 1
+  D.lastSpamAdmittedAt, D.maxSpamAttemptGapMs = nil, nil
   D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
   D.spamRequestCps, D.spamConfirmedCps = 0, 0
   M.spamThread = task.spawn(function()
@@ -1877,18 +1946,35 @@ local function startSpamMotor(a)
       if not checked then report(stopped); stopSpam("runtime-error"); return end
       if stopped then return end
       local now = clock()
-      if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
-      D.lastSpamAttemptAt = now
-      S.spamAttempts = S.spamAttempts + 1
-      local ok, err = pcall(send, a, 1)
-      if not ok then
-        S.transportErrors = S.transportErrors + 1
-        report(err)
-        stopSpam("runtime-error")
-        return
+      local allowed, cap = nativeInputBudget(a, now)
+      local rate = min(CONFIG.spamCps, cap, 1 / 0.008)
+      D.spamEffectiveTargetCps = rate
+      local interval = max(0.008, 1 / max(1, rate))
+      if allowed and rate > 0 then
+        if D.lastSpamAttemptAt then
+          D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000
+          D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, D.lastSpamAttemptGapMs)
+        end
+        D.lastSpamAttemptAt = now
+        S.spamAttempts = S.spamAttempts + 1
+        local previous = lastClientClick(a)
+        local ok, err = pcall(sendMatch, a)
+        local current = lastClientClick(a)
+        if ok and current ~= nil and current ~= previous then
+          S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+          D.lastSpamAdmittedAt = clock()
+        end
+        if not ok then
+          S.transportErrors = S.transportErrors + 1
+          report(err)
+          stopSpam("runtime-error")
+          return
+        end
+        if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+        count = count + 1
+      else
+        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
       end
-      if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
-      count = count + 1
       local elapsed = clock() - sampleAt
       if elapsed >= 0.5 then
         D.spamMeasuredCps = count / elapsed
@@ -1897,7 +1983,7 @@ local function startSpamMotor(a)
         sampleAt, count = clock(), 0
         sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
       end
-      task.wait(max(0, interval - (clock() - now)))
+      task.wait(allowed and rate > 0 and max(0, interval - (clock() - now)) or 0)
     end
   end)
 end
