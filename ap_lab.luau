@@ -1,29 +1,46 @@
 -- [[ auto parry lab ]]
 
--- auto loader: resolve main to an immutable commit before running the script
+-- Strict reload: destroy the current instance before fetching or starting another.
 local loadedMarker, loadedCommitDate, loadedRevision, loadedSource = ...
+local function launchLatest(env)
+  local token = {}
+  env.AutoParryLabLaunchToken = token
+  local previous = env.AutoParryLabStop
+  if type(previous) == "function" then
+    previous()
+    assert(env.AutoParryLabStop == nil, "Instancia anterior nao encerrou")
+  end
+  env.AutoParryLabFailedUpdate = nil
+  local http = game:GetService("HttpService")
+  local api = "https://api.github.com/repos/Repp35/random-/commits/main"
+  local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
+  local commit = http:JSONDecode(response)
+  local revision = commit.sha
+  assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
+  local source = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau", true)
+  assert(type(source) == "string" and #source > 0, "Versao vazia")
+  assert(type(loadstring) == "function", "loadstring indisponivel neste ambiente")
+  local chunk, compileError = loadstring(source)
+  assert(type(chunk) == "function", compileError or "Falha ao compilar")
+  if env.AutoParryLabLaunchToken ~= token then return end
+  local date = commit.commit and commit.commit.committer and commit.commit.committer.date
+  local ok, result = pcall(chunk, "AutoParryLabLoader:v2", date, revision, source)
+  if env.AutoParryLabLaunchToken ~= token then return end
+  if not ok or type(result) ~= "function" or env.AutoParryLabStop ~= result then
+    local cleanup = env.AutoParryLabStop
+    if type(cleanup) == "function" then pcall(cleanup) end
+    error(ok and "A nova versao nao iniciou" or tostring(result), 0)
+  end
+  return result
+end
 do
-  local marker = "AutoParryLabLoader:v2"
-  if loadedMarker ~= marker and loadedMarker ~= "__AP_TEST__" then
-    local ok, chunk, commitDate, revision, source = pcall(function()
-      local http = game:GetService("HttpService")
-      local api = "https://api.github.com/repos/Repp35/random-/commits/main"
-      local response = game:HttpGet(api .. "?_=" .. http:GenerateGUID(false), true)
-      local commit = http:JSONDecode(response)
-      local revision = commit.sha
-      assert(type(revision) == "string" and #revision == 40 and revision:match("^%x+$"), "SHA invalido")
-      local url = "https://raw.githubusercontent.com/Repp35/random-/" .. revision .. "/ap_lab.luau"
-      local source = game:HttpGet(url, true)
-      assert(type(loadstring) == "function", "loadstring indisponivel neste ambiente")
-      local compiled, err = loadstring(source)
-      assert(type(compiled) == "function", err or "Falha ao compilar")
-      local date = commit.commit and commit.commit.committer and commit.commit.committer.date
-      return compiled, type(date) == "string" and date or nil, revision, source
-    end)
-    if ok then
-      return chunk(marker, commitDate, revision, source)
+  if loadedMarker ~= "AutoParryLabLoader:v2" and loadedMarker ~= "__AP_TEST__" then
+    local env = _G
+    if type(getgenv) == "function" then
+      local ok, value = pcall(getgenv)
+      if ok and type(value) == "table" then env = value end
     end
-    warn("[Auto Parry] Loader indisponivel; usando versao local: " .. tostring(chunk))
+    return launchLatest(env)
   end
 end
 
@@ -688,7 +705,13 @@ stop = function()
   if env.AutoParryLabStats == statsFunction then
     env.AutoParryLabStats = nil
   end
+  if env.AutoParryLabDiagnostics == D then env.AutoParryLabDiagnostics = nil end
+  local playerGui = player:FindFirstChildOfClass("PlayerGui")
+  local notice = playerGui and playerGui:FindFirstChild("AutoParryLabStartupNotice")
+  if notice then notice:Destroy() end
 end
+-- Register cleanup before initialization that may fail.
+env.AutoParryLabStop = stop
 
 -- limits
 local function budget() return { q = {}, head = 1, tail = 0, last = -INF } end
@@ -2504,77 +2527,38 @@ task.spawn(function()
   end)
 end)
 
--- Check the public commit feed instead of spending the REST API quota every
--- five seconds. A changed revision is fetched by immutable SHA and compiled
--- before the running instance is replaced.
+-- Check for a changed revision every five seconds. A confirmed change always
+-- goes through the same stop-first, fresh-start loader. Never restore old code.
 do
   D.currentRevision, D.autoUpdateInterval = loadedRevision, CONFIG.autoUpdateInterval
   D.updateStatus = "waiting"
   local http = game:GetService("HttpService")
-  local function updateError(detail)
-    detail = tostring(detail)
-    if detail ~= D.lastUpdateError then warn("[Auto Parry] Atualizacao: " .. detail) end
-    D.lastUpdateError, D.updateStatus = detail, "retry"
-  end
   M.updateThread = task.spawn(function()
     while running do
       task.wait(CONFIG.autoUpdateInterval)
       if not running or env.AutoParryLabStop ~= stop then return end
       D.lastUpdateCheck = clock()
-      local candidateRevision
-      local ok, chunk, revision, date, source = pcall(function()
+      local ok, revision = pcall(function()
         local feedUrl = "https://github.com/Repp35/random-/commits/main.atom?_=" .. http:GenerateGUID(false)
         local feedText = game:HttpGet(feedUrl, true)
         local sha = feedText:match("Grit::Commit/(%x+)") or feedText:match("/commit/(%x+)")
         assert(type(sha) == "string" and #sha == 40, "Feed de commits indisponivel")
-        local rejected = env.AutoParryLabFailedUpdate
-        if sha == D.currentRevision or (type(rejected) == "table" and rejected.revision == sha) then
-          return nil, sha
-        end
-        local text = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab.luau", true)
-        assert(type(text) == "string" and #text > 0, "Versao vazia")
-        if text == loadedSource then return nil, sha end
-        candidateRevision = sha
-        assert(type(loadstring) == "function", "loadstring indisponivel")
-        local compiled, compileError = loadstring(text)
-        assert(type(compiled) == "function", compileError or "Falha ao compilar atualizacao")
-        return compiled, sha, feedText:match("<updated>(.-)</updated>"), text
+        return sha
       end)
       if not running or env.AutoParryLabStop ~= stop then return end
       if not ok then
-        if candidateRevision then
-          env.AutoParryLabFailedUpdate = { revision = candidateRevision, error = tostring(chunk) }
-        end
-        updateError(chunk)
-      elseif not chunk then
-        local rejected = env.AutoParryLabFailedUpdate
-        if type(rejected) == "table" and rejected.revision == revision then
-          D.updateStatus = "rejected"
-        else
-          D.currentRevision, D.updateStatus, D.lastUpdateError = revision, "current", nil
-        end
+        local detail = tostring(revision)
+        if detail ~= D.lastUpdateError then warn("[Auto Parry] Atualizacao: " .. detail) end
+        D.lastUpdateError, D.updateStatus = detail, "retry"
+      elseif revision == D.currentRevision then
+        D.updateStatus, D.lastUpdateError = "current", nil
       else
         D.updateStatus = "applying"
-        local applied, result = pcall(chunk, "AutoParryLabLoader:v2", date, revision, source)
-        if applied and env.AutoParryLabStop ~= stop and type(env.AutoParryLabStop) == "function" then
-          env.AutoParryLabFailedUpdate = nil
-          return
+        local applied, failure = pcall(launchLatest, env)
+        if not applied then
+          warn("[Auto Parry] Atualizacao interrompida: " .. tostring(failure))
         end
-        local detail = applied and "A nova versao nao iniciou" or tostring(result)
-        env.AutoParryLabFailedUpdate = { revision = revision, error = detail }
-        updateError(detail)
-        if not running then
-          if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
-          if type(loadedSource) == "string" then
-            local restored, restoreError = pcall(function()
-              local previous, compileError = loadstring(loadedSource)
-              assert(type(previous) == "function", compileError)
-              return previous("AutoParryLabLoader:v2", loadedCommitDate, loadedRevision, loadedSource)
-            end)
-            if not restored then updateError("Falha ao recuperar versao anterior: " .. tostring(restoreError)) end
-          end
-          return
-        end
+        return
       end
     end
   end)
