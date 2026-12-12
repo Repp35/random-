@@ -32,6 +32,7 @@ local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 125,
+  spamExitGrace = 0.15, -- Continuous preventive gate evidence before hold/stop.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1500,10 +1501,32 @@ local function spamExitReason(a, now, observedActive, observedSource)
   return nil
 end
 
+-- Debounce only predictive/replication exit conditions, not authoritative stops.
+local function spamExitDecision(a, now, observedActive, observedSource)
+  now = now or clock()
+  local reason, action = spamExitReason(a, now, observedActive, observedSource)
+  local preventive = reason == "native-clash-ended" or reason == "clash-window-exhausted"
+    or reason == "incoming-outside-window" or reason == "pending-window-expiring"
+    or reason == "return-outside-window" or reason == "ball-far"
+    or reason == "flight-stale" or reason == "target-unconfirmed"
+    or reason == "flight-target-transition" or reason == "flight-unavailable"
+  if not preventive then
+    spam.preventiveExitAt = nil
+    D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
+    return reason, action
+  end
+  spam.preventiveExitAt = spam.preventiveExitAt or now
+  local elapsed = max(0, now - spam.preventiveExitAt)
+  D.spamExitPendingReason = reason
+  D.spamExitGraceRemainingMs = max(0, CONFIG.spamExitGrace - elapsed) * 1000
+  if elapsed < CONFIG.spamExitGrace then return nil, nil end
+  return reason, action
+end
+
 local function checkSpamStop(now, observedActive, observedSource)
   local a = spam.ability
   if not a then return false end
-  local reason, action = spamExitReason(a, now, observedActive, observedSource)
+  local reason, action = spamExitDecision(a, now, observedActive, observedSource)
   D.spamGate, D.spamGateReason = reason and (action or "stop") or "run", reason
   if action == "hold" then
     D.spamming = false
@@ -1656,6 +1679,7 @@ local function resetSpam()
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
+  D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
@@ -1682,6 +1706,8 @@ stopSpam = function(reason)
     marginMs = D.spamGateMarginMs, pendingMs = D.spamGatePendingMs }
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
   spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil
+  spam.preventiveExitAt = nil
+  D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
@@ -1864,7 +1890,7 @@ local function spamPreflight(a, now)
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
   local observedActive, observedSource = observeCooldown(now)
-  local exitReason, action = spamExitReason(a, now, observedActive, observedSource)
+  local exitReason, action = spamExitDecision(a, now, observedActive, observedSource)
   action = exitReason and (action or "stop") or "run"
   D.spamGate, D.spamGateReason = action, exitReason
   return action, exitReason
