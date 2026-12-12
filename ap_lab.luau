@@ -1437,11 +1437,18 @@ local function checkSpamStop()
   return false
 end
 
+-- Automated input retains the normal prediction/animation/network path.
+-- Manual input and server validation are not modified.
 local function resolveTransport()
   local a = ability()
-  D.transportReady = a ~= nil and type(a.Deflect) == "function"
-  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
-  D.localClickLimitRemoved = false
+  local ready = a ~= nil and type(a.SendPress) == "function"
+    and type(a.IsAvailable) == "function" and type(a.GetBlockCooldown) == "function"
+    and type(a.GetBallDistance) == "function" and type(a.SetCooldown) == "function"
+    and type(a.ClickInstances) == "table"
+    and M.ballFeel and M.animation and M.bindables and M.deflect
+  D.transportReady = ready and true or false
+  D.matchTransport, D.requestedCps = "Deflect client uncapped", CONFIG.clickCps
+  D.localClickLimitRemoved = D.transportReady
   return D.transportReady
 end
 
@@ -1450,80 +1457,51 @@ local function lastClientClick(a)
   return type(q) == "table" and q[#q] or nil
 end
 
--- Read the native input budget without changing any native validation/state.
--- Keep one slot free when possible for manual input and scheduling jitter.
-local function nativeInputBudget(a, now)
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  limit = finite(limit) and max(0, floor(limit)) or 50
-  local cap = limit > 1 and limit - 1 or limit
-  local clicks = a and a.ClickInstances
-  local count = type(clicks) == "table" and #clicks or nil
-  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
-  if cap <= 0 or count == nil or count >= cap then
-    D.nativeInputWaiting = true
-    return false, cap
-  end
-  local last = a.LastDeflectCallAt
-  local ready = not finite(last) or now - last >= 0.008
-  D.nativeInputWaiting = not ready
-  return ready, cap
+-- Preserve the native tick's click-history interface.
+function M.newLocalClick()
+  return {
+    Time = 1,
+    Update = function(self, dt) self.Time = self.Time - dt end,
+    IsExpired = function(self) return self.Time <= 0 end,
+  }
 end
 
--- Keep the original mouse handler intact. Only automated calls may use
--- a private copy of Deflect with its two input-focus dependencies replaced.
 local function sendMatch(a)
-  local native = a.Deflect
-  if M.focusDeflectSource ~= native then
-    M.focusDeflectSource, M.focusDeflect = native, nil
-    local ok, result = pcall(function()
-      local clone = env.clonefunction or clonefunction
-      local get = debug.getupvalues
-      local set = debug.setupvalue
-      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
-        error("private function copy unavailable", 0)
-      end
-      local uis = game:GetService("UserInputService")
-      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
-      if not chat then error("chat configuration unavailable", 0) end
-      local original = get(native)
-      local uiIndex, chatIndex
-      for i, v in pairs(original) do
-        if type(i) == "number" then
-          if v == uis then uiIndex = i end
-          if v == chat then chatIndex = i end
-        end
-      end
-      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
-      local copy = clone(native)
-      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
-      local uiProxy = { GetFocusedTextBox = function() return nil end }
-      local chatProxy = { IsFocused = false }
-      local changed, why = pcall(function()
-        set(copy, uiIndex, uiProxy)
-        set(copy, chatIndex, chatProxy)
-        local values = get(copy)
-        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
-          error("private copy did not accept focus dependencies", 0)
-        end
-      end)
-      -- Reject runtimes that share the original closure's upvalue slots.
-      local actual = get(native)
-      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
-      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
-      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
-      if shared then error("shared focus dependencies; original restored", 0) end
-      if not changed then error(why, 0) end
-      return copy
-    end)
-    if ok then
-      M.focusDeflect = result
-      D.focusGateMode, D.focusGateError = "private-copy", nil
-    else
-      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
+  if not a or not resolveTransport() then error("Deflect transport unavailable", 0) end
+  if not a:IsOwnerAlive() then return false end
+  local now = clock()
+  a.LastDeflectCallAt = now
+  table.insert(a.ClickInstances, M.newLocalClick())
+  if a:IsAvailable(true) then
+    a:SetCooldown(a:GetBlockCooldown(), true)
+    M.animation:SendStatus("BlockStatus", 1)
+    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
+    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
+      radius = a.BaseDistance
     end
+    local predicted = M.ballFeel.TryPredictParry(radius)
+    local speed = M.rep.syncData and M.rep.syncData.Speed
+    speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16)
+    local duration = window(speed, false)
+    if predicted then
+      a:SetCooldown(0, true)
+      a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
+      a.PendingPredictUntil = nil
+    else
+      local pressAt = clock()
+      a.PendingPredictUntil = pressAt + duration
+      a.PendingPredictRange, a.PendingPressAt = radius, pressAt
+    end
+    local feedback = false
+    if not predicted then
+      local distance = a:GetBallDistance() - radius
+      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
+    end
+    local remaining = a.PendingPredictUntil and max(0, a.PendingPredictUntil - clock()) or 0
+    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
   end
-  local invoke = M.focusDeflect or native
-  invoke(a)
+  a:SendPress(1)
+  return true
 end
 
 -- cooldown tracking
@@ -1912,19 +1890,13 @@ do
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       if now < nextAt then return end
-      local allowed, cap = nativeInputBudget(a, now)
-      local rate = min(CONFIG.spamCps, cap)
+      local rate = CONFIG.spamCps
       D.spamEffectiveTargetCps = rate
-      if not allowed or rate <= 0 then
-        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
-        -- Discard missed slots, rather than spending the budget in a burst.
-        nextAt = now
-        return
-      end
-      local interval = max(0.008, 1 / rate)
-      -- Keep the cadence phase through frame rounding, with no catch-up loop.
-      -- Bound correction to half a slot and preserve the native minimum gap.
-      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
+      D.clientCpsLimit, D.nativeClickCount = workspace:GetAttribute("CPS_LIMIT"), #a.ClickInstances
+      if rate <= 0 then return end
+      local interval = 1 / rate
+      -- No catch-up bursts: one attempt per Heartbeat as in the stable motor.
+      nextAt = max(nextAt + interval, now + interval * 0.5)
       if D.lastSpamAttemptAt then
         local gapMs = (now - D.lastSpamAttemptAt) * 1000
         D.lastSpamAttemptGapMs = gapMs
@@ -2039,12 +2011,6 @@ local function dispatch(f, a)
     at = max(ready(b, now, limit, gap), lockout, trainPending)
   else
     if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
-      return
-    end
-    local allowed = nativeInputBudget(a, now)
-    if not allowed then
-      D.status = "aguardando orcamento nativo de defesa"
-      schedule(now + max(0.008, frame))
       return
     end
     at = now
