@@ -32,6 +32,7 @@ local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 50,
+  closeTargetSpamDistance = 5,
   spamExitGrace = 0.15, -- Initial clash protection; no exit-condition debounce.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
@@ -1060,6 +1061,7 @@ local function matchMiss(nonfatal, lastDeflector)
     match.spent = true
     guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = a, true, true
     D.missLockout = true
+    M.closeTargetReceipt = nil
     if spam.ability then stopSpam("confirmed-miss") end
     spam.stopStamp = max(spam.stopStamp or -INF, server())
     lastEval = -INF
@@ -1694,6 +1696,7 @@ local function resetSpam()
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
+  M.closeTargetReceipt = nil
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
   if spam.ability then D.spamRearmAt = clock() + 0.1 end
@@ -2048,51 +2051,76 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
-    if now < (D.spamRearmAt or 0) then return false end
-    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
-      return false
+    local close = M.closeTargetReceipt
+    if close and (now - close.at >= CONFIG.spamExitGrace or close.ball ~= ball
+      or close.character ~= player.Character or workspace:GetAttribute("GameBallTarget") ~= uid
+      or close.stamp <= (spam.stopStamp or -INF)) then
+      M.closeTargetReceipt, close = nil, nil
     end
-    -- Every initial entry must follow a confirmed reciprocal exchange.
-    -- A predicted return, grace snapshot or isolated opponent hit is not
-    -- sufficient evidence that we have already received/parried the ball.
-    local s, entry = match.sample, clash.entry
-    local stamp = server()
-    local incoming = workspace:GetAttribute("GameBallTarget") == uid
-      and match.red == true and s and s.targetId == uid
-      and fresh(s, now, stamp)
-      and finite(clash.stamp) and s.serverTime >= clash.stamp
-      and s.serverTime > (match.departureFloor or -INF)
-    if not incoming or not entry or not clash.ownAt
-      or now - entry.at > entry.lifetime
-      or now - clash.ownAt > CONFIG.clashTargetAge
-      or clash.by ~= entry.partner or clash.target ~= uid then
-      D.spamGateReason = "await-confirmed-reciprocal-return"
-      return false
+    local partner, demand, reason
+    if close and not guard.recovery.miss and not guard.recovery.timedOut and not guard:blocked(now)
+      and a:IsOwnerAlive() then
+      local _, other = liveOpponent(close.previousTarget)
+      local ballData = child(workspace, "BallData")
+      if other and root and not (ballData and ballData:GetAttribute("Frozen") == true) then
+        partner, demand, reason = close.previousTarget, true, "close-target-transition"
+      end
     end
-    local demand, partner, reason = pressureEntry(a, now)
-    local standard = not demand and localClash(now)
-    if not standard and not demand then
-      return false
+    if not partner then
+      close = nil
+      if now < (D.spamRearmAt or 0) then return false end
+      if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+        return false
+      end
+      -- The original admission path requires a confirmed reciprocal exchange.
+      -- A predicted return, grace snapshot or isolated opponent hit is not
+      -- sufficient evidence that we have already received/parried the ball.
+      local s, entry = match.sample, clash.entry
+      local stamp = server()
+      local incoming = workspace:GetAttribute("GameBallTarget") == uid
+        and match.red == true and s and s.targetId == uid
+        and fresh(s, now, stamp)
+        and finite(clash.stamp) and s.serverTime >= clash.stamp
+        and s.serverTime > (match.departureFloor or -INF)
+      if not incoming or not entry or not clash.ownAt
+        or now - entry.at > entry.lifetime
+        or now - clash.ownAt > CONFIG.clashTargetAge
+        or clash.by ~= entry.partner or clash.target ~= uid then
+        D.spamGateReason = "await-confirmed-reciprocal-return"
+        return false
+      end
+      demand, partner, reason = pressureEntry(a, now)
+      local standard = not demand and localClash(now)
+      if not standard and not demand then
+        return false
+      end
+      if standard then
+        partner = clash.opponentId
+      end
+      if partner ~= entry.partner then return false end
+      D.spamGateReason = nil
+      local _, other = liveOpponent(partner)
+      if not root or not other then
+        return false
+      end
+      -- Shared admission cap for every gate, including server-grace fallback.
+      local delta = root.Position - other.Position
+      if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+        return false
+      end
     end
-    if standard then
-      partner = clash.opponentId
-    end
-    if partner ~= entry.partner then return false end
-    D.spamGateReason = nil
-    local _, other = liveOpponent(partner)
-    if not root or not other then
-      return false
-    end
-    -- Shared admission cap for every gate, including server-grace fallback.
-    local delta = root.Position - other.Position
-    if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
-      return false
-    end
+    M.closeTargetReceipt = nil
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+    if close then
+      -- The transition itself starts the initial protection for this entry path.
+      spam.clashGraceStartedAt, spam.nativeGraceStamp = close.at, true
+      D.closeTargetSpamDistance = close.distance
+      D.closeTargetSpamAt = close.at
+    end
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
-    D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
+    D.clashDetector = close and "close-target-transition" or demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
     if demand then
       log("spam-pressure", reason)
     end
@@ -2467,6 +2495,8 @@ end
 
 -- events
 local function resetMatch()
+  M.closeTargetReceipt = nil
+  M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   resetSpam()
   table.clear(guard.recovery)
   guard.missReceipt = nil
@@ -2515,9 +2545,36 @@ track(workspace:GetAttributeChangedSignal("MatchStatus"):Connect(function()
   resetMatch()
   wake()
 end))
-for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallTarget" }) do
+for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
+-- Sample once at the target transition, never when the ball approaches later.
+M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
+track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
+  local target, previous = workspace:GetAttribute("GameBallTarget"), M.closeTargetPrevious
+  M.closeTargetPrevious = target
+  if target ~= previous then
+    M.closeTargetReceipt = nil
+    if running and not spam.ability and target == uid and finite(previous)
+      and previous ~= uid and previous ~= 0
+      and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+      local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
+      local char = player.Character
+      local ownRoot = child(char, "HumanoidRootPart")
+      local ballData = child(workspace, "BallData")
+      if b and b:IsA("BasePart") and ownRoot and ownRoot:IsA("BasePart")
+        and not (ballData and ballData:GetAttribute("Frozen") == true) then
+        local distance = (b.Position - ownRoot.Position).Magnitude
+        D.closeTargetObservedDistance = distance
+        if distance <= CONFIG.closeTargetSpamDistance then
+          M.closeTargetReceipt = { at = clock(), stamp = server(), ball = b,
+            character = char, previousTarget = previous, distance = distance }
+        end
+      end
+    end
+  end
+  invalidateClash()
+end))
 track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(wake))
 track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(wake))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
