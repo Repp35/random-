@@ -37,7 +37,6 @@ local CONFIG = {
   matchGap = 1 / 125,
   trainGap = 0.03,
   trainInstantRedFraction = 0.8, -- 480 at native max speed 600.
-  trainPredictPadding = 1, -- Native training client prediction allowance.
   matchAge = 0.5,
   trainAge = 0.6,
   step = 1 / 128,
@@ -2244,13 +2243,10 @@ local function evaluate()
   local early = max(0, w - uncertainty)
   if s.training then
     local cap = finite(T.MaxSpeed) and max(1, T.MaxSpeed) or 600
-    local base = finite(T.BaseSpeed) and T.BaseSpeed or 16
     local threshold = cap * CONFIG.trainInstantRedFraction
-    local weight = clamp((s.speed - base) / max(1, threshold - base), 0, 1)
-    radius = radius + CONFIG.trainPredictPadding * weight
-    -- Use progressively more of the native defense window as speed increases.
-    -- Do not extend the actual server window or change the native radius.
-    early = max(0, w - uncertainty * (1 - 0.85 * weight))
+    -- Fixed native training radius; adapt anticipation using the same
+    -- timing calculation as match mode, bounded by the training window.
+    early = guard:matchEarly(s.speed, radius, w, early)
     D.trainingRadius, D.trainingWindowMs = radius, w * 1000
     D.trainingEarlyMs, D.trainingInstantRedSpeed = early * 1000, threshold
     D.trainingEffectiveReach = radius + s.speed * (ping + early)
