@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 50,
+  spamCps = 125,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -46,8 +46,8 @@ local CONFIG = {
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
   spamCooldownGrace = 0.15, -- From activation of the current clash spam.
-  spamCooldownFast = 0.035, -- Continuous cooldown outside full radius at maximum ball speed.
-  spamCooldownSlow = 0.035 * (250 / 150), -- Preserve the original speed scaling.
+  spamCooldownFast = 0.05, -- Continuous cooldown outside full radius at maximum ball speed.
+  spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -507,6 +507,7 @@ for _, key in ipairs({
   "spamAttempts",
   "nativeFakePresses",
   "spamAdmittedLocal",
+  "spamBudgetWaitFrames",
   "serverParryEvents",
   "spamServerParryEvents",
   "spamStops",
@@ -1485,6 +1486,25 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
+-- Read the native input budget without changing any native validation/state.
+-- Keep one slot free when possible for manual input and scheduling jitter.
+local function nativeInputBudget(a, now)
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  limit = finite(limit) and max(0, floor(limit)) or 50
+  local cap = limit > 1 and limit - 1 or limit
+  local clicks = a and a.ClickInstances
+  local count = type(clicks) == "table" and #clicks or nil
+  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
+  if cap <= 0 or count == nil or count >= cap then
+    D.nativeInputWaiting = true
+    return false, cap
+  end
+  local last = a.LastDeflectCallAt
+  local ready = not finite(last) or now - last >= 0.008
+  D.nativeInputWaiting = not ready
+  return ready, cap
+end
+
 -- Keep the original mouse handler intact. Only automated calls may use
 -- a private copy of Deflect with its two input-focus dependencies replaced.
 local function sendMatch(a)
@@ -1904,128 +1924,144 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- Fixed nominal call rate. Native Deflect alone decides whether to accept each call.
--- Fractional frame credit preserves the target across normal scheduler frame rates.
--- Discard long stalls rather than replaying an accumulated backlog.
-stopSpamMotor = function()
-  local thread = M.spamThread
-  M.spamThread = nil
-  if thread and thread ~= coroutine.running() then pcall(task.cancel, thread) end
-end
-local function startSpamMotor(a)
-  stopSpamMotor()
-  local epoch = spamEpoch
-  local rate = CONFIG.spamCps
-  D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
-  D.spamInputMethod, D.spamMode, D.spamPower = "native Deflect", "CPS", 1
-  D.lastSpamAdmittedAt, D.maxSpamAttemptGapMs = nil, nil
-  D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
-  D.spamRequestCps, D.spamConfirmedCps = 0, 0
-  M.spamThread = task.spawn(function()
-    local sampleAt, count = clock(), 0
-    local tickAt, credit = sampleAt, 1
-    local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
-    while running and epoch == spamEpoch and spam.ability == a do
-      local checked, stopped = pcall(checkSpamStop)
-      if not checked then report(stopped); stopSpam("runtime-error"); return end
-      if stopped then return end
-      local now = clock()
-      credit = credit + min(max(0, now - tickAt), 0.05) * rate
-      tickAt = now
-      local attempts = floor(credit)
-      credit = credit - attempts
-      for _ = 1, attempts do
-        if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
-        local at = clock()
-        if D.lastSpamAttemptAt then
-          D.lastSpamAttemptGapMs = (at - D.lastSpamAttemptAt) * 1000
-          D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, D.lastSpamAttemptGapMs)
-        end
-        D.lastSpamAttemptAt = at
-        S.spamAttempts = S.spamAttempts + 1
-        local previous = lastClientClick(a)
-        local ok, err = pcall(a.Deflect, a)
-        local current = lastClientClick(a)
-        if ok and current ~= nil and current ~= previous then
-          S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-          D.lastSpamAdmittedAt = clock()
-        end
-        if not ok then
-          S.transportErrors = S.transportErrors + 1
-          report(err)
-          stopSpam("runtime-error")
-          return
-        end
-        count = count + 1
-      end
-      local elapsed = clock() - sampleAt
-      if elapsed >= 0.5 then
-        D.spamMeasuredCps = count / elapsed
-        D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
-        D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
-        sampleAt, count = clock(), 0
-        sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
-      end
-      task.wait()
+-- One motor, one native method call per scheduled attempt.
+local startSpamMotor
+do
+  local motor
+  stopSpamMotor = function()
+    if motor then
+      connections[motor] = nil
+      motor:Disconnect()
+      motor = nil
     end
-  end)
+    spam.motorEpoch = nil
+  end
+
+  startSpamMotor = function(a)
+    stopSpamMotor()
+    local epoch, nextAt = spamEpoch, clock()
+    D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
+    D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
+    spam.motorEpoch = epoch
+    D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
+    D.spamNominalCps = CONFIG.spamCps
+    motor = track(Run.Heartbeat:Connect(function()
+      if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
+      local now = clock()
+      -- Cancellation is independent of evaluation, cooldown and CPS scheduling.
+      local checked, stopped = pcall(checkSpamStop)
+      if not checked then
+        report(stopped)
+        if spam.ability == a then stopSpam("runtime-error") end
+        return
+      end
+      if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
+      if now < nextAt then return end
+      local allowed, cap = nativeInputBudget(a, now)
+      local rate = min(CONFIG.spamCps, cap)
+      D.spamEffectiveTargetCps = rate
+      if not allowed or rate <= 0 then
+        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
+        -- Discard missed slots, rather than spending the budget in a burst.
+        nextAt = now
+        return
+      end
+      local interval = max(0.008, 1 / rate)
+      -- Keep the cadence phase through frame rounding, with no catch-up loop.
+      -- Bound correction to half a slot and preserve the native minimum gap.
+      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
+      if D.lastSpamAttemptAt then
+        local gapMs = (now - D.lastSpamAttemptAt) * 1000
+        D.lastSpamAttemptGapMs = gapMs
+        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
+      end
+      D.lastSpamAttemptAt = now
+      S.spamAttempts = S.spamAttempts + 1
+      local previous = lastClientClick(a)
+      local ok, e = pcall(sendMatch, a)
+      local current = lastClientClick(a)
+      if ok and current ~= nil and current ~= previous then
+        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+        D.lastSpamAdmittedAt = clock()
+      end
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(e)
+        stopSpam("runtime-error")
+      end
+    end))
+  end
 end
 
--- Auto spam: confirmed reciprocal admission only.
+-- auto spam
 local function autoSpam(a, now)
   if not a then
     resetSpam()
     return false
   end
-  if type(a.SendPress) ~= "function" then return false end
-  if spam.ability == a then
-    if checkSpamStop(now) then return false end
+  readClash(now)
+  if spam.ability ~= a then
+    if now < (D.spamRearmAt or 0) then return false end
+    if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+      return false
+    end
+    -- Every initial entry must follow a confirmed reciprocal exchange.
+    -- A predicted return, grace snapshot or isolated opponent hit is not
+    -- sufficient evidence that we have already received/parried the ball.
+    local s, entry = match.sample, clash.entry
+    local stamp = server()
+    local incoming = workspace:GetAttribute("GameBallTarget") == uid
+      and match.red == true and s and s.targetId == uid
+      and fresh(s, now, stamp)
+      and finite(clash.stamp) and s.serverTime >= clash.stamp
+      and s.serverTime > (match.departureFloor or -INF)
+    if not incoming or not entry or not clash.ownAt
+      or now - entry.at > entry.lifetime
+      or now - clash.ownAt > CONFIG.clashTargetAge
+      or clash.by ~= entry.partner or clash.target ~= uid then
+      D.spamGateReason = "await-confirmed-reciprocal-return"
+      return false
+    end
+    local demand, partner, reason = pressureEntry(a, now)
+    local standard = not demand and localClash(now)
+    if not standard and not demand then
+      return false
+    end
+    if standard then
+      partner = clash.opponentId
+    end
+    if partner ~= entry.partner then return false end
+    D.spamGateReason = nil
+    local _, other = liveOpponent(partner)
+    if not root or not other then
+      return false
+    end
+    -- Shared admission cap for every gate, including server-grace fallback.
+    local delta = root.Position - other.Position
+    if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+      return false
+    end
+    resetSpam()
+    spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+    budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
+    bindDeflectCooldown(a)
+    D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
+    if demand then
+      log("spam-pressure", reason)
+    end
+  end
+  D.inClash, D.spamming = true, true
+  local action, reason = spamPreflight(a, now)
+  if action == "stop" and stopSpam(reason) then return false end
+  if not D.transportReady and not resolveTransport() then
+    if stopSpam("transport-unavailable") then return false end
     return true
   end
-  readClash(now)
-  if now < (D.spamRearmAt or 0) then return false end
-  if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
-    return false
-  end
-  -- All paths require the same confirmed reciprocal return as the stable detector.
-  local s, entry = match.sample, clash.entry
-  local stamp = server()
-  local incoming = workspace:GetAttribute("GameBallTarget") == uid
-    and match.red == true and s and s.targetId == uid
-    and fresh(s, now, stamp)
-    and finite(clash.stamp) and s.serverTime >= clash.stamp
-    and s.serverTime > (match.departureFloor or -INF)
-  if not incoming or not entry or not clash.ownAt
-    or now - entry.at > entry.lifetime
-    or now - clash.ownAt > CONFIG.clashTargetAge
-    or clash.by ~= entry.partner or clash.target ~= uid then
-    D.spamGateReason = "await-confirmed-reciprocal-return"
-    return false
-  end
-  local demand, partner, reason = pressureEntry(a, now)
-  local standard = not demand and localClash(now)
-  if not standard and not demand then return false end
-  if standard then partner = clash.opponentId end
-  if partner ~= entry.partner then return false end
-  D.spamGateReason = nil
-  local _, other = liveOpponent(partner)
-  if not root or not other then return false end
-  local delta = root.Position - other.Position
-  if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then return false end
-  resetSpam()
-  spam.ability, spam.partnerId, spam.clickAt = a, partner, now
-  budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
-  bindDeflectCooldown(a)
-  local action, exitReason = spamPreflight(a, now)
-  if action == "stop" then stopSpam(exitReason); return false end
-  D.inClash, D.spamming = true, true
-  D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
-  if demand then log("spam-pressure", reason) end
-  D.spamGate, D.spamGateReason, D.status = "run", nil, "spam de clash local"
-  startSpamMotor(a)
-  return spam.ability == a
+  D.spamCps, D.requestedCps = CONFIG.spamCps, CONFIG.spamCps
+  if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
+  D.spamming, D.status = true, "spam de clash local"
+  return true
 end
-
 
 -- dispatch
 local function dispatch(f, a)
