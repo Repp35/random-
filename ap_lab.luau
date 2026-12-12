@@ -46,7 +46,8 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownGrace = 0.15, -- From activation of the current clash spam.
+  spamCooldownGrace = 0.15, -- Stable Auto Spam initial protection.
+  apBurstCooldownGrace = 0, -- No initial protection for experimental AP.
   spamCooldownFast = 0.05, -- Stable Auto Spam profile.
   spamCooldownSlow = 0.05 * (250 / 150),
   apBurstCooldownFast = 0.009, -- Experimental AP profile, max speed.
@@ -1413,9 +1414,10 @@ local function spamExitReason(a, now)
   local experimental = spam.profile == "experimental-ap"
   local radiusProtected = not experimental and spam.inFullRadius
   local clashAge = max(0, now - (spam.clickAt or now))
-  local protected = clashAge < CONFIG.spamCooldownGrace or radiusProtected
+  local grace = experimental and CONFIG.apBurstCooldownGrace or CONFIG.spamCooldownGrace
+  local protected = clashAge < grace or radiusProtected
   D.spamCooldownProtected = protected
-  D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
+  D.spamCooldownGraceRemainingMs = max(0, grace - clashAge) * 1000
   local hasCooldown, source = M.readSpamCooldown(a, now)
   D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
   local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
