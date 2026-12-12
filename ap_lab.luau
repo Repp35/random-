@@ -290,6 +290,9 @@ local function recover(f, g, a, now, window, padding, spamActive)
     end
   end
   if cd <= 0 and not blocked then
+    if g.confirmedMiss and f.spent and not f.shot and f.red == true then
+      f.spent, f.epoch, rearmed = false, f.epoch + 1, true
+    end
     g.started, g.deadline, g.miss, g.rescueAttempted, g.confirmedMiss = nil, nil, nil, nil, nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
@@ -1478,8 +1481,11 @@ local function lastClientClick(a)
 end
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
+  local previous = lastClientClick(a)
   a:Deflect()
-  return true
+  local current = lastClientClick(a)
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, current
+  return current ~= nil and current ~= previous
 end
 
 -- cooldown tracking
@@ -2030,6 +2036,10 @@ local function dispatch(f, a)
   if not training and result == false then
     release(f, shot)
     D.status = "defesa nao admitida"
+    -- The native call can reject input without throwing. Never consume a flight
+    -- in that case; reevaluate on a later frame without a busy retry loop.
+    local retryAt = clock() + max(0.008, frame)
+    schedule(retryAt)
     return
   end
   if training then
