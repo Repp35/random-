@@ -2195,14 +2195,11 @@ local function evaluate()
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
+    -- Keep normal single-click AP as the fallback when the shared burst gate is inactive.
+    -- Both profiles use the same motor; only one burst profile may run.
     if CONFIG.experimentalAPEnabled then
       if runBurst(a, now, "experimental-ap") then return end
-      -- Isolate the experimental burst AP: no stable Auto Spam or
-      -- legacy single-click match AP during the test.
-      pause("AP experimental: aguardando gate de ativacao")
-      return
-    end
-    if CONFIG.autoSpamEnabled and runBurst(a, now, "auto-spam") then
+    elseif CONFIG.autoSpamEnabled and runBurst(a, now, "auto-spam") then
       return
     end
     if f.spent then
