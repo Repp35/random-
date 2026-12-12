@@ -1057,7 +1057,11 @@ local function matchMiss(nonfatal, lastDeflector)
       effectiveTargetCps = D.spamEffectiveTargetCps,
       frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
       clashHits = workspace:GetAttribute("ClashHits"),
-      previousStopReason = D.spamStopReason,
+      previousStopReason = D.spamStopReason or (D.lastSpamGate and D.lastSpamGate.reason),
+      previousStop = D.lastSpamGate,
+      lastHold = D.lastSpamHold,
+      lastGateTransition = D.lastSpamGateTransition,
+      nativeSendAgeMs = D.lastSpamLocalRequestAt and (clock() - D.lastSpamLocalRequestAt) * 1000,
     }
     match.spent = true
     guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = a, true, true
@@ -1462,14 +1466,21 @@ local function spamExitReason(a, now, observedActive, observedSource)
     D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
   end
   local stamp, s = server(), match.sample
-  -- Replication can deliver target and flight snapshots in separate callbacks.
-  -- Hold the sender without clearing reciprocal admission during that transition.
+  local nativeClash = M.game and M.game:IsInClash(player)
+  if nativeClash then spam.nativeClashSeen = true end
+  D.spamNativeClash = nativeClash == true
+  -- A confirmed native clash inside the combined defense radius is stronger
+  -- evidence than a temporarily stale flight or an uncertain impact estimate.
+  -- All structural/authoritative stops above still take priority.
+  if nativeClash and spam.inFullRadius and (target == uid or target == spam.partnerId) then
+    D.spamGateNativeClose = true
+    return nil
+  end
+  D.spamGateNativeClose = false
   if not fresh(s, now, stamp) then return "flight-stale", "hold" end
   if target ~= uid and target ~= spam.partnerId then return "target-unconfirmed", "hold" end
   if s.targetId ~= target then return "flight-target-transition", "hold" end
   if s.locked or not finite(s.speed) or s.speed <= 0 then return "flight-unavailable", "hold" end
-  local nativeClash = M.game and M.game:IsInClash(player)
-  if nativeClash then spam.nativeClashSeen = true end
   if spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
     return "native-clash-ended"
   end
@@ -1545,7 +1556,22 @@ local function spamExitDecision(a, now, observedActive, observedSource)
   local remaining = max(0, CONFIG.spamExitGrace - max(0, now - started))
   D.spamExitGraceRemainingMs = remaining * 1000
   D.spamExitPendingReason = preventive and remaining > 0 and reason or nil
-  if preventive and remaining > 0 then return nil, nil end
+  if preventive and remaining > 0 then reason, action = nil, nil end
+  local decision = reason and (action or "stop") or "run"
+  if D.spamGate ~= decision or D.spamGateReason ~= reason then
+    local snapshot = { at = now, action = decision, reason = reason,
+      target = workspace:GetAttribute("GameBallTarget"), partner = spam.partnerId,
+      nativeClash = D.spamNativeClash, nativeClose = D.spamGateNativeClose,
+      distanceSq = D.spamDistanceSq, radius = D.spamRadius,
+      snapshotTarget = match.sample and match.sample.targetId,
+      windowMs = D.spamGateWindowMs, marginMs = D.spamGateMarginMs,
+      lastRequestAt = D.lastSpamLocalRequestAt }
+    D.lastSpamGateTransition = snapshot
+    if decision == "hold" then
+      D.lastSpamHold = snapshot
+      log("spam-hold", reason)
+    end
+  end
   return reason, action
 end
 
@@ -1706,6 +1732,7 @@ local function resetSpam()
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
+  D.spamNativeClash, D.spamGateNativeClose = nil, nil
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
@@ -1730,7 +1757,11 @@ stopSpam = function(reason)
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.lastSpamGate = { at = clock(), reason = reason, impactMs = D.spamGateImpactMs,
     returnMs = D.spamGateReturnMs, windowMs = D.spamGateWindowMs,
-    marginMs = D.spamGateMarginMs, pendingMs = D.spamGatePendingMs }
+    marginMs = D.spamGateMarginMs, pendingMs = D.spamGatePendingMs,
+    nativeClash = D.spamNativeClash, nativeClose = D.spamGateNativeClose,
+    distanceSq = D.spamDistanceSq, radius = D.spamRadius,
+    lastRequestAt = D.lastSpamLocalRequestAt,
+    error = reason == "runtime-error" and D.lastError or nil }
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
   spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil
   spam.clashGraceStartedAt, spam.nativeGraceStamp = nil, nil
