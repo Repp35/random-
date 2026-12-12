@@ -1056,8 +1056,9 @@ local function matchMiss(nonfatal, lastDeflector)
       ability = a, character = player.Character, at = clock(),
       flightStamp = match.sample and match.sample.serverTime or -INF,
       parryStamp = workspace:GetAttribute("LastParryAt"),
-      source = "BallMiss", attempted = false,
+      source = "BallMiss", attempted = false, nonfatal = nonfatal == true,
     }
+    guard.nativePending = nil
     D.missSource, D.missReceivedAt = "BallMiss", guard.missReceipt.at
     D.missNonfatal, D.missLastDeflector = nonfatal == true, lastDeflector
     S.misses = S.misses + 1
@@ -1145,6 +1146,12 @@ local function observeMatch()
   local target, now, s = workspace:GetAttribute("GameBallTarget"), clock(), match.sample
   if target ~= lastTarget then
     lastTarget, lastEval = target, -INF
+    if target ~= uid then
+      guard.nativePending = nil
+      if guard.missReceipt and guard.missReceipt.source == "native-window-expired" then
+        guard.missReceipt = nil
+      end
+    end
     cancel()
   end
   local red, visible
@@ -1314,18 +1321,62 @@ function guard:flightWindowFactor(f)
   end
   return f.apWindowFactor
 end
--- Fierce requires server-corroborated recovery, not a local timeout alone.
+-- Observe the native pending prediction created by a real admitted Deflect.
+-- A failed local prediction is not a server-confirmed hit (BallMiss).
+function guard:observeNativeMiss(a, now)
+  local p = self.nativePending
+  if not p then return end
+  local target = workspace:GetAttribute("GameBallTarget")
+  local parryStamp = workspace:GetAttribute("LastParryAt")
+  if p.ability ~= a or p.character ~= player.Character or target ~= uid
+    or not a:IsOwnerAlive() or S.serverParryEvents ~= p.parryCount
+    or (workspace:GetAttribute("LastParryBy") == uid and finite(parryStamp)
+      and parryStamp > p.parryStamp)
+    or (finite(a.PredictedResetUntil) and a.PredictedResetUntil > now) then
+    self.nativePending = nil
+    return
+  end
+  if finite(a.PendingPredictUntil) and a.PendingPredictUntil > now then return end
+  if now < p.untilAt then
+    -- Native prediction was cleared early: not evidence of expiry.
+    self.nativePending = nil
+    return
+  end
+  self.nativePending = nil
+  if localCooldown(a, now) <= 0 then return end
+  self.missReceipt = {
+    source = "native-window-expired", ability = a, character = p.character,
+    at = now, parryStamp = p.parryStamp, flightStamp = p.flightStamp,
+    attempted = false,
+  }
+  D.missSource, D.missReceivedAt = self.missReceipt.source, now
+  D.rescueNativeExpiredAt, D.rescueNativeCooldownMs = p.untilAt, localCooldown(a, now) * 1000
+  log("native-window-expired", "defesa local expirou sem parry")
+end
+
 function guard:rescueEvidence(a, now)
   local receipt = self.missReceipt
-  return a ~= nil and receipt ~= nil and receipt.source == "BallMiss"
-    and receipt.character == player.Character
+  if not (a and receipt and receipt.character == player.Character
     and (receipt.ability == nil or receipt.ability == a)
-    and not receipt.attempted and a:IsOwnerAlive()
+    and not receipt.attempted and a:IsOwnerAlive()) then return false end
+  if receipt.source == "native-window-expired" then
+    return workspace:GetAttribute("GameBallTarget") == uid and localCooldown(a, now) > 0
+  end
+  -- A fatal damage receipt cannot be rescued retroactively.
+  return receipt.source == "BallMiss" and receipt.nonfatal == true
 end
 function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
+  if self:rescueEvidence(ability(), now) and self.missReceipt.source == "native-window-expired" then
+    -- Arm the native Fierce immediately on failed pending prediction; do not
+    -- require a second incoming flight or a damage event first.
+    if target == uid and not (ballData and ballData:GetAttribute("Frozen") == true) then
+      return true, now
+    end
+    return false, nil
+  end
   if not self:rescueEvidence(ability(), now) or not root or f.red ~= true or not s or s.targetId ~= uid
     or s.receivedAt < self.missReceipt.at or s.serverTime <= self.missReceipt.flightStamp
     or target ~= uid or s.locked
@@ -1651,6 +1702,20 @@ function M.bindPressObserver(a)
   local original, own = a.SendPress, rawget(a, "SendPress")
   local function finish(self, value, ...)
     if running then
+      if value == 1 and not spam.ability and workspace:GetAttribute("GameBallTarget") == uid then
+        local now, untilAt, pressAt = clock(), self.PendingPredictUntil, self.PendingPressAt
+        local nativeCall = self.LastDeflectCallAt
+        if finite(untilAt) and finite(pressAt) and finite(nativeCall)
+          and untilAt > now and pressAt >= nativeCall
+          and (not guard.nativePending or guard.nativePending.pressAt ~= pressAt) then
+          local parryStamp = workspace:GetAttribute("LastParryAt")
+          guard.nativePending = { ability = self, character = player.Character,
+            pressAt = pressAt, untilAt = untilAt, parryCount = S.serverParryEvents,
+            parryStamp = finite(parryStamp) and parryStamp or -INF,
+            flightStamp = match.sample and match.sample.serverTime or -INF }
+          D.rescueNativePendingUntil = untilAt
+        end
+      end
       if value == 1 and spam.ability == self then
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
         D.lastSpamLocalRequestAt = clock()
@@ -1901,7 +1966,7 @@ local function parryConfirm()
     S.confirmations = S.confirmations + 1
   end
   table.clear(guard.recovery)
-  guard.missReceipt = nil
+  guard.missReceipt, guard.nativePending = nil, nil
   -- A confirmed parry resets the server cooldown in OnParried.
   spam.cooldownAt, spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil, nil
   wake()
@@ -2361,6 +2426,7 @@ local function evaluate()
     end
     local recoveryAt
     if a then
+      guard:observeNativeMiss(a, now)
       local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
       recoveryAt, D.missLockout = at, blocked
       if missed then
@@ -2370,12 +2436,14 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      -- Fierce eligibility is independent of recovery timers/cooldown receipts.
-      -- The actual miss receipt survives local cooldown recovery.
+      -- Fierce can recover a locally expired native prediction before damage,
+      -- or a later flight after a nonfatal BallMiss.
       local rescueAt
       if guard:rescueEvidence(a, now) then
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client and M.client.Abilities and M.client.Abilities[19]
+        D.rescueAbilityAvailable = type(fierce) == "table" and type(fierce.IsAvailable) == "function"
+          and fierce:IsOwnerAlive() and fierce:IsAvailable(false) or false
         if not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
@@ -2383,6 +2451,7 @@ local function evaluate()
           if due and guard:rescueEvidence(a, clock()) then
             guard:bind()
             guard.missReceipt.attempted = true
+            D.rescueLastSource = guard.missReceipt.source
             guard.fierceCallThread = coroutine.running()
             guard.fierceOwnedUntil = clock() + 5 + guard:padding()
             local ok, result = pcall(fierce.ActivateAndBlock, fierce)
@@ -2615,7 +2684,7 @@ local function resetMatch()
   M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   resetSpam()
   table.clear(guard.recovery)
-  guard.missReceipt = nil
+  guard.missReceipt, guard.nativePending = nil, nil
   table.clear(guard.active)
   guard.fierceCallThread, guard.fierceOwnedUntil = nil, nil
   guard.seededRoot = nil
