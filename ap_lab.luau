@@ -1669,25 +1669,23 @@ do
 
   startSpamMotor = function(a)
     stopSpamMotor()
-    local epoch, elapsed = spamEpoch, 0
+    local epoch, nextAt = spamEpoch, clock()
+    local interval = 1 / CONFIG.spamCps
     spam.motorEpoch = epoch
     D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
     D.spamNominalCps = CONFIG.spamCps
-    motor = track(Run.Heartbeat:Connect(function(dt)
+    motor = track(Run.Heartbeat:Connect(function()
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      -- Accumulate attempts across frames, without replaying long stalls.
-      elapsed = elapsed + math.min(dt, 0.05) * CONFIG.spamCps
-      local attempts = math.floor(elapsed)
-      elapsed = elapsed - attempts
-      for _ = 1, attempts do
-        if not running or spamEpoch ~= epoch or spam.ability ~= a then break end
-        local ok, e = pcall(sendMatch, a)
-        if not ok then
-          S.transportErrors = S.transportErrors + 1
-          report(e)
-          stopSpam("runtime-error")
-          break
-        end
+      local now = clock()
+      if now < nextAt then return end
+      -- At most one attempt per frame. Drop missed slots rather than bursting.
+      -- Anchor the next slot to the actual call, not the old deadline.
+      nextAt = now + interval
+      local ok, e = pcall(sendMatch, a)
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(e)
+        stopSpam("runtime-error")
       end
     end))
   end
