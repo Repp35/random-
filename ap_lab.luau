@@ -373,7 +373,7 @@ local function step(q, dt, goal, h)
   q.p, q.speed, q.curve, q.flight = p, clamp(q.speed + q.accel * dt, 0, q.cap), min(q.curve + dt, q.curveMax), q.flight + dt
   return old, p
 end
-local function predict(f, age, own, velocity, radius, horizon, h)
+local function predict(f, age, own, velocity, radius, horizon, h, apMotion)
   local s = f.sample
   age, horizon = clamp(age, 0, 1), clamp(horizon, 0, 1)
   local radiusSq = radius * radius
@@ -395,7 +395,8 @@ local function predict(f, age, own, velocity, radius, horizon, h)
     f.cache = cache
   end
   local q, count, index = cache.work, floor(age / CONFIG.step), 0
-  local reusable = cache.sample == s and cache.root == own and cache.helpers == h and cache.count <= count
+  local movingHistory = apMotion ~= nil and velocity.Magnitude > 0.01
+  local reusable = not movingHistory and cache.sample == s and cache.root == own and cache.helpers == h and cache.count <= count
   if reusable then
     copyMotion(q, cache.state)
     index = cache.count
@@ -406,10 +407,15 @@ local function predict(f, age, own, velocity, radius, horizon, h)
     q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
   end
   while index < count do
-    step(q, CONFIG.step, own, h)
+    local goal = own
+    if movingHistory then
+      goal = own - velocity * max(0, age - (index + 1) * CONFIG.step)
+    end
+    step(q, CONFIG.step, goal, h)
     index = index + 1
   end
-  if not reusable or cache.count ~= count then
+  -- Motion-dependent reconstruction cannot share the stationary history cache.
+  if not movingHistory and (not reusable or cache.count ~= count) then
     copyMotion(cache.state, q)
     cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
   end
@@ -424,7 +430,15 @@ local function predict(f, age, own, velocity, radius, horizon, h)
   local t, startRoot = 0, own
   while t < horizon - 0.000001 do
     local dt = min(CONFIG.step, horizon - t)
-    local endRoot = own + velocity * min(t + dt, 0.12)
+    local elapsed = t + dt
+    local endRoot
+    if apMotion then
+      -- Sustained horizontal movement throughout the prediction horizon;
+      -- bound vertical extrapolation because jumps/falls are not linear.
+      endRoot = own + apMotion * elapsed + Vector3.new(0, velocity.Y * min(elapsed, 0.12), 0)
+    else
+      endRoot = own + velocity * min(elapsed, 0.12)
+    end
     local a, b = step(q, dt, endRoot, h)
     local hit = contact(a - startRoot, b - endRoot, radiusSq)
     if hit then
@@ -1259,6 +1273,27 @@ function guard:matchEarly(speed, radius, w, early, factor)
   local speedRadius = clamp(1 + floor(speed / CONFIG.apSpeedDivisor), 1, 300)
   local speedLead = max(0, (speedRadius - radius) / max(speed, 1))
   return min(early, max(0, w * (factor or CONFIG.apWindowFactor), speedLead)), speedLead
+end
+
+-- Match AP movement: measured velocity first, use movement intent only
+-- when it agrees with sustained physical retreat (never assume movement at rest).
+function guard:apMovement(s, own, velocity)
+  local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
+  local offset = own - s.position
+  local away = Vector3.new(offset.X, 0, offset.Z)
+  if away.Magnitude <= 0.01 then return horizontal, false end
+  away = away.Unit
+  local retreat = horizontal:Dot(away)
+  local intent = humanoid and humanoid.MoveDirection
+  local walk = humanoid and humanoid.WalkSpeed
+  if vector(intent) and finite(walk) and walk > 0 and intent.Magnitude > 0.1
+    and horizontal.Magnitude >= walk * 0.5 and retreat > 0.5 then
+    local expected = Vector3.new(intent.X, 0, intent.Z) * walk
+    if expected:Dot(away) > retreat and horizontal.Unit:Dot(expected.Unit) > 0.8 then
+      horizontal = expected
+    end
+  end
+  return horizontal, retreat > 0.5
 end
 
 -- Choose once per incoming flight so reevaluations do not shift its deadline randomly.
@@ -2446,9 +2481,21 @@ local function evaluate()
     D.roundTripMs, D.earlyMs, D.rallyWeight, D.windowMs = round and round * 1000 or nil, early * 1000, 0, w * 1000
     D.syncTarget, D.snapshotTarget = M.rep.syncData and M.rep.syncData.TargetPlayerID, s.targetId
   end
-  local lead, start, own = ping + early, clock(), root.Position
+  local own, velocity, apMotion = root.Position, rootVelocity(), nil
+  if not s.training then
+    local retreat
+    apMotion, retreat = guard:apMovement(s, own, velocity)
+    D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
+    if retreat then
+      -- Do not let randomized early timing widen the window during retreat.
+      local normalEarly = guard:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
+      early = min(early, normalEarly)
+    end
+    D.earlyMs = early * 1000
+  end
+  local lead, start = ping + early, clock()
   S.evaluations = S.evaluations + 1
-  local impact = predict(f, age, own, rootVelocity(), radius, max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035))), H)
+  local impact = predict(f, age, own, velocity, radius, max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035))), H, apMotion)
   D.predictionMs, D.timeToImpactMs, D.leadMs = (clock() - start) * 1000, impact and impact * 1000, lead * 1000
   if s.training then
     D.trainingDistance = (s.position + s.velocity * max(0, age) - own).Magnitude
