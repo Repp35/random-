@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 125,
+  spamCps = 170,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1562,6 +1562,52 @@ local function sendMatch(a)
   return M.clientDeflect(a)
 end
 
+function M.restoredSpamDeflect(a)
+  local now = clock()
+  if now - (a.LastDeflectCallAt or -INF) < 0.008 then return false end
+  a.LastDeflectCallAt = now
+  if not a:IsOwnerAlive() then return false end
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  if type(limit) ~= "number" then limit = 50 end
+  if limit <= #a.ClickInstances then return false end
+  table.insert(a.ClickInstances, M.newLocalClick())
+  if a:IsAvailable(true) then
+    a:SetCooldown(a:GetBlockCooldown(), true)
+    M.animation:SendStatus("BlockStatus", 1)
+    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
+    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
+      radius = a.BaseDistance
+    end
+    local predicted = M.ballFeel.TryPredictParry(radius)
+    local speed = M.rep.syncData and M.rep.syncData.Speed
+    speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16)
+    local duration = window(speed, false)
+    if predicted then
+      a:SetCooldown(0, true)
+      a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
+      a.PendingPredictUntil = nil
+    else
+      local pressAt = clock()
+      a.PendingPredictUntil = pressAt + duration
+      a.PendingPredictRange, a.PendingPressAt = radius, pressAt
+    end
+    local feedback = false
+    if not predicted then
+      local distance = a:GetBallDistance() - radius
+      feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
+    end
+    local remaining = a.PendingPredictUntil and max(0, a.PendingPredictUntil - clock()) or 0
+    M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
+  end
+  a:SendPress(1)
+  return true
+end
+
+function M.sendRestoredSpam(a)
+  if not a or not resolveTransport() then error("Deflect transport unavailable", 0) end
+  return M.restoredSpamDeflect(a)
+end
+
 -- cooldown tracking
 local function observeCooldown(now)
   local a = spam.ability
@@ -1925,17 +1971,12 @@ end
 -- One motor, one native method call per scheduled attempt.
 local startSpamMotor
 do
-  local motor, phaseMotor
+  local motor
   stopSpamMotor = function()
     if motor then
       connections[motor] = nil
       motor:Disconnect()
       motor = nil
-    end
-    if phaseMotor then
-      connections[phaseMotor] = nil
-      phaseMotor:Disconnect()
-      phaseMotor = nil
     end
     spam.motorEpoch = nil
   end
@@ -1943,17 +1984,17 @@ do
   startSpamMotor = function(a)
     stopSpamMotor()
     local epoch, nextAt = spamEpoch, clock()
-    local rate = CONFIG.spamCps
-    if rate <= 0 then return end
-    local sending = false
-    spam.motorEpoch = epoch
-    D.spamNominalCps, D.spamEffectiveTargetCps = rate, nil
+    local sampleAt, sampleSent, sampleFrames = nextAt, 0, 0
+    D.spamMeasuredCps, D.spamMeasuredHz, D.spamClashWindowMs = nil, nil, nil
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
-    D.spamLimitWaits, D.spamRejectedCalls = 0, 0
-    local function tick(extraPhase)
+    D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
+    spam.motorEpoch = epoch
+    D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
+    D.spamNominalCps = CONFIG.spamCps
+    motor = track(Run.Heartbeat:Connect(function()
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      -- Additional scheduler phase only does work when a slot is due.
-      if extraPhase and (sending or clock() < nextAt) then return end
+      local now = clock()
+      -- Cancellation is independent of evaluation, cooldown and CPS scheduling.
       local checked, stopped = pcall(checkSpamStop)
       if not checked then
         report(stopped)
@@ -1961,77 +2002,47 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      local now = clock()
-      if sending or now < nextAt then return end
-      -- Use the full native click budget without exceeding it.
-      local limit = M.clientClickLimit()
-      if not finite(limit) or limit <= 0 or type(a.ClickInstances) ~= "table" then
-        D.spamEffectiveTargetCps = 0
-        nextAt = now + 0.05
-        return
+      sampleFrames = sampleFrames + 1
+      local sampleElapsed = now - sampleAt
+      if sampleElapsed >= 0.5 then
+        D.spamMeasuredCps = sampleSent / sampleElapsed
+        D.spamMeasuredHz = sampleFrames / sampleElapsed
+        local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
+        if finite(speed) then
+          local valid, w = pcall(window, speed, false)
+          D.spamClashWindowMs = valid and w * 1000 or nil
+        end
+        sampleAt, sampleSent, sampleFrames = now, 0, 0
       end
-      local budget = max(0, floor(limit))
-      if budget < 1 then
-        D.spamEffectiveTargetCps = 0
-        return
+      if now < nextAt then return end
+      local rate = CONFIG.spamCps
+      D.spamEffectiveTargetCps = rate
+      if rate <= 0 then return end
+      local interval = 1 / rate
+      -- Keep the cadence phase without accumulating a backlog.
+      -- Never send more than one attempt per Heartbeat.
+      nextAt = max(nextAt + interval, now)
+      if D.lastSpamAttemptAt then
+        local gapMs = (now - D.lastSpamAttemptAt) * 1000
+        D.lastSpamAttemptGapMs = gapMs
+        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
       end
-      local effectiveRate = min(rate, budget, 125)
-      local interval = max(0.008, 1 / effectiveRate)
-      D.spamEffectiveTargetCps, D.clientCpsLimit = effectiveRate, limit
-      local count = #a.ClickInstances
-      D.nativeClickCount = count
-      local lastNative = a.LastDeflectCallAt or -INF
-      -- The native minimum gap, not the average pacing interval, controls
-      -- first-click admission after the last regular parry.
-      if now - lastNative < 0.008 then
-        nextAt = lastNative + 0.008
-        return
-      end
-      if count >= budget or count >= limit then
-        D.spamLimitWaits = D.spamLimitWaits + 1
-        -- Discard accumulated timing debt while the native history is full.
-        nextAt = now
-        return
-      end
-      -- Bound phase correction as in the previously stable motor.
-      local slot = nextAt
-      local minimumGap = max(0.008, interval * 0.5)
-      sending = true
-      nextAt = max(slot + interval, now + minimumGap)
-      S.spamAttempts = S.spamAttempts + 1
       D.lastSpamAttemptAt = now
-      -- Spam uses the original native Deflect (including the existing
-      -- over-limit guard), rather than the reconstructed prediction path.
+      S.spamAttempts = S.spamAttempts + 1
       local previous = lastClientClick(a)
-      local ok, failure = pcall(a.Deflect, a)
+      local ok, e = pcall(M.sendRestoredSpam, a)
+      if ok and e == true then sampleSent = sampleSent + 1 end
       local current = lastClientClick(a)
-      local admitted = ok and current ~= nil and current ~= previous
-      sending = false
+      if ok and current ~= nil and current ~= previous then
+        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+        D.lastSpamAdmittedAt = clock()
+      end
       if not ok then
         S.transportErrors = S.transportErrors + 1
-        report(failure)
-        if spamEpoch == epoch and spam.ability == a then stopSpam("runtime-error") end
-      elseif spamEpoch == epoch and spam.ability == a then
-        if admitted == true then
-          S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-          local admittedAt = a.LastDeflectCallAt
-          if not finite(admittedAt) or admittedAt < now then admittedAt = now end
-          D.lastSpamAdmittedAt = admittedAt
-          nextAt = max(slot + interval, admittedAt + minimumGap)
-        else
-          D.spamRejectedCalls = D.spamRejectedCalls + 1
-          -- Respect the regular cadence even when native input is unavailable.
-          local lastCall = a.LastDeflectCallAt
-          nextAt = max(nextAt, finite(lastCall) and lastCall + 0.008 or now + 0.008)
-        end
+        report(e)
+        stopSpam("runtime-error")
       end
-    end
-    motor = track(Run.Heartbeat:Connect(function() tick(false) end))
-    -- Share the exact same clock and in-flight guard across both phases.
-    -- Missed slots are discarded, never replayed in a burst.
-    phaseMotor = track(Run.PreSimulation:Connect(function() tick(true) end))
-    -- First eligible press runs in the activation callback itself.
-    tick(false)
+    end))
   end
 end
 
