@@ -1894,12 +1894,17 @@ end
 -- One motor, one native method call per scheduled attempt.
 local startSpamMotor
 do
-  local motor
+  local motor, phaseMotor
   stopSpamMotor = function()
     if motor then
       connections[motor] = nil
       motor:Disconnect()
       motor = nil
+    end
+    if phaseMotor then
+      connections[phaseMotor] = nil
+      phaseMotor:Disconnect()
+      phaseMotor = nil
     end
     spam.motorEpoch = nil
   end
@@ -1914,8 +1919,10 @@ do
     spam.motorEpoch = epoch
     D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
-    motor = track(Run.Heartbeat:Connect(function()
+    local function tick(extraPhase)
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
+      -- Additional scheduler phase only does work when a slot is due.
+      if extraPhase and (sending or clock() < nextAt) then return end
       local checked, stopped = pcall(checkSpamStop)
       if not checked then
         report(stopped)
@@ -1936,12 +1943,16 @@ do
       if not ok then
         S.transportErrors = S.transportErrors + 1
         report(admitted)
-        stopSpam("runtime-error")
-      elseif admitted == true then
+        if spamEpoch == epoch and spam.ability == a then stopSpam("runtime-error") end
+      elseif admitted == true and spamEpoch == epoch and spam.ability == a then
         S.spamAdmittedLocal = S.spamAdmittedLocal + 1
         D.lastSpamAdmittedAt = clock()
       end
-    end))
+    end
+    motor = track(Run.Heartbeat:Connect(function() tick(false) end))
+    -- Share the exact same clock and in-flight guard across both phases.
+    -- Missed slots are discarded, never replayed in a burst.
+    phaseMotor = track(Run.PreSimulation:Connect(function() tick(true) end))
   end
 end
 
