@@ -2064,34 +2064,25 @@ local function autoSpam(a, now)
       D.spamGateReason = "await-confirmed-reciprocal-return"
       return false
     end
-    local who, other = liveOpponent(entry.partner)
-    if not root or not who or not other then return false end
-    local delta = root.Position - other.Position
-    local distanceSq = delta:Dot(delta)
-    if distanceSq >= CONFIG.clashActivationMaxDistance ^ 2 then return false end
-    -- A confirmed reciprocal return within full clash reach needs no
-    -- additional impact wait. Retain snapshot and ability safety checks.
-    local ballData = child(workspace, "BallData")
-    local reach = range() + range(who) + H.kill
-    local immediate = distanceSq <= reach * reach
-      and not s.locked and not (s.possessed and not s.grace)
-      and (s.speed > 0 or s.grace)
-      and not guard.recovery.miss and not guard:blocked(now)
-      and not (ballData and ballData:GetAttribute("Frozen") == true)
-    local demand, partner, reason
-    if immediate then
-      demand, partner, reason = true, entry.partner, "confirmed-close-return"
-    else
-      demand, partner, reason = pressureEntry(a, now)
-      if not demand and localClash(now) then
-        partner = clash.opponentId
-      end
-    end
-    if partner ~= entry.partner then
-      D.spamGateReason = "await-clash-reach"
+    local demand, partner, reason = pressureEntry(a, now)
+    local standard = not demand and localClash(now)
+    if not standard and not demand then
       return false
     end
+    if standard then
+      partner = clash.opponentId
+    end
+    if partner ~= entry.partner then return false end
     D.spamGateReason = nil
+    local _, other = liveOpponent(partner)
+    if not root or not other then
+      return false
+    end
+    -- Shared admission cap for every gate, including server-grace fallback.
+    local delta = root.Position - other.Position
+    if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+      return false
+    end
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
@@ -2110,7 +2101,6 @@ local function autoSpam(a, now)
   end
   D.spamCps, D.requestedCps = CONFIG.spamCps, CONFIG.spamCps
   if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
-  if spam.ability ~= a then return false end
   D.spamming, D.status = true, "spam de clash local"
   return true
 end
