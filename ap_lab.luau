@@ -542,7 +542,7 @@ for _, key in ipairs({
   S[key] = 0
 end
 local match, feeds, areas, M = feed(), setmetatable({}, { __mode = "k" }), {}, {}
-local H, mode, area, active, root, humanoid, character, ball, block
+local H, mode, area, active, root, humanoid, character, ball, block, tap
 local T = {
   Tag = "TrainingArea",
   DeflectDistance = 8.5,
@@ -1084,7 +1084,7 @@ local function bindTraining()
   local folder = path(RS, "Training/Remotes")
   local state, event = child(folder, "BallState"), child(folder, "Event")
   state, event = remote(state) and state or nil, remote(event) and event or nil
-  block = child(folder, "Block")
+  block, tap = child(folder, "Block"), child(RS, "TouchTap")
   if bindings.trainState and bindings.trainState.object ~= state then
     feeds, trainPending, active, lastEval = setmetatable({}, { __mode = "k" }), 0, nil, -INF
     cancel()
@@ -1922,7 +1922,24 @@ end
 local function dispatch(f, a)
   if f.spent or f.red ~= true or not running then return end
   if mode == "training" then
-    D.status = "defesa prevista; sem envio de treino"
+    if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return end
+    local now = clock()
+    local b = budgets.training
+    local at = max(now, b.last + CONFIG.trainGap, lockout, trainPending)
+    if at > now then schedule(at); return end
+    local shot = reserve(f, now, server())
+    local ok, result = pcall(tap.Fire, tap)
+    D.trainingTransport = "TouchTap"
+    if not ok then
+      release(f, shot)
+      S.transportErrors = S.transportErrors + 1
+      report(result)
+      return
+    end
+    trainPending = now + T.MissCooldown
+    record(b, now, false)
+    S.calls, D.status = S.calls + 1, "defesa solicitada"
+    log("press", mode)
     cancel()
     return
   end
@@ -2205,7 +2222,7 @@ statsFunction = function(includeTrace)
   out.phase, out.spent = active and active.epoch, active and active.spent or false
   out.snapshotTarget, out.target = active and active.sample and active.sample.targetId, active and active.red and uid or nil
   out.matchSources, out.matchAcceptedSources, out.ballColor = table.clone(sources), table.clone(accepted), D.matchColor
-  out.transportReady = mode == "match" and ability() ~= nil
+  out.transportReady = mode == "match" and ability() ~= nil or mode == "training" and tap ~= nil and tap.Parent ~= nil and tap:IsA("BindableEvent") or false
   out.fastTransportReady, out.requestedCps = out.transportReady, CONFIG.clickCps
   out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
