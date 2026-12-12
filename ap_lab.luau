@@ -1910,16 +1910,6 @@ local function autoSpam(a, now)
     D.spamGateReason = "await-local-return"
     return false
   end
-  -- Additional entry condition before all three gates; their checks stay below.
-  local entryWho, entryRoot = liveOpponent(entryPartner)
-  if not root or not entryRoot then return false end
-  local fullRadius = (range() + range(entryWho)) * 1.3
-  local entryDelta = root.Position - entryRoot.Position
-  D.spamActivationRadius = fullRadius
-  if entryDelta:Dot(entryDelta) > fullRadius * fullRadius then
-    D.spamGateReason = "outside-full-radius"
-    return false
-  end
   if spam.blocked and not ((finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))
     or (clash.receivedAt and clash.receivedAt > (spam.stopReceivedAt or INF))) then return false end
   local admitted, partner, reason = localClash(now)
