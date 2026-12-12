@@ -505,7 +505,6 @@ for _, key in ipairs({
   "spamCalls",
   "spamAttempts",
   "spamAdmittedLocal",
-  "spamBudgetWaitFrames",
   "serverParryEvents",
   "spamServerParryEvents",
   "spamStops",
@@ -1044,15 +1043,9 @@ local function matchMiss()
       at = clock(), spamActive = spam.ability ~= nil,
       attempts = S.spamAttempts, admittedLocal = S.spamAdmittedLocal,
       serverParryEvents = S.spamServerParryEvents,
-      budgetWaitFrames = S.spamBudgetWaitFrames,
       lastAttemptAgeMs = D.lastSpamAttemptAt and (clock() - D.lastSpamAttemptAt) * 1000,
       lastAdmittedAgeMs = D.lastSpamAdmittedAt and (clock() - D.lastSpamAdmittedAt) * 1000,
       lastParryEventAgeMs = D.lastServerParryEventAt and (clock() - D.lastServerParryEventAt) * 1000,
-      lastAttemptGapMs = D.lastSpamAttemptGapMs,
-      maxAttemptGapMs = D.maxSpamAttemptGapMs,
-      measuredCps = D.spamMeasuredCps, heartbeatHz = D.spamMeasuredHz,
-      clashWindowMs = D.spamClashWindowMs,
-      nativeClickCount = D.nativeClickCount, clientCpsLimit = D.clientCpsLimit,
       frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
       clashHits = workspace:GetAttribute("ClashHits"),
       previousStopReason = D.spamStopReason,
@@ -1903,17 +1896,14 @@ do
   startSpamMotor = function(a)
     stopSpamMotor()
     local epoch, nextAt = spamEpoch, clock()
-    local sampleAt, sampleSent, sampleFrames = nextAt, 0, 0
-    D.spamMeasuredCps, D.spamMeasuredHz, D.spamClashWindowMs = nil, nil, nil
-    D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
-    D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
+    local rate = CONFIG.spamCps
+    if rate <= 0 then return end
+    local interval = 1 / rate
     spam.motorEpoch = epoch
-    D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
-    D.spamNominalCps = CONFIG.spamCps
+    D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
+    D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
     motor = track(Run.Heartbeat:Connect(function()
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      local now = clock()
-      -- Cancellation is independent of evaluation, cooldown and CPS scheduling.
       local checked, stopped = pcall(checkSpamStop)
       if not checked then
         report(stopped)
@@ -1921,45 +1911,20 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      sampleFrames = sampleFrames + 1
-      local sampleElapsed = now - sampleAt
-      if sampleElapsed >= 0.5 then
-        D.spamMeasuredCps = sampleSent / sampleElapsed
-        D.spamMeasuredHz = sampleFrames / sampleElapsed
-        local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
-        if finite(speed) then
-          local valid, w = pcall(window, speed, false)
-          D.spamClashWindowMs = valid and w * 1000 or nil
-        end
-        sampleAt, sampleSent, sampleFrames = now, 0, 0
-      end
+      local now = clock()
       if now < nextAt then return end
-      local rate = CONFIG.spamCps
-      D.spamEffectiveTargetCps = rate
-      if rate <= 0 then return end
-      local interval = 1 / rate
-      -- Keep the cadence phase without accumulating a backlog.
-      -- Never send more than one attempt per Heartbeat.
+      -- Fixed cadence, one call per cycle; discard overdue slots.
       nextAt = max(nextAt + interval, now)
-      if D.lastSpamAttemptAt then
-        local gapMs = (now - D.lastSpamAttemptAt) * 1000
-        D.lastSpamAttemptGapMs = gapMs
-        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
-      end
-      D.lastSpamAttemptAt = now
       S.spamAttempts = S.spamAttempts + 1
-      local previous = lastClientClick(a)
-      local ok, e = pcall(sendMatch, a)
-      if ok and e == true then sampleSent = sampleSent + 1 end
-      local current = lastClientClick(a)
-      if ok and current ~= nil and current ~= previous then
-        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-        D.lastSpamAdmittedAt = clock()
-      end
+      D.lastSpamAttemptAt = now
+      local ok, admitted = pcall(sendMatch, a)
       if not ok then
         S.transportErrors = S.transportErrors + 1
-        report(e)
+        report(admitted)
         stopSpam("runtime-error")
+      elseif admitted == true then
+        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+        D.lastSpamAdmittedAt = clock()
       end
     end))
   end
