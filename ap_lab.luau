@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 125,
+  spamCps = 50,
   spamExitGrace = 0.15, -- Initial clash protection; no exit-condition debounce.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
