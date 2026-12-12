@@ -1289,6 +1289,31 @@ local function rootVelocity()
   local v = root.AssemblyLinearVelocity
   return vector(v) and v or ZERO
 end
+-- Match presses require the actual target, not the highlight/color or an old
+-- flight. Manifest can change the target and direction in separate updates.
+function guard:targetConfirmed(f)
+  local s, rep = f and f.sample, M.rep
+  local sync = rep and rep.syncData
+  return s ~= nil and s.targetId == uid and not s.locked
+    and workspace:GetAttribute("GameBallTarget") == uid
+    and sync ~= nil and sync.TargetPlayerID == uid and not sync.Locked
+    and rep.latestTargetId == uid
+end
+function guard:manifestSettled(f)
+  local pending = self.manifestPending
+  if not pending then return true end
+  local s, rep = f and f.sample, M.rep
+  local sync = rep and rep.syncData
+  local target = workspace:GetAttribute("GameBallTarget")
+  if not s or s.serverTime <= pending.flightStamp or not sync
+    or not finite(target) or s.targetId ~= target
+    or sync.TargetPlayerID ~= target or rep.latestTargetId ~= target then
+    return false
+  end
+  self.manifestPending = nil
+  D.manifestWaiting = false
+  return true
+end
 -- Both normal AP and miss rescue use precisely the same match timing.
 function guard:matchEarly(speed, radius, w, early, factor)
   local speedRadius = clamp(1 + floor(speed / CONFIG.apSpeedDivisor), 1, 300)
@@ -1383,6 +1408,7 @@ function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
+  if not self:manifestSettled(f) or not self:targetConfirmed(f) then return false, nil end
   if self:rescueEvidence(ability(), now) and self.missReceipt.source == "native-window-expired" then
     -- Arm the native Fierce immediately on failed pending prediction; do not
     -- require a second incoming flight or a damage event first.
@@ -1988,8 +2014,26 @@ local function clashHit(position, by)
     wake()
   end
 end
+-- The Manifest VFX event is broadcast when the ability is used. Invalidate
+-- only the old exchange and wait for a newer synchronized target/trajectory.
+function guard:onManifest()
+  if not running or workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6) then return end
+  self.manifestPending = { flightStamp = match.sample and match.sample.serverTime or -INF }
+  self.nativePending = nil
+  if self.missReceipt and self.missReceipt.source == "native-window-expired" then
+    self.missReceipt = nil
+  end
+  M.closeTargetReceipt = nil
+  D.manifestWaiting, D.lastManifestAt = true, clock()
+  if spam.ability then stopSpam("manifest-retarget") end
+  clash:forget()
+  lastEval = -INF
+  cancel()
+  queueWake()
+end
 local guardedIds = { 4, 19, 25 }
 local guardEvents = {
+  { "manifestRetarget", 9.318024238496386e76, function() guard:onManifest() end },
   { "abilityGuard", 5.520474058077904e76, abilityEvent },
   { "immunityStart", 5.2881199306010444e76, immunityStart },
   { "immunityEnd", 3.5970522122095045e76, immunityEnd },
@@ -2229,6 +2273,7 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
+    if not guard:manifestSettled(match) or not guard:targetConfirmed(match) then return false end
     local close = M.closeTargetReceipt
     if close and (now - close.at >= CONFIG.spamExitGrace or close.ball ~= ball
       or close.character ~= player.Character or workspace:GetAttribute("GameBallTarget") ~= uid
@@ -2335,6 +2380,10 @@ local function dispatch(f, a)
     if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
       return
     end
+    if not guard:manifestSettled(f) or not guard:targetConfirmed(f) then
+      D.status = "aguardando alvo confirmado"
+      return
+    end
     -- Do not reserve a flight if native input cannot currently be admitted.
     if not nativeInputBudget(a, now) then
       D.status = "aguardando entrada nativa: " .. tostring(D.nativeInputReason)
@@ -2416,6 +2465,10 @@ local function evaluate()
     end
     red = readMatch()
     f, a = match, ability()
+    if not guard:manifestSettled(f) then
+      pause("manifest: aguardando nova trajetoria")
+      return
+    end
     if a ~= lastAbility then
       lastAbility, lastManual, lastManualClick = a, a and a.LastDeflectCallAt, lastClientClick(a)
     end
@@ -2719,7 +2772,8 @@ local function resetMatch()
   M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   resetSpam()
   table.clear(guard.recovery)
-  guard.missReceipt, guard.nativePending = nil, nil
+  guard.missReceipt, guard.nativePending, guard.manifestPending = nil, nil, nil
+  D.manifestWaiting = false
   table.clear(guard.active)
   guard.fierceCallThread, guard.fierceOwnedUntil = nil, nil
   guard.seededRoot = nil
@@ -2775,7 +2829,7 @@ track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
   M.closeTargetPrevious = target
   if target ~= previous then
     M.closeTargetReceipt = nil
-    if running and not spam.ability and target == uid and finite(previous)
+    if running and not spam.ability and not guard.manifestPending and target == uid and finite(previous)
       and previous ~= uid and previous ~= 0
       and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
       local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
