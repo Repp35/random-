@@ -32,8 +32,8 @@ local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 150,
-  clashEntryMargin = 6,
-  clashReactionReach = 10,
+  clashEntryMargin = 1,
+  clashReactionReach = 0,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -52,8 +52,8 @@ local CONFIG = {
   spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashActivationMaxDistance = 48,
-  clashPlayerDistance = 42,
+  clashActivationMaxDistance = 41,
+  clashPlayerDistance = 36,
 }
 
 -- helpers
@@ -498,7 +498,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { spamMotorReady = true, version = "8.26.0-LocalReturnEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "8.26.1-SmallRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
