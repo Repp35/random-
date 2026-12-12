@@ -496,7 +496,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
-local D = { spamMotorReady = true, version = "8.27.1-FullRadiusEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "8.27.2-LayeredRadiusCheck", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1297,7 +1297,7 @@ local function localClash(now)
   if s and (s.locked or (s.possessed and not s.grace)) then return end
   local who, other = liveOpponent(id)
   if not who then return end
-  local reach = range() + range(who)
+  local reach = min(CONFIG.clashActivationMaxDistance, range() + range(who) + H.kill)
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
   local position = ball and ball.Parent and ball.Position
@@ -1905,8 +1905,19 @@ local function autoSpam(a, now)
   local ballData = child(workspace, "BallData")
   if not ball or not ball.Parent or (ballData and ballData:GetAttribute("Frozen") == true) then return false end
   readClash(now)
-  if not returnedPass(now) then
+  local entryPartner = returnedPass(now)
+  if not entryPartner then
     D.spamGateReason = "await-local-return"
+    return false
+  end
+  -- Additional entry condition before all three gates; their checks stay below.
+  local entryWho, entryRoot = liveOpponent(entryPartner)
+  if not root or not entryRoot then return false end
+  local fullRadius = range() + range(entryWho)
+  local entryDelta = root.Position - entryRoot.Position
+  D.spamActivationRadius = fullRadius
+  if entryDelta:Dot(entryDelta) > fullRadius * fullRadius then
+    D.spamGateReason = "outside-full-radius"
     return false
   end
   if spam.blocked and not ((finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))
@@ -1914,17 +1925,11 @@ local function autoSpam(a, now)
   local admitted, partner, reason = localClash(now)
   if not admitted then admitted, partner, reason = historyEntry(a, now) end
   if not admitted then admitted, partner, reason = pressureEntry(a, now) end
-  if not admitted or not finite(partner) then return false end
-  local who, other = liveOpponent(partner)
+  if not admitted or not finite(partner) or partner ~= entryPartner then return false end
+  local _, other = liveOpponent(partner)
   if not root or not other then return false end
-  -- Shared by every gate: the two effective parry radii must touch.
-  local fullRadius = range() + range(who)
   local delta = root.Position - other.Position
-  D.spamEntryReach, D.spamActivationRadius = fullRadius, fullRadius
-  if delta:Dot(delta) > fullRadius * fullRadius then
-    D.spamGateReason = "outside-full-radius"
-    return false
-  end
+  if delta:Dot(delta) > CONFIG.clashActivationMaxDistance ^ 2 then return false end
   resetSpam()
   spam.ability, spam.partnerId, spam.clickAt = a, partner, now
   bindDeflectCooldown(a)
