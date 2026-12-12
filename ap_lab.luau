@@ -1301,12 +1301,19 @@ end
 -- AP Lab decides when the clash ends; Deflect owns all input validation.
 local function spamExitReason(a, now)
   now = now or clock()
-  if not root or not root.Parent or root.Parent ~= player.Character or not a:IsOwnerAlive() then
+  if not root or not root.Parent or root.Parent ~= player.Character
+    or not humanoid or humanoid.Health <= 0 or not a:IsOwnerAlive() then
     return "owner-dead"
+  end
+  if ability() ~= a then return "transport-unavailable" end
+  if workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6) then
+    return "match-ended"
   end
   if not ball or not ball.Parent or not ball:IsA("BasePart") then return "ball-unavailable" end
   local currentBall = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
   if currentBall ~= ball then return "ball-unavailable" end
+  local ballData = child(workspace, "BallData")
+  if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
   local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
   if not who then return unavailable end
   if spam.targetCharacter and spam.targetCharacter ~= who.Character then return "player-unavailable" end
@@ -1326,9 +1333,13 @@ local function spamExitReason(a, now)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
-  -- Soft exits cannot interrupt a clash while the opponent is inside the hold radius.
-  if D.spamDistanceSq <= keepRadius * keepRadius then return nil end
-  return "player-far"
+  if D.spamDistanceSq > keepRadius * keepRadius then return "player-far" end
+  -- A confirmed outbound ball far beyond the clash is no longer a close rally,
+  -- even when the two characters remain near each other.
+  if finite(target) and target ~= uid and D.spamBallDistanceSq > (fullRadius * 2)^2 then
+    return "ball-far"
+  end
+  return nil
 end
 
 local function checkSpamStop()
@@ -1502,9 +1513,12 @@ stopSpam = function(reason)
   return true
 end
 local function playerDied(who)
-  if mode ~= "match" or not spam.ability or not who or who.UserId ~= spam.partnerId then
+  if mode ~= "match" or not spam.ability or not who then return end
+  if who == player then
+    stopSpam("owner-dead")
     return
   end
+  if who.UserId ~= spam.partnerId then return end
   readClash(clock())
   stopSpam("player-death")
   spam.stopStamp, D.spamDeathUserId = max(spam.stopStamp or -INF, server()), who and who.UserId or nil
@@ -1771,6 +1785,14 @@ do
     motor = track(Run.Heartbeat:Connect(function()
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
+      -- Cancellation is independent of evaluation, cooldown and CPS scheduling.
+      local checked, stopped = pcall(checkSpamStop)
+      if not checked then
+        report(stopped)
+        if spam.ability == a then stopSpam("runtime-error") end
+        return
+      end
+      if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       if now < nextAt then return end
       local allowed, cap = nativeInputBudget(a, now)
       local rate = min(CONFIG.spamCps, cap)
@@ -2125,9 +2147,8 @@ wake = function()
     return
   end
   if busy then
-    -- During evaluation, keep cancellation responsive to yielding callbacks.
-    -- Otherwise evaluate/autoSpam performs the exit check itself; repeating
-    -- it here used to run the same prediction twice per wake.
+    -- Keep cancellation responsive to yielding callbacks.
+    -- The motor also checks exits independently before sending.
     local ok, e = xpcall(checkSpamStop, debug.traceback)
     if not ok then
       if spam.ability then stopSpam("runtime-error") else cancel() end
@@ -2220,6 +2241,13 @@ local function resetMatch()
 end
 local function invalidateClash()
   clash.dirty = true
+  if spam.ability then
+    local ok, e = pcall(checkSpamStop)
+    if not ok then
+      report(e)
+      if spam.ability then stopSpam("runtime-error") end
+    end
+  end
   wake()
 end
 for _, a in ipairs(Tags:GetTagged(T.Tag)) do
