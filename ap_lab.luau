@@ -1449,8 +1449,8 @@ local function resolveTransport()
     and type(a.ClickInstances) == "table"
     and M.ballFeel and M.animation and M.bindables and M.deflect
   D.transportReady = ready and true or false
-  D.matchTransport, D.requestedCps = "Deflect client uncapped", CONFIG.clickCps
-  D.localClickLimitRemoved = D.transportReady
+  D.matchTransport, D.requestedCps = "Deflect client limited", CONFIG.clickCps
+  D.localClickLimitRemoved = false
   return D.transportReady
 end
 
@@ -1469,11 +1469,16 @@ function M.newLocalClick()
   return setmetatable({ Time = 1 }, M.localClickMeta)
 end
 
-local function sendMatch(a)
-  if not a or not resolveTransport() then error("Deflect transport unavailable", 0) end
-  if not a:IsOwnerAlive() then return false end
+-- Client Deflect behavior from the dump: keep admission rules, but an
+-- over-limit attempt is a no-op instead of triggering the local penalty.
+function M.clientDeflect(a)
   local now = clock()
+  if now - (a.LastDeflectCallAt or -INF) < 0.008 then return false end
   a.LastDeflectCallAt = now
+  if not a:IsOwnerAlive() then return false end
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  if type(limit) ~= "number" then limit = 50 end
+  if limit <= #a.ClickInstances then return false end
   table.insert(a.ClickInstances, M.newLocalClick())
   if a:IsAvailable(true) then
     a:SetCooldown(a:GetBlockCooldown(), true)
@@ -1505,6 +1510,11 @@ local function sendMatch(a)
   end
   a:SendPress(1)
   return true
+end
+
+local function sendMatch(a)
+  if not a or not resolveTransport() then error("Deflect transport unavailable", 0) end
+  return M.clientDeflect(a)
 end
 
 -- cooldown tracking
@@ -1909,7 +1919,6 @@ do
       if now < nextAt then return end
       local rate = CONFIG.spamCps
       D.spamEffectiveTargetCps = rate
-      D.clientCpsLimit, D.nativeClickCount = workspace:GetAttribute("CPS_LIMIT"), #a.ClickInstances
       if rate <= 0 then return end
       local interval = 1 / rate
       -- Keep the cadence phase without accumulating a backlog.
@@ -2053,6 +2062,11 @@ local function dispatch(f, a)
     release(f, shot)
     S.transportErrors = S.transportErrors + 1
     report(result)
+    return
+  end
+  if not training and result == false then
+    release(f, shot)
+    D.status = "defesa nao admitida"
     return
   end
   if training then
