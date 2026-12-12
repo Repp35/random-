@@ -1046,6 +1046,9 @@ local function matchMiss()
       lastAttemptAgeMs = D.lastSpamAttemptAt and (clock() - D.lastSpamAttemptAt) * 1000,
       lastAdmittedAgeMs = D.lastSpamAdmittedAt and (clock() - D.lastSpamAdmittedAt) * 1000,
       lastParryEventAgeMs = D.lastServerParryEventAt and (clock() - D.lastServerParryEventAt) * 1000,
+      effectiveTargetCps = D.spamEffectiveTargetCps,
+      nativeClickCount = D.nativeClickCount, clientCpsLimit = D.clientCpsLimit,
+      limitWaits = D.spamLimitWaits, rejectedCalls = D.spamRejectedCalls,
       frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
       clashHits = workspace:GetAttribute("ClashHits"),
       previousStopReason = D.spamStopReason,
@@ -1445,10 +1448,13 @@ end
 
 -- Keep the native rate limit in both input paths. During a clash, exceeding
 -- it must discard the input rather than run the native fake-deflect branch.
-function M.clientClickLimitReached(a)
+function M.clientClickLimit()
   local limit = workspace:GetAttribute("CPS_LIMIT")
   if type(limit) ~= "number" then limit = 50 end
-  return limit <= #a.ClickInstances
+  return limit
+end
+function M.clientClickLimitReached(a)
+  return M.clientClickLimit() <= #a.ClickInstances
 end
 
 M.clientPenaltyHooks = setmetatable({}, { __mode = "k" })
@@ -1939,11 +1945,11 @@ do
     local epoch, nextAt = spamEpoch, clock()
     local rate = CONFIG.spamCps
     if rate <= 0 then return end
-    local interval = 1 / rate
     local sending = false
     spam.motorEpoch = epoch
-    D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
+    D.spamNominalCps, D.spamEffectiveTargetCps = rate, nil
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
+    D.spamLimitWaits, D.spamRejectedCalls = 0, 0
     local function tick(extraPhase)
       if not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       -- Additional scheduler phase only does work when a slot is due.
@@ -1957,8 +1963,29 @@ do
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
       if sending or now < nextAt then return end
-      -- Each interval begins at the actual call, not a missed schedule slot.
-      -- Never compress the next interval to compensate for lateness.
+      -- Respect the live native one-second budget; reserve one ordinary-input slot.
+      local limit = M.clientClickLimit()
+      if not finite(limit) or limit <= 0 or type(a.ClickInstances) ~= "table" then
+        D.spamEffectiveTargetCps = 0
+        nextAt = now + 0.05
+        return
+      end
+      local budget = max(1, floor(limit) - 1)
+      local effectiveRate = min(rate, budget, 125)
+      local interval = max(0.008, 1 / effectiveRate)
+      D.spamEffectiveTargetCps, D.clientCpsLimit = effectiveRate, limit
+      local count = #a.ClickInstances
+      D.nativeClickCount = count
+      local lastNative = a.LastDeflectCallAt or -INF
+      if now - lastNative < interval then
+        nextAt = lastNative + interval
+        return
+      end
+      if count >= budget or count >= limit then
+        D.spamLimitWaits = D.spamLimitWaits + 1
+        return
+      end
+      -- No backlog and no changes to native click history or cooldowns.
       sending = true
       nextAt = now + interval
       S.spamAttempts = S.spamAttempts + 1
@@ -1969,9 +1996,13 @@ do
         S.transportErrors = S.transportErrors + 1
         report(admitted)
         if spamEpoch == epoch and spam.ability == a then stopSpam("runtime-error") end
-      elseif admitted == true and spamEpoch == epoch and spam.ability == a then
-        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
-        D.lastSpamAdmittedAt = clock()
+      elseif spamEpoch == epoch and spam.ability == a then
+        if admitted == true then
+          S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+          D.lastSpamAdmittedAt = clock()
+        else
+          D.spamRejectedCalls = D.spamRejectedCalls + 1
+        end
       end
     end
     motor = track(Run.Heartbeat:Connect(function() tick(false) end))
