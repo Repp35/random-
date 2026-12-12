@@ -1820,6 +1820,23 @@ local function autoSpam(a, now)
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
+    -- Every initial entry must follow a confirmed reciprocal exchange.
+    -- A predicted return, grace snapshot or isolated opponent hit is not
+    -- sufficient evidence that we have already received/parried the ball.
+    local s, entry = match.sample, clash.entry
+    local stamp = server()
+    local incoming = workspace:GetAttribute("GameBallTarget") == uid
+      and match.red == true and s and s.targetId == uid
+      and fresh(s, now, stamp)
+      and finite(clash.stamp) and s.serverTime >= clash.stamp
+      and s.serverTime > (match.departureFloor or -INF)
+    if not incoming or not entry or not clash.ownAt
+      or now - entry.at > entry.lifetime
+      or now - clash.ownAt > CONFIG.clashTargetAge
+      or clash.by ~= entry.partner or clash.target ~= uid then
+      D.spamGateReason = "await-confirmed-reciprocal-return"
+      return false
+    end
     local demand, partner, reason = pressureEntry(a, now)
     local standard = not demand and localClash(now)
     if not standard and not demand then
@@ -1828,6 +1845,8 @@ local function autoSpam(a, now)
     if standard then
       partner = clash.opponentId
     end
+    if partner ~= entry.partner then return false end
+    D.spamGateReason = nil
     local _, other = liveOpponent(partner)
     if not root or not other then
       return false
