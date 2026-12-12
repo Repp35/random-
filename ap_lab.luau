@@ -32,7 +32,7 @@ local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 125,
-  spamExitGrace = 0.15, -- Continuous preventive gate evidence before hold/stop.
+  spamExitGrace = 0.15, -- Initial clash protection; no exit-condition debounce.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -1501,7 +1501,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
   return nil
 end
 
--- Debounce only predictive/replication exit conditions, not authoritative stops.
+-- Protect the first 150 ms of the clash only, never restart on a gate failure.
 local function spamExitDecision(a, now, observedActive, observedSource)
   now = now or clock()
   local reason, action = spamExitReason(a, now, observedActive, observedSource)
@@ -1510,16 +1510,20 @@ local function spamExitDecision(a, now, observedActive, observedSource)
     or reason == "return-outside-window" or reason == "ball-far"
     or reason == "flight-stale" or reason == "target-unconfirmed"
     or reason == "flight-target-transition" or reason == "flight-unavailable"
-  if not preventive then
-    spam.preventiveExitAt = nil
-    D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
-    return reason, action
+  local started = spam.clashGraceStartedAt or spam.clickAt or now
+  if not spam.nativeGraceStamp and M.game and M.game:IsInClash(player) then
+    local stamp = workspace:GetAttribute("ClashStartedAt")
+    local hits = workspace:GetAttribute("ClashHits")
+    if finite(stamp) and stamp > 0 and finite(hits) and hits >= 2 then
+      started = now - max(0, server() - stamp)
+      spam.nativeGraceStamp = stamp
+    end
   end
-  spam.preventiveExitAt = spam.preventiveExitAt or now
-  local elapsed = max(0, now - spam.preventiveExitAt)
-  D.spamExitPendingReason = reason
-  D.spamExitGraceRemainingMs = max(0, CONFIG.spamExitGrace - elapsed) * 1000
-  if elapsed < CONFIG.spamExitGrace then return nil, nil end
+  spam.clashGraceStartedAt = started
+  local remaining = max(0, CONFIG.spamExitGrace - max(0, now - started))
+  D.spamExitGraceRemainingMs = remaining * 1000
+  D.spamExitPendingReason = preventive and remaining > 0 and reason or nil
+  if preventive and remaining > 0 then return nil, nil end
   return reason, action
 end
 
@@ -1706,7 +1710,7 @@ stopSpam = function(reason)
     marginMs = D.spamGateMarginMs, pendingMs = D.spamGatePendingMs }
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
   spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil
-  spam.preventiveExitAt = nil
+  spam.clashGraceStartedAt, spam.nativeGraceStamp = nil, nil
   D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
