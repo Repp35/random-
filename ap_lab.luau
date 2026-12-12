@@ -373,7 +373,7 @@ local function step(q, dt, goal, h)
   q.p, q.speed, q.curve, q.flight = p, clamp(q.speed + q.accel * dt, 0, q.cap), min(q.curve + dt, q.curveMax), q.flight + dt
   return old, p
 end
-local function predict(f, age, own, velocity, radius, horizon, h, apMotion)
+local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stationaryFuture)
   local s = f.sample
   age, horizon = clamp(age, 0, 1), clamp(horizon, 0, 1)
   local radiusSq = radius * radius
@@ -432,7 +432,10 @@ local function predict(f, age, own, velocity, radius, horizon, h, apMotion)
     local dt = min(CONFIG.step, horizon - t)
     local elapsed = t + dt
     local endRoot
-    if apMotion then
+    if stationaryFuture then
+      -- AP's stationary baseline must never rely on future player movement.
+      endRoot = own
+    elseif apMotion then
       -- Sustained horizontal movement throughout the prediction horizon;
       -- bound vertical extrapolation because jumps/falls are not linear.
       endRoot = own + apMotion * elapsed + Vector3.new(0, velocity.Y * min(elapsed, 0.12), 0)
@@ -2564,7 +2567,21 @@ local function evaluate()
   end
   local lead, start = ping + early, clock()
   S.evaluations = S.evaluations + 1
-  local impact = predict(f, age, own, velocity, radius, max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035))), H, apMotion)
+  local horizon = max(0.06, lead + (s.training and frame * 2 or max(frame * 2, 0.035)))
+  local impact
+  if s.training then
+    impact = predict(f, age, own, velocity, radius, horizon, H)
+  else
+    -- Both simulations start at the same current player position and reconstruct
+    -- the same elapsed ball trajectory. Only their future player paths differ.
+    -- A movement prediction may delay a click, never advance it.
+    local stationary = predict(f, age, own, velocity, radius, horizon, H, apMotion, true)
+    local moving = stationary ~= nil and predict(f, age, own, velocity, radius, horizon, H, apMotion) or nil
+    D.apStationaryImpactMs = stationary and stationary * 1000 or nil
+    D.apMovingImpactMs = moving and moving * 1000 or nil
+    impact = stationary ~= nil and moving ~= nil and max(stationary, moving) or nil
+    D.apMotionDelayMs = impact and (impact - stationary) * 1000 or nil
+  end
   D.predictionMs, D.timeToImpactMs, D.leadMs = (clock() - start) * 1000, impact and impact * 1000, lead * 1000
   if s.training then
     D.trainingDistance = (s.position + s.velocity * max(0, age) - own).Magnitude
