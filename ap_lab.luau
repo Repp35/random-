@@ -307,9 +307,6 @@ local function recover(f, g, a, now, window, padding, spamActive)
     end
   end
   if cd <= 0 and not blocked then
-    if g.confirmedMiss and f.spent and not f.shot and f.red == true then
-      f.spent, f.epoch, rearmed = false, f.epoch + 1, true
-    end
     g.started, g.deadline, g.miss, g.rescueAttempted, g.confirmedMiss = nil, nil, nil, nil, nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
@@ -1269,7 +1266,7 @@ function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.confirmedMiss or not root or f.red ~= true or not s or s.targetId ~= uid
+  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
     or (finite(target) and target ~= uid) or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or (ballData and ballData:GetAttribute("Frozen") == true) then
@@ -2120,8 +2117,7 @@ local function evaluate()
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         local rescueAt
-        if guard.recovery.confirmedMiss and not guard.recovery.rescueAttempted
-          and localCooldown(a, now) > 0
+        if guard.recovery.miss and not guard.recovery.rescueAttempted
           and not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
