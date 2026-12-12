@@ -1485,25 +1485,6 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
--- Read the native input budget without changing any native validation/state.
--- Keep one slot free when possible for manual input and scheduling jitter.
-local function nativeInputBudget(a, now)
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  limit = finite(limit) and max(0, floor(limit)) or 50
-  local cap = limit > 1 and limit - 1 or limit
-  local clicks = a and a.ClickInstances
-  local count = type(clicks) == "table" and #clicks or nil
-  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
-  if cap <= 0 or count == nil or count >= cap then
-    D.nativeInputWaiting = true
-    return false, cap
-  end
-  local last = a.LastDeflectCallAt
-  local ready = not finite(last) or now - last >= 0.008
-  D.nativeInputWaiting = not ready
-  return ready, cap
-end
-
 -- Keep the original mouse handler intact. Only automated calls may use
 -- a private copy of Deflect with its two input-focus dependencies replaced.
 local function sendMatch(a)
@@ -1923,8 +1904,9 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- One native Deflect call per admitted attempt, respecting the native input budget.
--- A single yielding worker; no per-frame bursts or accumulated backlog.
+-- Fixed nominal call rate. Native Deflect alone decides whether to accept each call.
+-- Fractional frame credit preserves the target across normal scheduler frame rates.
+-- Discard long stalls rather than replaying an accumulated backlog.
 stopSpamMotor = function()
   local thread = M.spamThread
   M.spamThread = nil
@@ -1933,32 +1915,36 @@ end
 local function startSpamMotor(a)
   stopSpamMotor()
   local epoch = spamEpoch
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, 0
+  local rate = CONFIG.spamCps
+  D.spamNominalCps, D.spamEffectiveTargetCps = rate, rate
   D.spamInputMethod, D.spamMode, D.spamPower = "native Deflect", "CPS", 1
   D.lastSpamAdmittedAt, D.maxSpamAttemptGapMs = nil, nil
   D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
   D.spamRequestCps, D.spamConfirmedCps = 0, 0
   M.spamThread = task.spawn(function()
     local sampleAt, count = clock(), 0
+    local tickAt, credit = sampleAt, 1
     local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
     while running and epoch == spamEpoch and spam.ability == a do
       local checked, stopped = pcall(checkSpamStop)
       if not checked then report(stopped); stopSpam("runtime-error"); return end
       if stopped then return end
       local now = clock()
-      local allowed, cap = nativeInputBudget(a, now)
-      local rate = min(CONFIG.spamCps, cap, 1 / 0.008)
-      D.spamEffectiveTargetCps = rate
-      local interval = max(0.008, 1 / max(1, rate))
-      if allowed and rate > 0 then
+      credit = credit + min(max(0, now - tickAt), 0.05) * rate
+      tickAt = now
+      local attempts = floor(credit)
+      credit = credit - attempts
+      for _ = 1, attempts do
+        if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+        local at = clock()
         if D.lastSpamAttemptAt then
-          D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000
+          D.lastSpamAttemptGapMs = (at - D.lastSpamAttemptAt) * 1000
           D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, D.lastSpamAttemptGapMs)
         end
-        D.lastSpamAttemptAt = now
+        D.lastSpamAttemptAt = at
         S.spamAttempts = S.spamAttempts + 1
         local previous = lastClientClick(a)
-        local ok, err = pcall(sendMatch, a)
+        local ok, err = pcall(a.Deflect, a)
         local current = lastClientClick(a)
         if ok and current ~= nil and current ~= previous then
           S.spamAdmittedLocal = S.spamAdmittedLocal + 1
@@ -1970,10 +1956,7 @@ local function startSpamMotor(a)
           stopSpam("runtime-error")
           return
         end
-        if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
         count = count + 1
-      else
-        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
       end
       local elapsed = clock() - sampleAt
       if elapsed >= 0.5 then
@@ -1983,11 +1966,10 @@ local function startSpamMotor(a)
         sampleAt, count = clock(), 0
         sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
       end
-      task.wait(allowed and rate > 0 and max(0, interval - (clock() - now)) or 0)
+      task.wait()
     end
   end)
 end
-
 
 -- Auto spam: confirmed reciprocal admission only.
 local function autoSpam(a, now)
