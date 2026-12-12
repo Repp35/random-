@@ -274,11 +274,11 @@ local function recover(f, g, a, now, window, padding)
     end
     g.deadline = max(g.deadline, pending + padding, predicted)
   end
-  local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
-  if missed then
-    g.miss = true
-  end
-  local blocked, rearmed, nextAt = g.miss == true and (cd > 0 or max(pending, predicted) > now), false, nil
+  -- A local timeout controls recovery only; it is never a confirmed miss.
+  local missed = cd > 0 and now >= (g.deadline or INF) and not g.timedOut
+  if missed then g.timedOut = true end
+  local blocked, rearmed, nextAt = (g.timedOut == true or g.confirmedMiss == true)
+    and (cd > 0 or max(pending, predicted) > now), false, nil
   local shot = f.shot
   if f.spent and shot and not shot.confirmed then
     local expires = max(shot.expires or (shot.at + window + 0.15 + padding), pending + padding, predicted)
@@ -290,7 +290,7 @@ local function recover(f, g, a, now, window, padding)
     end
   end
   if cd <= 0 and not blocked then
-    g.started, g.deadline, g.miss, g.rescueAttempted, g.confirmedMiss = nil, nil, nil, nil, nil
+    g.started, g.deadline, g.timedOut, g.miss, g.confirmedMiss = nil, nil, nil, nil, nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
   end
@@ -1030,8 +1030,19 @@ local function trainingEvent(kind, a, owner)
   end
   wake()
 end
-local function matchMiss()
-  if mode == "match" then
+-- The same dedicated notification used by the native BallFeel.OnMiss.
+-- No UI, local prediction expiration or cooldown event may create this receipt.
+local function matchMiss(nonfatal, lastDeflector)
+  if running and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
+    local a = ability()
+    guard.missReceipt = {
+      ability = a, character = player.Character, at = clock(),
+      flightStamp = match.sample and match.sample.serverTime or -INF,
+      parryStamp = workspace:GetAttribute("LastParryAt"),
+      source = "BallMiss", attempted = false,
+    }
+    D.missSource, D.missReceivedAt = "BallMiss", guard.missReceipt.at
+    D.missNonfatal, D.missLastDeflector = nonfatal == true, lastDeflector
     S.misses = S.misses + 1
     D.lastMissDiagnostic = {
       at = clock(), spamActive = spam.ability ~= nil,
@@ -1046,11 +1057,12 @@ local function matchMiss()
       previousStopReason = D.spamStopReason,
     }
     match.spent = true
-    guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = ability(), true, true
+    guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = a, true, true
     D.missLockout = true
-    stopSpam("confirmed-miss")
+    if spam.ability then stopSpam("confirmed-miss") end
     spam.stopStamp = max(spam.stopStamp or -INF, server())
-    wake()
+    lastEval = -INF
+    queueWake()
   end
 end
 local function bindRemote(key, object, callback)
@@ -1242,18 +1254,18 @@ function guard:matchEarly(speed, radius, w, early)
 end
 -- Fierce requires server-corroborated recovery, not a local timeout alone.
 function guard:rescueEvidence(a, now)
-  local g, lock = self.recovery, self.fierceServerLock
-  return a ~= nil and g.ability == a and g.miss == true
-    and finite(g.started) and finite(g.deadline) and now >= g.deadline
-    and lock ~= nil and lock.ability == a and lock.at >= g.started - 0.02
-    and lock.untilAt > now and localCooldown(a, now) > 0
-    and a:IsOwnerAlive() and a:IsAvailable(true) == false
+  local receipt = self.missReceipt
+  return a ~= nil and receipt ~= nil and receipt.source == "BallMiss"
+    and receipt.character == player.Character
+    and (receipt.ability == nil or receipt.ability == a)
+    and not receipt.attempted and a:IsOwnerAlive()
 end
 function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
   if not self:rescueEvidence(ability(), now) or not root or f.red ~= true or not s or s.targetId ~= uid
+    or s.receivedAt < self.missReceipt.at or s.serverTime <= self.missReceipt.flightStamp
     or target ~= uid or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or (ballData and ballData:GetAttribute("Frozen") == true) then
@@ -1426,14 +1438,18 @@ local function spamExitReason(a, now, observedActive, observedSource)
   if observedSource ~= nil then
     D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
   end
-  if not M.game or not M.game:IsInClash(player) then
+  local stamp, s = server(), match.sample
+  -- Replication can deliver target and flight snapshots in separate callbacks.
+  -- Hold the sender without clearing reciprocal admission during that transition.
+  if not fresh(s, now, stamp) then return "flight-stale", "hold" end
+  if target ~= uid and target ~= spam.partnerId then return "target-unconfirmed", "hold" end
+  if s.targetId ~= target then return "flight-target-transition", "hold" end
+  if s.locked or not finite(s.speed) or s.speed <= 0 then return "flight-unavailable", "hold" end
+  local nativeClash = M.game and M.game:IsInClash(player)
+  if nativeClash then spam.nativeClashSeen = true end
+  if spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
     return "native-clash-ended"
   end
-  local stamp, s = server(), match.sample
-  if not fresh(s, now, stamp) then return "flight-stale" end
-  if target ~= uid and target ~= spam.partnerId then return "target-unconfirmed" end
-  if s.targetId ~= target then return "flight-target-transition" end
-  if s.locked or not finite(s.speed) or s.speed <= 0 then return "flight-unavailable" end
   local w = window(s.speed, false)
   local margin = max(CONFIG.step, frame * 0.5) + min(jitter * 2, 0.05)
   D.spamGateWindowMs, D.spamGateMarginMs = w * 1000, margin * 1000
@@ -1448,7 +1464,9 @@ local function spamExitReason(a, now, observedActive, observedSource)
     local lead = min(1, max(0, ping) + usable)
     local impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), radius, lead, H)
     D.spamGateImpactMs = impact and impact * 1000 or nil
-    if impact == nil or impact > lead then return "incoming-outside-window" end
+    if impact == nil or impact > lead then
+      return "incoming-outside-window", spam.inFullRadius and "hold" or "stop"
+    end
     -- A still-pending native prediction is not confirmation. If its deadline
     -- is already too short for this same incoming flight, hand off to AP.
     local pendingUntil, pressedAt = a.PendingPredictUntil, a.PendingPressAt
@@ -1458,7 +1476,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
       local remaining = pendingUntil - now
       D.spamGatePendingMs = remaining * 1000
       if remaining <= margin and impact > max(0, remaining) then
-        return "pending-window-expiring"
+        return "pending-window-expiring", spam.inFullRadius and "hold" or "stop"
       end
     end
   else
@@ -1472,7 +1490,9 @@ local function spamExitReason(a, now, observedActive, observedSource)
       - speedCap * max(0, stamp - s.serverTime) - movement)
     local earliestReturn = (separation + outbound) / speedCap
     D.spamGateReturnMs = earliestReturn * 1000
-    if earliestReturn > usable + max(0, ping) then return "return-outside-window" end
+    if earliestReturn > usable + max(0, ping) then
+      return "return-outside-window", spam.inFullRadius and "hold" or "stop"
+    end
     if not spam.inFullRadius and D.spamBallDistanceSq > (fullRadius * 2)^2 then
       return "ball-far"
     end
@@ -1483,13 +1503,18 @@ end
 local function checkSpamStop(now, observedActive, observedSource)
   local a = spam.ability
   if not a then return false end
-  local reason = spamExitReason(a, now, observedActive, observedSource)
+  local reason, action = spamExitReason(a, now, observedActive, observedSource)
+  D.spamGate, D.spamGateReason = reason and (action or "stop") or "run", reason
+  if action == "hold" then
+    D.spamming = false
+    return false
+  end
   if reason then
-    D.spamGate, D.spamGateReason = "stop", reason
     local stopped = stopSpam(reason)
     queueWake()
     return stopped
   end
+  D.spamming = true
   return false
 end
 
@@ -1717,16 +1742,6 @@ end
 -- ability events
 local function abilityEvent(id, event, remaining)
   if id == 1 then
-    -- Independent evidence for Fierce; never changes the normal AP or spam cooldown.
-    if event == 5.93848805167512e76 and finite(remaining) then
-      local observedAt, a = clock(), ability()
-      guard.fierceServerLock = remaining > 0 and a
-        and { ability = a, at = observedAt, untilAt = observedAt + remaining } or nil
-      if not spam.ability then queueWake() end
-    elseif event == 6.60750295352893e76 then
-      guard.fierceServerLock = nil
-      if not spam.ability then queueWake() end
-    end
     if spam.ability then
       local now = clock()
       if event == 5.93848805167512e76 and finite(remaining) then
@@ -1753,6 +1768,7 @@ local function abilityEvent(id, event, remaining)
   end
   if event == 5.93848805167512e76 and finite(remaining) then
     if remaining > 0 then
+      if id == 19 then D.rescueLastAccepted = true end
       local duration = id == 19 and 5 or id == 25 and guard:window() or 0.25
       if id ~= 4 or not (guard.active[4] and guard.active[4].confirmed) then
         guard.active[id] = { untilAt = clock() + duration, pending = id == 4, scripted = id == 19 }
@@ -1790,7 +1806,7 @@ local function parryConfirm()
     S.confirmations = S.confirmations + 1
   end
   table.clear(guard.recovery)
-  guard.fierceServerLock = nil
+  guard.missReceipt = nil
   -- A confirmed parry resets the server cooldown in OnParried.
   spam.cooldownAt, spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil, nil
   wake()
@@ -1888,13 +1904,10 @@ local function spamPreflight(a, now)
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
   local observedActive, observedSource = observeCooldown(now)
-  local exitReason = spamExitReason(a, now, observedActive, observedSource)
-  if exitReason then
-    D.spamGate, D.spamGateReason = "stop", exitReason
-    return "stop", exitReason
-  end
-  D.spamGate, D.spamGateReason = "run", nil
-  return "run"
+  local exitReason, action = spamExitReason(a, now, observedActive, observedSource)
+  action = exitReason and (action or "stop") or "run"
+  D.spamGate, D.spamGateReason = action, exitReason
+  return action, exitReason
 end
 -- cadence admission
 local function cadenceEntry(a, now, s, stamp, partner)
@@ -1956,7 +1969,7 @@ local function cadenceEntry(a, now, s, stamp, partner)
 end
 local function pressureEntry(a, now)
   local s, stamp = match.sample, server()
-  if not s or not root or s.locked or guard.recovery.miss or guard:blocked(now)
+  if not s or not root or s.locked or guard.recovery.miss or guard.recovery.timedOut or guard:blocked(now)
     or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) or not fresh(s, now, stamp) then
     return
   end
@@ -2006,6 +2019,7 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
+      if D.spamGate == "hold" then nextAt = now; return end
       if now < nextAt then return end
       local allowed, cap = nativeInputBudget(a, now)
       local rate = min(CONFIG.spamCps, cap)
@@ -2109,8 +2123,10 @@ local function autoSpam(a, now)
   end
   D.spamCps, D.requestedCps = CONFIG.spamCps, CONFIG.spamCps
   if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
-  D.spamming, D.status = true, "spam de clash local"
-  return true
+  D.spamming = action == "run"
+  D.status = action == "hold" and ("spam aguardando: " .. tostring(reason)) or "spam de clash local"
+  -- While held, normal AP may evaluate the incoming flight independently.
+  return action == "run"
 end
 
 -- dispatch
@@ -2233,37 +2249,47 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
-      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
+      -- Fierce eligibility is independent of recovery timers/cooldown receipts.
+      -- The actual miss receipt survives local cooldown recovery.
+      local rescueAt
+      if guard:rescueEvidence(a, now) then
         if spam.ability then stopSpam("confirmed-miss") end
-        local fierce = M.client.Abilities[19]
-        local rescueAt
-        if guard:rescueEvidence(a, now) and not guard.recovery.rescueAttempted
-          and not guard:blocked(now) and type(fierce) == "table"
+        local fierce = M.client and M.client.Abilities and M.client.Abilities[19]
+        if not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
           local due, deadline = guard:rescueDue(f, now)
           if due and guard:rescueEvidence(a, clock()) then
             guard:bind()
-            guard.recovery.rescueAttempted = true
+            guard.missReceipt.attempted = true
             guard.fierceCallThread = coroutine.running()
             guard.fierceOwnedUntil = clock() + 5 + guard:padding()
             local ok, result = pcall(fierce.ActivateAndBlock, fierce)
             guard.fierceCallThread = nil
-            D.rescueLastAttemptAt, D.rescueLastAccepted = clock(), ok and result ~= false
+            D.rescueLastAttemptAt, D.rescueLastRequested = clock(), ok and result ~= false
+            D.rescueLastAccepted = nil
             if not ok or result == false then
               guard.active[19], guard.fierceOwnedUntil = nil, nil
               if not ok then report(result) end
+            else
+              D.spamming, active = false, f
+              pause("deflexo feroz solicitado", at)
+              return
             end
           else
             rescueAt = deadline
           end
         end
+      end
+      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
+        if spam.ability then stopSpam("confirmed-miss") end
         D.spamming, active = false, f
-        pause(guard.recovery.rescueAttempted and "deflexo feroz solicitado"
-          or guard.recovery.confirmedMiss and "miss confirmado; aguardando timing de deflexo"
+        pause(guard.missReceipt and guard.missReceipt.attempted and "deflexo feroz solicitado"
+          or guard.missReceipt and "miss confirmado; aguardando timing de deflexo"
           or "aguardando recuperacao da defesa", rescueAt and min(at or INF, rescueAt) or at)
         return
       end
+      if rescueAt then schedule(rescueAt) end
     end
     local protected, untilAt = guard:blocked(now)
     active = f
@@ -2397,7 +2423,9 @@ local function observeParry()
     end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
     table.clear(guard.recovery)
-    guard.fierceServerLock = nil
+    if not guard.missReceipt or not finite(guard.missReceipt.parryStamp) or stamp > guard.missReceipt.parryStamp then
+      guard.missReceipt = nil
+    end
   end
 end
 local function maintenance()
@@ -2450,7 +2478,7 @@ end
 local function resetMatch()
   resetSpam()
   table.clear(guard.recovery)
-  guard.fierceServerLock = nil
+  guard.missReceipt = nil
   table.clear(guard.active)
   guard.fierceCallThread, guard.fierceOwnedUntil = nil, nil
   guard.seededRoot = nil
