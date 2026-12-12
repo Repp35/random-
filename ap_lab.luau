@@ -45,6 +45,7 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
+  spamCooldownGrace = 0.15, -- Initial clash cooldown protection.
   spamCooldownFast = 0.03, -- Continuous cooldown outside full radius at maximum ball speed.
   spamCooldownSlow = 0.03 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
@@ -1406,9 +1407,10 @@ local function spamExitReason(a, now, observedActive, observedSource)
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
   -- Full radius protects only the cooldown gate; miss and other exits remain independent.
-  local protected = spam.inFullRadius
+  local clashAge = max(0, now - (spam.clickAt or now))
+  local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
   D.spamCooldownProtected = protected
-  D.spamCooldownGraceRemainingMs = 0
+  D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
   local hasCooldown, source = observedActive, observedSource
   if source == nil then hasCooldown, source = M.readSpamCooldown(a, now) end
   D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
