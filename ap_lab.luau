@@ -29,7 +29,7 @@ end
 
 -- configuration
 local CONFIG = {
-  autoUpdateInterval = 5,
+  autoUpdateInterval = 15,
   clickCps = 125,
   spamCps = 140,
   muteSwordSounds = true,
@@ -85,7 +85,8 @@ local function reset(f, reason)
     f.floor = max(f.floor, f.sample.serverTime)
   end
   f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache = nil, nil, nil, nil, false, nil, nil
-  f.epoch, f.shots, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, {}, nil, nil, nil, reason
+  table.clear(f.shots)
+  f.epoch, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, nil, nil, nil, reason
 end
 local function color(f, red, now)
   if type(red) ~= "boolean" or f.red == red then
@@ -599,17 +600,16 @@ if CONFIG.muteSwordSounds then
 end
 
 -- scheduling
-local function queueWake()
-  if not running or queued then
-    return
+function M.flushWake()
+  if queued and running then
+    queued = false
+    wake()
   end
+end
+local function queueWake()
+  if not running or queued then return end
   queued = true
-  task.defer(function()
-    if queued and running then
-      queued = false
-      wake()
-    end
-  end)
+  task.defer(M.flushWake)
 end
 local function cancel()
   if timer then
@@ -1060,6 +1060,8 @@ local function matchMiss()
 end
 local function bindRemote(key, object, callback)
   object = remote(object) and object or nil
+  local existing = bindings[key]
+  if existing and existing.object == object then return end
   bind(key, object, object and object.OnClientEvent, callback)
 end
 local function bindTraining()
@@ -1375,7 +1377,7 @@ function M.readSpamCooldown(a, now)
 end
 
 -- AP Lab decides when the clash ends; Deflect owns all input validation.
-local function spamExitReason(a, now)
+local function spamExitReason(a, now, observedActive, observedSource)
   now = now or clock()
   if not root or not root.Parent or root.Parent ~= player.Character
     or not humanoid or humanoid.Health <= 0 or not a:IsOwnerAlive() then
@@ -1413,7 +1415,8 @@ local function spamExitReason(a, now)
   local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
   D.spamCooldownProtected = protected
   D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
-  local hasCooldown, source = M.readSpamCooldown(a, now)
+  local hasCooldown, source = observedActive, observedSource
+  if source == nil then hasCooldown, source = M.readSpamCooldown(a, now) end
   D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
   local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
@@ -1432,10 +1435,10 @@ local function spamExitReason(a, now)
   return nil
 end
 
-local function checkSpamStop()
+local function checkSpamStop(now, observedActive, observedSource)
   local a = spam.ability
   if not a then return false end
-  local reason = spamExitReason(a)
+  local reason = spamExitReason(a, now, observedActive, observedSource)
   if reason then return stopSpam(reason) end
   return false
 end
@@ -1497,12 +1500,13 @@ function M.clientDeflect(a)
     end
     local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
     speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16)
-    local duration = window(speed, false)
+    local duration
     if predicted then
       a:SetCooldown(0, true)
       a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
       a.PendingPredictUntil = nil
     else
+      duration = window(speed, false)
       local pressAt = clock()
       a.PendingPredictUntil = pressAt + duration
       a.PendingPredictRange, a.PendingPressAt = radius, pressAt
@@ -1528,8 +1532,9 @@ local function sendMatch(a)
 end
 
 -- cooldown tracking
-local function observeCooldown()
-  local a, now = spam.ability, clock()
+local function observeCooldown(now)
+  local a = spam.ability
+  now = now or clock()
   if not a then return end
   local active, source = M.readSpamCooldown(a, now)
   D.spamCooldownSource, D.spamCooldownReadable = source, active ~= nil
@@ -1538,19 +1543,24 @@ local function observeCooldown()
   -- Clear the sustained gate even when zero is observed between Heartbeats.
   if active ~= true then spam.cooldownGateAt = nil end
   D.spamCooldownMs = spam.cooldownAt and (now - spam.cooldownAt) * 1000 or 0
+  return active, source
 end
-local function cooldownChanged()
+function M.checkObservedCooldown(now, observedActive, observedSource)
   if running and spam.ability then
-    observeCooldown()
-    -- Observe cooldown transitions immediately; the exit requires sustained
-    -- cooldown and expiry of the initial clash grace.
-    local ok, stopped = pcall(checkSpamStop)
+    -- Reuse the observation made in this synchronous callback.
+    local ok, stopped = pcall(checkSpamStop, now, observedActive, observedSource)
     if not ok then
       report(stopped)
       if spam.ability then stopSpam("runtime-error") end
     end
     queueWake()
   end
+end
+local function cooldownChanged()
+  if not running or not spam.ability then return end
+  local now = clock()
+  local observedActive, observedSource = observeCooldown(now)
+  M.checkObservedCooldown(now, observedActive, observedSource)
 end
 local cooldownHooks, abilityHooks = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
 local function bindDeflectCooldown(a)
@@ -1566,11 +1576,12 @@ local function bindDeflectCooldown(a)
   if type(a.OnClientTick) == "function" then
     hook(a, "OnClientTick", nil, function(object)
       if spam.ability ~= object then return end
-      local previous = spam.uiActive
-      observeCooldown()
-      -- Heartbeat already evaluates every frame. Coalesce extra cooldown
-      -- transitions instead of re-entering the evaluator inside native input.
-      if previous ~= spam.uiActive then cooldownChanged() end
+      local previous, now = spam.uiActive, clock()
+      local observedActive, observedSource = observeCooldown(now)
+      -- The tick already sampled this state; do not sample it twice again.
+      if previous ~= spam.uiActive then
+        M.checkObservedCooldown(now, observedActive, observedSource)
+      end
     end)
   end
   cooldownHooks[a] = true
@@ -1788,8 +1799,8 @@ local function spamPreflight(a, now)
     spam.ui = node
     bind("spamCooldown", node, node and node:GetPropertyChangedSignal("Size"), cooldownChanged)
   end
-  observeCooldown()
-  local exitReason = spamExitReason(a, now)
+  local observedActive, observedSource = observeCooldown(now)
+  local exitReason = spamExitReason(a, now, observedActive, observedSource)
   if exitReason then return "stop", exitReason end
   D.spamGate, D.spamGateReason, D.spamGateImpactMs = "run", nil, nil
   return "run"
