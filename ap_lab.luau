@@ -1060,7 +1060,11 @@ local function matchMiss(nonfatal, lastDeflector)
     match.spent = true
     guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = a, true, true
     D.missLockout = true
-    if spam.ability then stopSpam("confirmed-miss") end
+    if spam.ability then
+      stopSpam("confirmed-miss")
+    else
+      clash:lockRearm()
+    end
     spam.stopStamp = max(spam.stopStamp or -INF, server())
     lastEval = -INF
     queueWake()
@@ -1176,6 +1180,17 @@ function clash:forget()
   self.entryFloor = max(self.entryFloor or -INF, finite(self.stamp) and self.stamp or -INF)
   self.lastHit, self.entry = nil, nil
   self.ownAt, self.ownPressAt, self.ownClick, self.ownCycle = nil, nil, nil, nil
+end
+-- Keep the rearm barrier outside spam; resetSpam must not erase it.
+function clash:lockRearm()
+  self:forget()
+  self.rearmServerAt = max(self.rearmServerAt or -INF, server())
+  self.rearmLocalAt = clock()
+  local nativeStamp = workspace:GetAttribute("ClashStartedAt")
+  if finite(nativeStamp) then
+    self.rearmNativeStamp = max(self.rearmNativeStamp or -INF, nativeStamp)
+  end
+  D.spamRearmBlocked = true
 end
 function clash:hit(position, by, now)
   if not finite(by) or not vector(position) then
@@ -1698,7 +1713,7 @@ stopSpam = function(reason)
   if stopSpamMotor then stopSpamMotor() end
   if spam.ability then D.spamRearmAt = clock() + 0.1 end
   local at = spam.cooldownAt
-  clash:forget()
+  clash:lockRearm()
   bind("spamCooldown", nil)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
@@ -2049,6 +2064,19 @@ local function autoSpam(a, now)
   readClash(now)
   if spam.ability ~= a then
     if now < (D.spamRearmAt or 0) then return false end
+    if clash.rearmServerAt then
+      local nativeStamp = workspace:GetAttribute("ClashStartedAt")
+      local ownAt, entry = clash.ownAt, clash.entry
+      if not (finite(nativeStamp) and nativeStamp > max(clash.rearmServerAt, clash.rearmNativeStamp or -INF)
+        and M.game and M.game:IsInClash(player)
+        and finite(clash.stamp) and clash.stamp >= nativeStamp
+        and finite(ownAt) and ownAt > clash.rearmLocalAt
+        and entry and entry.at > clash.rearmLocalAt) then
+        D.spamGateReason = "await-new-clash-after-stop"
+        D.spamRearmBlocked = true
+        return false
+      end
+    end
     if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
       return false
     end
@@ -2089,6 +2117,8 @@ local function autoSpam(a, now)
       return false
     end
     resetSpam()
+    clash.rearmServerAt, clash.rearmLocalAt, clash.rearmNativeStamp = nil, nil, nil
+    D.spamRearmBlocked = false
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
@@ -2468,6 +2498,8 @@ end
 -- events
 local function resetMatch()
   resetSpam()
+  clash.rearmServerAt, clash.rearmLocalAt, clash.rearmNativeStamp = nil, nil, nil
+  D.spamRearmBlocked = false
   table.clear(guard.recovery)
   guard.missReceipt = nil
   table.clear(guard.active)
