@@ -45,7 +45,7 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
-  spamCooldownGrace = 0.15, -- From activation of the current clash spam.
+  spamCooldownGrace = 0.15, -- Initial clash cooldown protection.
   spamCooldownFast = 0.03, -- Continuous cooldown outside full radius at maximum ball speed.
   spamCooldownSlow = 0.03 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
@@ -258,7 +258,7 @@ local function pressDecision(cooldown, fresh, incoming, usable, impact, lead)
   end
   return "stop", "unsafe-new-window"
 end
-local function recover(f, g, a, now, window, padding)
+local function recover(f, g, a, now, window, padding, spamActive)
   if g.ability ~= a then
     table.clear(g)
     g.ability = a
@@ -274,7 +274,7 @@ local function recover(f, g, a, now, window, padding)
     end
     g.deadline = max(g.deadline, pending + padding, predicted)
   end
-  local missed = cd > 0 and now >= (g.deadline or INF) and not g.miss
+  local missed = not spamActive and cd > 0 and now >= (g.deadline or INF) and not g.miss
   if missed then
     g.miss = true
   end
@@ -290,6 +290,9 @@ local function recover(f, g, a, now, window, padding)
     end
   end
   if cd <= 0 and not blocked then
+    if g.confirmedMiss and f.spent and not f.shot and f.red == true then
+      f.spent, f.epoch, rearmed = false, f.epoch + 1, true
+    end
     g.started, g.deadline, g.miss, g.rescueAttempted, g.confirmedMiss = nil, nil, nil, nil, nil
   elseif g.deadline and g.deadline > now then
     nextAt = min(nextAt or INF, g.deadline)
@@ -1243,7 +1246,7 @@ function guard:rescueDue(f, now)
   local s, stamp, predictionAt = f.sample, server(), clock()
   local ballData = child(workspace, "BallData")
   local target = workspace:GetAttribute("GameBallTarget")
-  if not self.recovery.miss or not root or f.red ~= true or not s or s.targetId ~= uid
+  if not self.recovery.confirmedMiss or not root or f.red ~= true or not s or s.targetId ~= uid
     or (finite(target) and target ~= uid) or s.locked
     or (s.speed <= 0 and not s.grace) or s.serverTime <= (f.departureFloor or -INF)
     or (ballData and ballData:GetAttribute("Frozen") == true) then
@@ -1478,8 +1481,11 @@ local function lastClientClick(a)
 end
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
+  local previous = lastClientClick(a)
   a:Deflect()
-  return true
+  local current = lastClientClick(a)
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, current
+  return current ~= nil and current ~= previous
 end
 
 -- cooldown tracking
@@ -1832,54 +1838,102 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- One native value-1 request per attempt. Native SendPress owns packet encoding,
--- sequence numbers, timestamps and transport redundancy; the server owns acceptance.
--- A single yielding worker; no per-frame bursts or accumulated backlog.
+-- Stable native input scheduler. Both phases share one clock and admission guard.
 stopSpamMotor = function()
-  local thread = M.spamThread
-  M.spamThread = nil
-  if thread and thread ~= coroutine.running() then pcall(task.cancel, thread) end
+  for _, key in ipairs({ "spamHeartbeat", "spamPhase" }) do
+    local connection = M[key]
+    M[key] = nil
+    if connection then
+      connections[connection] = nil
+      connection:Disconnect()
+    end
+  end
 end
 local function startSpamMotor(a)
   stopSpamMotor()
-  local epoch = spamEpoch
-  local send = a.SendPress
-  local interval = 1 / max(1, CONFIG.spamCps)
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMode = "native SendPress(1)", "CPS"
-  D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
-  D.spamRequestCps, D.spamConfirmedCps = 0, 0
-  M.spamThread = task.spawn(function()
-    local sampleAt, count = clock(), 0
-    local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
-    while running and epoch == spamEpoch and spam.ability == a do
-      local checked, stopped = pcall(checkSpamStop)
-      if not checked then report(stopped); stopSpam("runtime-error"); return end
-      if stopped then return end
-      local now = clock()
-      if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
-      D.lastSpamAttemptAt = now
-      S.spamAttempts = S.spamAttempts + 1
-      local ok, err = pcall(send, a, 1)
-      if not ok then
-        S.transportErrors = S.transportErrors + 1
-        report(err)
-        stopSpam("runtime-error")
-        return
-      end
-      if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
-      count = count + 1
-      local elapsed = clock() - sampleAt
-      if elapsed >= 0.5 then
-        D.spamMeasuredCps = count / elapsed
-        D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
-        D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
-        sampleAt, count = clock(), 0
-        sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
-      end
-      task.wait(max(0, interval - (clock() - now)))
+  if type(a.Deflect) ~= "function" then stopSpam("transport-unavailable"); return end
+  M.bindPressObserver(a)
+  local epoch, nextAt = spamEpoch, clock()
+  local sending = false
+  D.spamNominalCps = CONFIG.spamCps
+  D.spamInputMethod, D.spamMode = "native Deflect", "CPS"
+  D.lastSpamAttemptAt, D.lastSpamAttemptGapMs, D.lastSpamAdmittedAt = nil, nil, nil
+  D.spamMeasuredCps, D.spamAdmittedCps, D.spamRequestCps, D.spamConfirmedCps = 0, 0, 0, 0
+  D.spamRateLimited = nil
+  local sampleAt = nextAt
+  local sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
+  local sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+  local function tick(extraPhase)
+    if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+    if extraPhase and (sending or clock() < nextAt) then return end
+    local checked, stopped = pcall(checkSpamStop)
+    if not checked then
+      report(stopped)
+      if epoch == spamEpoch and spam.ability == a then stopSpam("runtime-error") end
+      return
     end
-  end)
+    if stopped or not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+    local now = clock()
+    local elapsed = now - sampleAt
+    if elapsed >= 0.5 then
+      D.spamMeasuredCps = (S.spamAttempts - sampleAttempts) / elapsed
+      D.spamAdmittedCps = (S.spamAdmittedLocal - sampleAdmitted) / elapsed
+      D.spamRequestCps = (S.spamCalls - sampleRequests) / elapsed
+      D.spamConfirmedCps = (S.spamServerParryEvents - sampleConfirmed) / elapsed
+      sampleAt = now
+      sampleAttempts, sampleAdmitted = S.spamAttempts, S.spamAdmittedLocal
+      sampleRequests, sampleConfirmed = S.spamCalls, S.spamServerParryEvents
+    end
+    if sending or now < nextAt then return end
+    local nativeLimit = workspace:GetAttribute("CPS_LIMIT")
+    if not finite(nativeLimit) then nativeLimit = 50 end
+    local target = max(0, min(CONFIG.spamCps, floor(nativeLimit), 125))
+    D.spamNativeCpsLimit, D.spamEffectiveTargetCps = nativeLimit, target
+    local clicks = a.ClickInstances
+    if target <= 0 or type(clicks) ~= "table" or #clicks >= floor(nativeLimit) then
+      D.spamRateLimited = "native-cps"
+      nextAt = now
+      return
+    end
+    local last = a.LastDeflectCallAt
+    if finite(last) and now - last < 0.008 then
+      D.spamRateLimited = "native-interval"
+      nextAt = last + 0.008
+      return
+    end
+    D.spamRateLimited = nil
+    local interval = max(0.008, 1 / target)
+    local minimumGap = max(0.008, interval * 0.5)
+    local slot = nextAt
+    sending = true
+    nextAt = max(slot + interval, now + minimumGap)
+    local previous = lastClientClick(a)
+    if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
+    D.lastSpamAttemptAt = now
+    S.spamAttempts = S.spamAttempts + 1
+    local ok, err = pcall(a.Deflect, a)
+    sending = false
+    if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+    if not ok then
+      S.transportErrors = S.transportErrors + 1
+      report(err)
+      stopSpam("runtime-error")
+      return
+    end
+    local click = lastClientClick(a)
+    local lastCall = a.LastDeflectCallAt
+    if click ~= nil and click ~= previous then
+      S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+      local admittedAt = finite(lastCall) and max(now, lastCall) or now
+      D.lastSpamAdmittedAt = admittedAt
+      nextAt = max(slot + interval, admittedAt + minimumGap)
+    else
+      nextAt = max(nextAt, finite(lastCall) and lastCall + 0.008 or now + 0.008)
+    end
+  end
+  M.spamHeartbeat = track(Run.Heartbeat:Connect(function() tick(false) end))
+  M.spamPhase = track(Run.PreSimulation:Connect(function() tick(true) end))
+  tick(false)
 end
 
 
@@ -1982,6 +2036,10 @@ local function dispatch(f, a)
   if not training and result == false then
     release(f, shot)
     D.status = "defesa nao admitida"
+    -- The native call can reject input without throwing. Never consume a flight
+    -- in that case; reevaluate on a later frame without a busy retry loop.
+    local retryAt = clock() + max(0.008, frame)
+    schedule(retryAt)
     return
   end
   if training then
@@ -2050,7 +2108,7 @@ local function evaluate()
     end
     local recoveryAt
     if a then
-      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
+      local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding(), spam.ability == a)
       recoveryAt, D.missLockout = at, blocked
       if missed then
         log("recovery-timeout", "janela local encerrada; sem confirmacao de miss do servidor")
@@ -2063,7 +2121,8 @@ local function evaluate()
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
         local rescueAt
-        if guard.recovery.miss and not guard.recovery.rescueAttempted
+        if guard.recovery.confirmedMiss and not guard.recovery.rescueAttempted
+          and localCooldown(a, now) > 0
           and not guard:blocked(now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function"
           and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
