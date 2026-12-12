@@ -1963,31 +1963,38 @@ do
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
       local now = clock()
       if sending or now < nextAt then return end
-      -- Respect the live native one-second budget; reserve one ordinary-input slot.
+      -- Use the full native click budget without exceeding it.
       local limit = M.clientClickLimit()
       if not finite(limit) or limit <= 0 or type(a.ClickInstances) ~= "table" then
         D.spamEffectiveTargetCps = 0
         nextAt = now + 0.05
         return
       end
-      local budget = max(1, floor(limit) - 1)
+      local budget = max(0, floor(limit))
+      if budget < 1 then
+        D.spamEffectiveTargetCps = 0
+        return
+      end
       local effectiveRate = min(rate, budget, 125)
       local interval = max(0.008, 1 / effectiveRate)
       D.spamEffectiveTargetCps, D.clientCpsLimit = effectiveRate, limit
       local count = #a.ClickInstances
       D.nativeClickCount = count
       local lastNative = a.LastDeflectCallAt or -INF
-      if now - lastNative < interval then
-        nextAt = lastNative + interval
+      -- The native minimum gap, not the average pacing interval, controls
+      -- first-click admission after the last regular parry.
+      if now - lastNative < 0.008 then
+        nextAt = lastNative + 0.008
         return
       end
       if count >= budget or count >= limit then
         D.spamLimitWaits = D.spamLimitWaits + 1
         return
       end
-      -- No backlog and no changes to native click history or cooldowns.
+      -- Recover up to half a slot of scheduling delay without a burst.
+      -- Keep the native 8 ms minimum and never replay missed slots.
       sending = true
-      nextAt = now + interval
+      nextAt = max(nextAt + interval, now + max(0.008, interval * 0.5))
       S.spamAttempts = S.spamAttempts + 1
       D.lastSpamAttemptAt = now
       local ok, admitted = pcall(sendMatch, a)
@@ -2009,6 +2016,8 @@ do
     -- Share the exact same clock and in-flight guard across both phases.
     -- Missed slots are discarded, never replayed in a burst.
     phaseMotor = track(Run.PreSimulation:Connect(function() tick(true) end))
+    -- First eligible press runs in the activation callback itself.
+    tick(false)
   end
 end
 
@@ -2041,25 +2050,34 @@ local function autoSpam(a, now)
       D.spamGateReason = "await-confirmed-reciprocal-return"
       return false
     end
-    local demand, partner, reason = pressureEntry(a, now)
-    local standard = not demand and localClash(now)
-    if not standard and not demand then
-      return false
-    end
-    if standard then
-      partner = clash.opponentId
-    end
-    if partner ~= entry.partner then return false end
-    D.spamGateReason = nil
-    local _, other = liveOpponent(partner)
-    if not root or not other then
-      return false
-    end
-    -- Shared admission cap for every gate, including server-grace fallback.
+    local who, other = liveOpponent(entry.partner)
+    if not root or not who or not other then return false end
     local delta = root.Position - other.Position
-    if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+    local distanceSq = delta:Dot(delta)
+    if distanceSq >= CONFIG.clashActivationMaxDistance ^ 2 then return false end
+    -- A confirmed reciprocal return within full clash reach needs no
+    -- additional impact wait. Retain snapshot and ability safety checks.
+    local ballData = child(workspace, "BallData")
+    local reach = range() + range(who) + H.kill
+    local immediate = distanceSq <= reach * reach
+      and not s.locked and not (s.possessed and not s.grace)
+      and (s.speed > 0 or s.grace)
+      and not guard.recovery.miss and not guard:blocked(now)
+      and not (ballData and ballData:GetAttribute("Frozen") == true)
+    local demand, partner, reason
+    if immediate then
+      demand, partner, reason = true, entry.partner, "confirmed-close-return"
+    else
+      demand, partner, reason = pressureEntry(a, now)
+      if not demand and localClash(now) then
+        partner = clash.opponentId
+      end
+    end
+    if partner ~= entry.partner then
+      D.spamGateReason = "await-clash-reach"
       return false
     end
+    D.spamGateReason = nil
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
@@ -2078,6 +2096,7 @@ local function autoSpam(a, now)
   end
   D.spamCps, D.requestedCps = CONFIG.spamCps, CONFIG.spamCps
   if spam.motorEpoch ~= spamEpoch then startSpamMotor(a) end
+  if spam.ability ~= a then return false end
   D.spamming, D.status = true, "spam de clash local"
   return true
 end
