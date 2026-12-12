@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 5,
   clickCps = 125,
-  spamCps = 125,
+  spamCps = 350,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
