@@ -1333,7 +1333,12 @@ local function spamExitReason(a, now)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
-  if D.spamDistanceSq > keepRadius * keepRadius then return "player-far" end
+  -- Distance alone never ends an active clash. It only releases cooldown protection.
+  local protected = D.spamDistanceSq <= keepRadius * keepRadius
+  D.spamCooldownProtected = protected
+  local remaining = localCooldown(a, now)
+  local hasCooldown = remaining > 0 or (not finite(a.Cooldown) and spam.uiActive == true)
+  if not protected and hasCooldown then return "cooldown" end
   -- A confirmed outbound ball far beyond the clash is no longer a close rally,
   -- even when the two characters remain near each other.
   if finite(target) and target ~= uid and D.spamBallDistanceSq > (fullRadius * 2)^2 then
@@ -1452,6 +1457,13 @@ end
 local function cooldownChanged()
   if running and spam.ability then
     observeCooldown()
+    -- Positive cooldown is an immediate exit outside the protected radius.
+    -- Do not wait for the deferred evaluator or the next scheduled click.
+    local ok, stopped = pcall(checkSpamStop)
+    if not ok then
+      report(stopped)
+      if spam.ability then stopSpam("runtime-error") end
+    end
     queueWake()
   end
 end
@@ -1473,7 +1485,7 @@ local function bindDeflectCooldown(a)
       observeCooldown()
       -- Heartbeat already evaluates every frame. Coalesce extra cooldown
       -- transitions instead of re-entering the evaluator inside native input.
-      if previous ~= spam.uiActive then queueWake() end
+      if previous ~= spam.uiActive then cooldownChanged() end
     end)
   end
   cooldownHooks[a] = true
@@ -1490,7 +1502,7 @@ local function resetSpam()
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
-  D.spamCooldownRadius = nil
+  D.spamCooldownRadius, D.spamCooldownProtected = nil, nil
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
@@ -1507,6 +1519,7 @@ stopSpam = function(reason)
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
+  D.spamCooldownProtected = nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
