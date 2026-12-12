@@ -513,7 +513,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { spamMotorReady = false, transportReady = false, version = "8.27.3-Radius130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, transportReady = false, version = "8.27.3-Radius130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1461,7 +1461,12 @@ local function checkSpamStop(now, observedActive, observedSource)
   return false
 end
 
--- No click transport is installed.
+-- Native BLOCK entry point: same method as the mouse handler in DeflectAbility.
+function M.nativeBlock(a)
+  if not a or type(a.Deflect) ~= "function" then return false end
+  a:Deflect()
+  return true
+end
 local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
@@ -1525,6 +1530,7 @@ end
 
 -- spam state
 local function resetSpam()
+  if M.stopSpamSender then M.stopSpamSender() end
   cancel()
   spamEpoch = spamEpoch + 1
   clash:forget()
@@ -1540,6 +1546,7 @@ local function resetSpam()
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
+  if M.stopSpamSender then M.stopSpamSender() end
   spamEpoch = spamEpoch + 1
   if spam.ability then D.spamRearmAt = clock() + 0.1 end
   local at = spam.cooldownAt
@@ -1815,7 +1822,46 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- No spam click sender is installed.
+function M.stopSpamSender()
+  for _, key in ipairs({ "spamHeartbeat", "spamPhase" }) do
+    local c = M[key]
+    M[key] = nil
+    if c then connections[c] = nil; c:Disconnect() end
+  end
+end
+
+function M.startSpamSender(a)
+  M.stopSpamSender()
+  local epoch, nextAt, sending = spamEpoch, clock(), false
+  local function tick()
+    if sending or not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+    local now = clock()
+    if now < nextAt then return end
+    if checkSpamStop(now) then return end
+    local limit = workspace:GetAttribute("CPS_LIMIT")
+    if not finite(limit) then limit = 50 end
+    local rate = min(CONFIG.spamCps, limit, 125)
+    if rate <= 0 then return end
+    if type(a.ClickInstances) == "table" and #a.ClickInstances >= limit then return end
+    if finite(a.LastDeflectCallAt) and now - a.LastDeflectCallAt < 0.008 then return end
+    nextAt = now + 1 / rate
+    sending = true
+    local previous = lastClientClick(a)
+    S.spamAttempts = S.spamAttempts + 1
+    local ok, err = pcall(M.nativeBlock, a)
+    sending = false
+    if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+    if not ok then report(err); stopSpam("runtime-error"); return end
+    local current = lastClientClick(a)
+    if current ~= nil and current ~= previous then
+      S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+      S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
+    end
+  end
+  M.spamHeartbeat = track(Run.Heartbeat:Connect(tick))
+  M.spamPhase = track(Run.PreSimulation:Connect(tick))
+  tick()
+end
 -- Auto spam: confirmed reciprocal admission only.
 local function autoSpam(a, now)
   if not a then
@@ -1867,7 +1913,7 @@ local function autoSpam(a, now)
   D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
   if demand then log("spam-pressure", reason) end
   D.spamGate, D.spamGateReason, D.status = "run", nil, "spam de clash local"
-  D.spamGate, D.status = "detected", "clash detectado; sem envio de clique"
+  M.startSpamSender(a)
   return spam.ability == a
 end
 
@@ -1875,8 +1921,28 @@ end
 -- dispatch
 local function dispatch(f, a)
   if f.spent or f.red ~= true or not running then return end
-  D.status = "defesa prevista; sem envio de clique"
+  if mode == "training" then
+    D.status = "defesa prevista; sem envio de treino"
+    cancel()
+    return
+  end
+  if f ~= match or observeMatch() ~= true or not a then return end
+  local now = clock()
+  local shot = guard:reserve(now, server())
+  local previous = lastClientClick(a)
+  local hasHistory = type(a.ClickInstances) == "table"
+  local ok, result = pcall(M.nativeBlock, a)
+  local current = lastClientClick(a)
+  lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, current
+  if not ok or not result or (hasHistory and (current == nil or current == previous)) then
+    release(f, shot)
+    if not ok then report(result) end
+    schedule(clock() + max(frame, 0.008))
+    return
+  end
+  S.calls, D.status = S.calls + 1, "defesa solicitada"
   cancel()
+  queueWake()
 end
 
 -- evaluation
@@ -2139,8 +2205,8 @@ statsFunction = function(includeTrace)
   out.phase, out.spent = active and active.epoch, active and active.spent or false
   out.snapshotTarget, out.target = active and active.sample and active.sample.targetId, active and active.red and uid or nil
   out.matchSources, out.matchAcceptedSources, out.ballColor = table.clone(sources), table.clone(accepted), D.matchColor
-  out.transportReady = false
-  out.fastTransportReady, out.requestedCps = D.transportReady == true, CONFIG.clickCps
+  out.transportReady = mode == "match" and ability() ~= nil
+  out.fastTransportReady, out.requestedCps = out.transportReady, CONFIG.clickCps
   out.clashRecent, out.clashTargetAge = CONFIG.clashRecent, CONFIG.clashTargetAge
   if includeTrace then
     out.trace = {}
