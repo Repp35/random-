@@ -1555,81 +1555,41 @@ local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
--- Read the native input budget without changing any native validation/state.
--- Keep one slot free when possible for manual input and scheduling jitter.
+-- Mirror only native input admission checks to avoid rejected attempts.
+-- Deflect itself still owns all state changes, prediction and transport.
 local function nativeInputBudget(a, now)
   local limit = workspace:GetAttribute("CPS_LIMIT")
-  limit = finite(limit) and max(0, floor(limit)) or 50
-  local cap = limit > 1 and limit - 1 or limit
+  if type(limit) ~= "number" then limit = 50 end
+  local cap = finite(limit) and max(0, limit) or 0
   local clicks = a and a.ClickInstances
   local count = type(clicks) == "table" and #clicks or nil
   D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
-  if cap <= 0 or count == nil or count >= cap then
-    D.nativeInputWaiting = true
-    return false, cap
+  local uis = game:GetService("UserInputService")
+  local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+  local reason
+  if uis:GetFocusedTextBox() or (chat and chat.IsFocused) then
+    reason = "input-focused"
+  elseif not a or type(a.Deflect) ~= "function" or not a:IsOwnerAlive() then
+    reason = "owner-unavailable"
+  elseif count == nil or cap <= 0 or count >= cap then
+    reason = "native-cps-limit"
+  elseif finite(a.LastDeflectCallAt) and now - a.LastDeflectCallAt < 0.008 then
+    reason = "native-min-gap"
   end
-  local last = a.LastDeflectCallAt
-  local ready = not finite(last) or now - last >= 0.008
-  D.nativeInputWaiting = not ready
-  return ready, cap
+  D.nativeInputWaiting, D.nativeInputReason = reason ~= nil, reason
+  return reason == nil, cap
 end
 
--- Keep the original mouse handler intact. Only automated calls may use
--- a private copy of Deflect with its two input-focus dependencies replaced.
+-- Use the original native click function with its original dependencies.
+-- No cloned functions, focus override, forced cooldown or direct SendPress.
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
-  local native = a.Deflect
-  if M.focusDeflectSource ~= native then
-    M.focusDeflectSource, M.focusDeflect = native, nil
-    local ok, result = pcall(function()
-      local clone = env.clonefunction or clonefunction
-      local get = debug.getupvalues
-      local set = debug.setupvalue
-      if type(clone) ~= "function" or type(get) ~= "function" or type(set) ~= "function" then
-        error("private function copy unavailable", 0)
-      end
-      local uis = game:GetService("UserInputService")
-      local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
-      if not chat then error("chat configuration unavailable", 0) end
-      local original = get(native)
-      local uiIndex, chatIndex
-      for i, v in pairs(original) do
-        if type(i) == "number" then
-          if v == uis then uiIndex = i end
-          if v == chat then chatIndex = i end
-        end
-      end
-      if not uiIndex or not chatIndex then error("focus dependencies not found", 0) end
-      local copy = clone(native)
-      if copy == native or type(copy) ~= "function" then error("private copy unavailable", 0) end
-      local uiProxy = { GetFocusedTextBox = function() return nil end }
-      local chatProxy = { IsFocused = false }
-      local changed, why = pcall(function()
-        set(copy, uiIndex, uiProxy)
-        set(copy, chatIndex, chatProxy)
-        local values = get(copy)
-        if values[uiIndex] ~= uiProxy or values[chatIndex] ~= chatProxy then
-          error("private copy did not accept focus dependencies", 0)
-        end
-      end)
-      local actual = get(native)
-      local shared = actual[uiIndex] ~= uis or actual[chatIndex] ~= chat
-      if actual[uiIndex] ~= uis then set(native, uiIndex, uis) end
-      if actual[chatIndex] ~= chat then set(native, chatIndex, chat) end
-      if shared then error("shared focus dependencies; original restored", 0) end
-      if not changed then error(why, 0) end
-      return copy
-    end)
-    if ok then
-      M.focusDeflect = result
-      D.focusGateMode, D.focusGateError = "private-copy", nil
-    else
-      D.focusGateMode, D.focusGateError = "native-fallback", tostring(result)
-    end
-  end
-  local invoke = M.focusDeflect or native
-  invoke(a)
-  return true
+  D.focusGateMode, D.focusGateError = "native", nil
+  if not nativeInputBudget(a, clock()) then return false end
+  local previous = lastClientClick(a)
+  a:Deflect()
+  local current = lastClientClick(a)
+  return current ~= nil and current ~= previous
 end
 
 -- cooldown tracking
@@ -2044,7 +2004,7 @@ do
       local previous = lastClientClick(a)
       local ok, e = pcall(sendMatch, a)
       local current = lastClientClick(a)
-      if ok and current ~= nil and current ~= previous then
+      if ok and e == true and current ~= nil and current ~= previous then
         S.spamAdmittedLocal = S.spamAdmittedLocal + 1
         D.lastSpamAdmittedAt = clock()
       end
@@ -2146,6 +2106,14 @@ local function dispatch(f, a)
     if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
       return
     end
+    -- Do not reserve a flight if native input cannot currently be admitted.
+    if not nativeInputBudget(a, now) then
+      D.status = "aguardando entrada nativa: " .. tostring(D.nativeInputReason)
+      if D.nativeInputReason == "native-min-gap" then
+        schedule(a.LastDeflectCallAt + 0.008)
+      end
+      return
+    end
     at = now
   end
   if at > now then
@@ -2177,7 +2145,7 @@ local function dispatch(f, a)
   if training then
     record(b, now, false)
   else
-    -- Telemetry is observational; native acceptance is not a sender gate.
+    -- Native admission is observed, not forced; server confirmation is separate.
     lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, lastClientClick(a)
   end
   S.calls, D.status = S.calls + 1, "defesa solicitada"
