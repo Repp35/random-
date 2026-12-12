@@ -1298,6 +1298,66 @@ local function localClash(now)
   return hit ~= nil and hit <= lead
 end
 
+-- Read-only cooldown sources from DeflectAbility and CooldownAbility.
+-- Positive native/held/server state takes precedence over visual indicators.
+function M.readSpamCooldown(a, now)
+  local direct = finite(a.Cooldown) and max(0, a.Cooldown) or nil
+  local held
+  if finite(a.HeldServerCooldown) and a.HeldServerCooldown > 0 then
+    if finite(a.HeldServerCooldownAt) then
+      held = max(0, a.HeldServerCooldown - max(0, now - a.HeldServerCooldownAt))
+    else
+      if spam.heldObservedValue ~= a.HeldServerCooldown then
+        spam.heldObservedValue, spam.heldObservedAt = a.HeldServerCooldown, now
+      end
+      held = max(0, a.HeldServerCooldown - max(0, now - (spam.heldObservedAt or now)))
+    end
+  else
+    spam.heldObservedValue, spam.heldObservedAt = nil, nil
+  end
+  local replicated = spam.cooldownServerUntil and max(0, spam.cooldownServerUntil - now) or nil
+  D.spamCooldownNativeRemainingMs = direct and direct * 1000
+  D.spamCooldownHeldRemainingMs = held and held * 1000
+  D.spamCooldownServerRemainingMs = replicated and replicated * 1000
+  local remaining = max(direct or 0, held or 0, replicated or 0)
+  if remaining > 0 then
+    local source = remaining == direct and "Cooldown" or remaining == held and "HeldServerCooldown" or "server-event"
+    return true, source, remaining
+  end
+  -- A valid native zero is authoritative over a UI that updates one tick late.
+  if direct ~= nil then return false, "Cooldown", 0 end
+  if type(a.IsAvailable) == "function" then
+    local ok, available = pcall(a.IsAvailable, a, true)
+    if ok and type(available) == "boolean" then
+      return not available, "IsAvailable(true)", nil
+    end
+  end
+  local face = a.Interface
+  if not face and type(a.GetInterface) == "function" then
+    local ok, value = pcall(a.GetInterface, a)
+    if ok then face = value end
+  end
+  if face then
+    local readable, positive = false, false
+    for _, key in ipairs({ "UIAbilityCooldown", "MobileUIAbilityCooldown" }) do
+      local node = face[key]
+      if typeof(node) == "Instance" and node.Parent and node:IsA("GuiObject") and finite(node.Size.Y.Scale) then
+        readable = true
+        positive = positive or node.Size.Y.Scale > 0
+      end
+    end
+    if positive then return true, "cooldown-bar", nil end
+    local text = face.UICooldownText
+    if typeof(text) == "Instance" and text.Parent and text:IsA("TextLabel") and text.Visible then
+      local seconds = tonumber(string.match(text.Text, "^%s*(%d+)%s*s%s*$"))
+      if seconds and seconds > 0 then return true, "cooldown-text", nil end
+    end
+    if readable then return false, "cooldown-bar", 0 end
+  end
+  if replicated ~= nil then return false, "server-event-expired", 0 end
+  return nil, "unavailable", nil
+end
+
 -- AP Lab decides when the clash ends; Deflect owns all input validation.
 local function spamExitReason(a, now)
   now = now or clock()
@@ -1337,8 +1397,8 @@ local function spamExitReason(a, now)
   local protected = clashAge < CONFIG.spamCooldownGrace
   D.spamCooldownProtected = protected
   D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
-  local remaining = localCooldown(a, now)
-  local hasCooldown = remaining > 0 or (not finite(a.Cooldown) and spam.uiActive == true)
+  local hasCooldown, source = M.readSpamCooldown(a, now)
+  D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
   local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
@@ -1455,13 +1515,15 @@ end
 
 -- cooldown tracking
 local function observeCooldown()
-  local a, node = spam.ability, spam.ui
-  local remaining = a and a.Cooldown
-  if not finite(remaining) then
-    remaining = node and node.Size.Y.Scale
-  end
-  spam.uiActive = cooldownInterval(spam, remaining, clock())
-  D.spamCooldownMs = spam.cooldownAt and (clock() - spam.cooldownAt) * 1000 or 0
+  local a, now = spam.ability, clock()
+  if not a then return end
+  local active, source = M.readSpamCooldown(a, now)
+  D.spamCooldownSource, D.spamCooldownReadable = source, active ~= nil
+  spam.uiActive = active
+  spam.cooldownAt = active and (spam.cooldownAt or now) or nil
+  -- Clear the sustained gate even when zero is observed between Heartbeats.
+  if active ~= true then spam.cooldownGateAt = nil end
+  D.spamCooldownMs = spam.cooldownAt and (now - spam.cooldownAt) * 1000 or 0
 end
 local function cooldownChanged()
   if running and spam.ability then
@@ -1513,6 +1575,8 @@ local function resetSpam()
   D.spamBallDistanceSq, D.spamOutsideRawRadius = nil, nil
   D.spamCooldownGraceRemainingMs, D.spamCooldownProtected = nil, nil
   D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = nil, nil
+  D.spamCooldownSource, D.spamCooldownReadable = nil, nil
+  D.spamCooldownNativeRemainingMs, D.spamCooldownHeldRemainingMs, D.spamCooldownServerRemainingMs = nil, nil, nil
   D.spamThirdTarget, D.spamSwitchRadius = nil, nil
 end
 stopSpam = function(reason)
@@ -1530,7 +1594,7 @@ stopSpam = function(reason)
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
-  spam.cooldownGateAt = nil
+  spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
   log("spam-stop", reason)
   cancel()
@@ -1550,6 +1614,22 @@ end
 
 -- ability events
 local function abilityEvent(id, event, remaining)
+  if id == 1 then
+    if spam.ability then
+      local now = clock()
+      if event == 5.93848805167512e76 and finite(remaining) then
+        spam.cooldownServerUntil = remaining > 0 and now + remaining or nil
+        if remaining <= 0 then spam.cooldownGateAt = nil end
+      elseif event == 6.60750295352893e76 then
+        spam.cooldownServerUntil, spam.cooldownGateAt = nil, nil
+      else
+        return
+      end
+      -- The native handler may execute before or after this listener.
+      queueWake()
+    end
+    return
+  end
   if id ~= 4 and id ~= 19 and id ~= 25 then
     return
   end
@@ -1598,7 +1678,8 @@ local function parryConfirm()
     S.confirmations = S.confirmations + 1
   end
   table.clear(guard.recovery)
-  spam.cooldownAt = nil
+  -- A confirmed parry resets the server cooldown in OnParried.
+  spam.cooldownAt, spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil, nil
   wake()
 end
 local function clashHit(position, by)
