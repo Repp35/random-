@@ -31,6 +31,9 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
+  spamCps = 150,
+  clashEntryMargin = 6,
+  clashReactionReach = 10,
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
   matchGap = 1 / 125,
@@ -49,8 +52,8 @@ local CONFIG = {
   spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
-  clashActivationMaxDistance = 40,
-  clashPlayerDistance = 35,
+  clashActivationMaxDistance = 48,
+  clashPlayerDistance = 42,
 }
 
 -- helpers
@@ -494,8 +497,8 @@ do
 end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
-local wake, bindReaders, statsFunction, stop, stopSpam
-local D = { spamMotorReady = false, version = "8.24.0-ClickMotorRemoved", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local wake, bindReaders, statsFunction, stop, stopSpam, stopSpamMotor
+local D = { spamMotorReady = true, version = "8.25.0-NativeClickFastEntry", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -527,7 +530,6 @@ local H, mode, area, active, root, humanoid, character, ball, block, tap
 local T = {
   Tag = "TrainingArea",
   DeflectDistance = 8.5,
-  DefaultCpsLimit = 16,
   MissCooldown = 1.45,
   BaseSpeed = 16,
   MaxSpeed = 600,
@@ -660,6 +662,7 @@ stop = function()
     pcall(task.cancel, M.updateThread)
   end
   M.updateThread = nil
+  if stopSpamMotor then stopSpamMotor() end
   cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
@@ -704,10 +707,6 @@ local function prune(b, now)
     b.head, b.tail = 1, count
   end
   return b.tail - b.head + 1
-end
-local function ready(b, now, limit, gap)
-  local count = prune(b, now)
-  return limit > 0 and max(now, b.last + gap, count >= limit and b.q[b.tail - limit + 1] + 1.000002 or -INF) or INF
 end
 local function record(b, now, manual)
   if now < b.last then
@@ -760,9 +759,6 @@ local specs = {
   { "bounds", "BallReplicator/BallBounds", false, "Clamp" },
   { "bounce", "BallReplicator/BallBounce", false, "Move", "CurveTime" },
   { "enum", "Enums/MatchStatus", "MatchStatus" },
-  { "ballFeel", "BallReplicator/BallFeel", false, "TryPredictParry" },
-  { "animation", "CAnimationManager", "CAnimationManager", "SendStatus" },
-  { "bindables", "BindableManager", "BindableManager", "GetEvent" },
 }
 local function load(instance, spec)
   if not instance or not instance:IsA("ModuleScript") then
@@ -804,7 +800,7 @@ local function loadModules()
     end
   end
   local missing = {}
-  for _, key in ipairs({ "rep", "client", "game", "vectors", "feel", "bounds", "bounce", "ballFeel", "animation", "bindables", "deflect" }) do
+  for _, key in ipairs({ "rep", "client", "game", "vectors", "feel", "bounds", "bounce", "deflect" }) do
     if not M[key] then
       missing[#missing + 1] = key
     end
@@ -1045,8 +1041,6 @@ local function matchMiss()
       lastAdmittedAgeMs = D.lastSpamAdmittedAt and (clock() - D.lastSpamAdmittedAt) * 1000,
       lastParryEventAgeMs = D.lastServerParryEventAt and (clock() - D.lastServerParryEventAt) * 1000,
       effectiveTargetCps = D.spamEffectiveTargetCps,
-      nativeClickCount = D.nativeClickCount, clientCpsLimit = D.clientCpsLimit,
-      limitWaits = D.spamLimitWaits, rejectedCalls = D.spamRejectedCalls,
       frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
       clashHits = workspace:GetAttribute("ClashHits"),
       previousStopReason = D.spamStopReason,
@@ -1116,6 +1110,9 @@ end
 local function observeMatch()
   local target, now, s = workspace:GetAttribute("GameBallTarget"), clock(), match.sample
   if target ~= lastTarget then
+    if target == uid then
+      clash.receivedAt, clash.receivedFrom = now, lastTarget
+    end
     lastTarget, lastEval = target, -INF
     cancel()
   end
@@ -1268,53 +1265,35 @@ function guard:rescueDue(f, now)
   local deadline = predictionAt + impact - lead
   return deadline <= clock() + 0.000001, deadline
 end
+-- Main gate: the current incoming pass is enough at close range.
 local function localClash(now)
   readClash(now)
-  local entry, s, stamp = clash.entry or clash.lastHit, match.sample, server()
-  if
-    not entry
-    or now - entry.at > entry.lifetime
-    or not finite(clash.stamp)
-    or clash.stamp <= (clash.entryFloor or -INF)
-    or now - clash.parryClock < -0.02
-    or now - clash.parryClock > entry.lifetime + ping
-    or clash.ballTarget ~= clash.target
-    or clash.by == uid
-    or clash.target ~= uid
-    or clash.ballTarget ~= uid
-    or not s
-    or s.targetId ~= uid
-    or s.locked
-    or (s.possessed and not s.grace)
-    or (s.speed <= 0 and not s.grace)
-    or s.serverTime < clash.stamp
-    or not fresh(s, now, stamp)
-  then
-    return false
-  end
-  local id = clash.by
-  if not finite(id) or id == uid or id ~= (entry.partner or entry.by) or not root then
-    return false
-  end
-  if id ~= clash.opponentId then
-    clash.opponentId, clash.opponent = id, nil
-  end
-  if not clash.opponent then
-    clash.opponent = opponent(id)
-  end
-  local other = child(clash.opponent and clash.opponent.Character, "HumanoidRootPart")
-  if not other then
-    return false
-  end
-  local ownRange = range()
-  local reach, delta = ownRange + range(clash.opponent) + H.kill, root.Position - other.Position
-  if delta:Dot(delta) > reach * reach then
-    return false
-  end
-  local lead = ping + min(frame, 0.025) + min(jitter, 0.02)
-  local hit = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), ownRange, min(1, lead + CONFIG.step), H)
+  if not root or match.red ~= true or workspace:GetAttribute("GameBallTarget") ~= uid then return end
+  local s, stamp = match.sample, server()
+  if s and (s.locked or (s.possessed and not s.grace)) then return end
+  local received = clash.receivedAt and now - clash.receivedAt <= max(0.25, ping * 2 + frame * 2)
+  local recent = finite(clash.stamp) and stamp - clash.stamp >= -0.02
+    and stamp - clash.stamp <= CONFIG.clashRecent + ping
+  local id = recent and clash.target == uid and clash.by ~= uid and clash.by or nil
+  if not finite(id) or id == 0 then id = received and clash.receivedFrom or nil end
+  if not finite(id) or id == 0 or id == uid then return end
+  if not received and not fresh(s, now, stamp) then return end
+  local who, other = liveOpponent(id)
+  if not who then return end
+  local speed = s and s.speed or M.rep.syncData and M.rep.syncData.Speed or 0
+  speed = finite(speed) and max(0, speed) or 0
+  local reach = min(CONFIG.clashActivationMaxDistance, range() + range(who) + H.kill
+    + CONFIG.clashEntryMargin + min(CONFIG.clashReactionReach, speed * (ping + min(frame * 2, 0.06))))
+  local delta = root.Position - other.Position
+  if delta:Dot(delta) > reach * reach then return end
+  local position = ball and ball.Parent and ball.Position
+  if not position and fresh(s, now, stamp) then position = s.position end
+  if not position then return end
+  local ballDelta = position - root.Position
+  local ballReach = reach + min(CONFIG.clashReactionReach, speed * ping)
+  if ballDelta:Dot(ballDelta) > ballReach * ballReach then return end
   D.spamEntryReach = reach
-  return hit ~= nil and hit <= lead
+  return true, id, "incoming-close"
 end
 
 -- Read-only cooldown sources from DeflectAbility and CooldownAbility.
@@ -1402,6 +1381,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
     return "target-changed"
   end
   if guard.recovery.confirmedMiss then return "confirmed-miss" end
+  if guard:blocked(now) then return "ability-active" end
   local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
   local ownRaw, otherRaw = rawRange(), rawRange(who)
   local fullRadius = range(player, ownRaw) + range(who, otherRaw) + H.kill
@@ -1444,120 +1424,22 @@ local function checkSpamStop(now, observedActive, observedSource)
   return false
 end
 
--- Keep the native rate limit in both input paths. During a clash, exceeding
--- it must discard the input rather than run the native fake-deflect branch.
-function M.clientClickLimit()
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  if type(limit) ~= "number" then limit = 50 end
-  return limit
-end
-function M.clientClickLimitReached(a)
-  return M.clientClickLimit() <= #a.ClickInstances
-end
-
-M.clientPenaltyHooks = setmetatable({}, { __mode = "k" })
-function M.bindClientPenaltyGuard(a)
-  if M.clientPenaltyHooks[a] then return end
-  local original, own = a.Deflect, rawget(a, "Deflect")
-  local wrapper = function(self, ...)
-    if running and type(self.ClickInstances) == "table"
-      and M.clientClickLimitReached(self)
-      and (spam.ability == self or (M.game and self.Owner == player and M.game:IsInClash(player))) then
-      D.nativeClashPenaltyPrevented = (D.nativeClashPenaltyPrevented or 0) + 1
-      return nil
-    end
-    return original(self, ...)
-  end
-  hooks[#hooks + 1] = { object = a, method = "Deflect", original = own, wrapper = wrapper }
-  a.Deflect = wrapper
-  M.clientPenaltyHooks[a] = true
-end
-
--- Automated input retains the normal prediction/animation/network path.
--- Server validation and native inputs outside the clash remain unchanged.
+-- The dump routes mouse, keyboard and TouchTap to Deflect().
+-- One call is one click; all game input behavior stays inside that method.
 local function resolveTransport()
   local a = ability()
-  local ready = a ~= nil and type(a.SendPress) == "function"
-    and type(a.IsAvailable) == "function" and type(a.GetBlockCooldown) == "function"
-    and type(a.GetBallDistance) == "function" and type(a.SetCooldown) == "function"
-    and type(a.ClickInstances) == "table"
-    and M.ballFeel and M.animation and M.bindables and M.deflect
-  D.transportReady = ready and true or false
-  D.matchTransport, D.requestedCps = "Deflect client limited", CONFIG.clickCps
-  D.localClickLimitRemoved = false
-  if D.transportReady then M.bindClientPenaltyGuard(a) end
+  D.transportReady = a ~= nil and type(a.Deflect) == "function"
+  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
   return D.transportReady
 end
-
 local function lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
 end
-
--- Preserve the native tick's click-history interface.
-M.localClickMethods = {
-  Update = function(self, dt) self.Time = self.Time - dt end,
-  IsExpired = function(self) return self.Time <= 0 end,
-}
-M.localClickMeta = { __index = M.localClickMethods }
-function M.newLocalClick()
-  return setmetatable({ Time = 1 }, M.localClickMeta)
-end
-
--- Client Deflect behavior from the dump: keep admission rules, but an
--- over-limit attempt is a no-op instead of triggering the local penalty.
-function M.clientDeflect(a)
-  local now = clock()
-  if now - (a.LastDeflectCallAt or -INF) < 0.008 then return false end
-  a.LastDeflectCallAt = now
-  if not a:IsOwnerAlive() then return false end
-  if M.clientClickLimitReached(a) then return false end
-  table.insert(a.ClickInstances, M.newLocalClick())
-  if a:IsAvailable(true) then
-    a:SetCooldown(a:GetBlockCooldown(), true)
-    -- Presentation errors must not cancel an otherwise admitted input.
-    local animated, animationError = pcall(M.animation.SendStatus, M.animation, "BlockStatus", 1)
-    if not animated then report(animationError) end
-    local radius = a.Owner:GetAttribute("DeflectRange") or a.DeflectDistance
-    if a.BaseDistance < radius and M.deflect.IsCloseRally(a.Owner, radius) then
-      radius = a.BaseDistance
-    end
-    local predictionOk, predicted = pcall(M.ballFeel.TryPredictParry, radius)
-    if not predictionOk then
-      report(predicted)
-      predicted = false
-    end
-    local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed
-    speed = finite(speed) and speed or (match.sample and match.sample.speed or M.baseSpeed or 16)
-    local duration
-    if predicted then
-      a:SetCooldown(0, true)
-      a.PredictedResetUntil = clock() + clamp(player:GetNetworkPing() * 2, 0, 1) + 0.25
-      a.PendingPredictUntil = nil
-    else
-      duration = window(speed, false)
-      local pressAt = clock()
-      a.PendingPredictUntil = pressAt + duration
-      a.PendingPredictRange, a.PendingPressAt = radius, pressAt
-    end
-    local feedbackOk, feedbackError = pcall(function()
-      local feedback = false
-      if not predicted then
-        local distance = a:GetBallDistance() - radius
-        feedback = distance > 0 and (speed <= 0.0001 or distance / speed > duration * 0.3)
-      end
-      local remaining = a.PendingPredictUntil and max(0, a.PendingPredictUntil - clock()) or 0
-      M.bindables:GetEvent("LocalBlockFeedback"):Fire(feedback, not predicted, remaining)
-    end)
-    if not feedbackOk then report(feedbackError) end
-  end
-  a:SendPress(1)
-  return true
-end
-
 local function sendMatch(a)
-  if not a or not resolveTransport() then error("Deflect transport unavailable", 0) end
-  return M.clientDeflect(a)
+  if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
+  a:Deflect()
+  return true
 end
 
 -- cooldown tracking
@@ -1620,6 +1502,7 @@ end
 local function resetSpam()
   cancel()
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
@@ -1634,13 +1517,15 @@ local function resetSpam()
 end
 stopSpam = function(reason)
   spamEpoch = spamEpoch + 1
+  if stopSpamMotor then stopSpamMotor() end
   if spam.ability then
-    D.spamRearmAt = clock() + 0.1
+    D.spamRearmAt = clock() + 0.02
   end
   local at = spam.cooldownAt
   clash:forget()
   bind("spamCooldown", nil)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
+  spam.stopReceivedAt = clash.receivedAt or -INF
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
@@ -1918,18 +1803,51 @@ local function pressureEntry(a, now)
   return cadenceEntry(a, now, s, stamp, partner)
 end
 
--- Observe admission while the spam click motor awaits replacement.
-local function observeSpamGate(a, now)
-  D.spamming, D.inClash, D.spamGate = false, false, "disabled"
-  if not a then return end
-  readClash(now)
-  if now < (D.spamRearmAt or 0) then return end
-  if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
-    return
-  end
-  -- Every initial entry must follow a confirmed reciprocal exchange.
-  -- A predicted return, grace snapshot or isolated opponent hit is not
-  -- sufficient evidence that we have already received/parried the ball.
+-- A single yielding worker; no per-frame bursts or accumulated backlog.
+stopSpamMotor = function()
+  local thread = M.spamThread
+  M.spamThread = nil
+  if thread and thread ~= coroutine.running() then pcall(task.cancel, thread) end
+end
+local function startSpamMotor(a)
+  stopSpamMotor()
+  local epoch = spamEpoch
+  local click = a.Deflect
+  local interval = 1 / max(1, CONFIG.spamCps)
+  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
+  D.spamInputMethod, D.spamMode = "native Deflect", "CPS"
+  D.lastSpamAttemptAt, D.spamMeasuredCps = nil, 0
+  M.spamThread = task.spawn(function()
+    local sampleAt, count = clock(), 0
+    while running and epoch == spamEpoch and spam.ability == a do
+      local checked, stopped = pcall(checkSpamStop)
+      if not checked then report(stopped); stopSpam("runtime-error"); return end
+      if stopped then return end
+      local now = clock()
+      if D.lastSpamAttemptAt then D.lastSpamAttemptGapMs = (now - D.lastSpamAttemptAt) * 1000 end
+      D.lastSpamAttemptAt = now
+      S.spamAttempts, S.spamCalls, S.calls = S.spamAttempts + 1, S.spamCalls + 1, S.calls + 1
+      local ok, err = pcall(click, a)
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(err)
+        stopSpam("runtime-error")
+        return
+      end
+      if not running or epoch ~= spamEpoch or spam.ability ~= a then return end
+      count = count + 1
+      local elapsed = clock() - sampleAt
+      if elapsed >= 0.5 then
+        D.spamMeasuredCps = count / elapsed
+        sampleAt, count = clock(), 0
+      end
+      task.wait(max(0, interval - (clock() - now)))
+    end
+  end)
+end
+
+local function historyEntry(a, now)
+  -- Secondary gate retains confirmed reciprocal history.
   local s, entry = match.sample, clash.entry
   local stamp = server()
   local incoming = workspace:GetAttribute("GameBallTarget") == uid
@@ -1944,15 +1862,7 @@ local function observeSpamGate(a, now)
     D.spamGateReason = "await-confirmed-reciprocal-return"
     return
   end
-  local demand, partner, reason = pressureEntry(a, now)
-  local standard = not demand and localClash(now)
-  if not standard and not demand then
-    return
-  end
-  if standard then
-    partner = clash.opponentId
-  end
-  if partner ~= entry.partner then return end
+  local partner = entry.partner
   D.spamGateReason = nil
   local _, other = liveOpponent(partner)
   if not root or not other then
@@ -1960,11 +1870,42 @@ local function observeSpamGate(a, now)
   end
   -- Shared admission cap for every gate, including server-grace fallback.
   local delta = root.Position - other.Position
-  if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+  if delta:Dot(delta) > CONFIG.clashPlayerDistance ^ 2 then
     return
   end
-  D.spamGateReason = "click-motor-removed"
-  D.clashDetector = demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
+  return true, partner, "reciprocal-history"
+end
+
+-- Main close-pass gate runs first. History and cadence are independent fallbacks.
+local function autoSpam(a, now)
+  if not a then return false end
+  if spam.ability then
+    if checkSpamStop(now) then return false end
+    return true
+  end
+  if now < (D.spamRearmAt or 0) or guard.recovery.confirmedMiss or guard:blocked(now) then return false end
+  local ballData = child(workspace, "BallData")
+  if not ball or not ball.Parent or (ballData and ballData:GetAttribute("Frozen") == true) then return false end
+  readClash(now)
+  if spam.blocked and not ((finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF))
+    or (clash.receivedAt and clash.receivedAt > (spam.stopReceivedAt or INF))) then return false end
+  local admitted, partner, reason = localClash(now)
+  if not admitted then admitted, partner, reason = historyEntry(a, now) end
+  if not admitted then admitted, partner, reason = pressureEntry(a, now) end
+  if not admitted or not finite(partner) then return false end
+  local _, other = liveOpponent(partner)
+  if not root or not other then return false end
+  local delta = root.Position - other.Position
+  if delta:Dot(delta) > CONFIG.clashActivationMaxDistance ^ 2 then return false end
+  resetSpam()
+  spam.ability, spam.partnerId, spam.clickAt = a, partner, now
+  bindDeflectCooldown(a)
+  local action, exitReason = spamPreflight(a, now)
+  if action == "stop" then stopSpam(exitReason); return false end
+  D.inClash, D.spamming, D.clashDetector = true, true, reason
+  D.spamGate, D.spamGateReason, D.status = "run", nil, "spam de clash local"
+  startSpamMotor(a)
+  return spam.ability == a
 end
 
 -- dispatch
@@ -1974,18 +1915,12 @@ local function dispatch(f, a)
   end
   local now, training = clock(), mode == "training"
   local b = budgets[mode]
-  local gap, limit = CONFIG.trainGap, T.DefaultCpsLimit
-  if training then
-    limit = workspace:GetAttribute("CPS_LIMIT")
-    limit = max(0, floor(finite(limit) and limit or T.DefaultCpsLimit))
-    if limit <= 0 then return end
-  end
   local at
   if training then
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
       return
     end
-    at = max(ready(b, now, limit, gap), lockout, trainPending)
+    at = max(now, b.last + CONFIG.trainGap, lockout, trainPending)
   else
     if f ~= match or observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
       return
@@ -2072,9 +2007,7 @@ local function evaluate()
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
         local fromSpam = spam.ability == a
-        if fromSpam then
-          S.calls, S.spamCalls = S.calls + 1, S.spamCalls + 1
-        else
+        if not fromSpam then
           S.manualCalls = S.manualCalls + 1
         end
         record(budgets.match, t, not fromSpam)
@@ -2095,6 +2028,7 @@ local function evaluate()
         lastEval = -INF
         log("match-rearm", "cooldown encerrado")
       end
+      if autoSpam(a, now) then active = f; return end
       if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
         if spam.ability then stopSpam("confirmed-miss") end
         local fierce = M.client.Abilities[19]
@@ -2134,7 +2068,6 @@ local function evaluate()
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
-    observeSpamGate(a, now)
     if f.spent then
       pause("aguardando resultado da defesa", recoveryAt)
       return
@@ -2311,6 +2244,7 @@ local function resetMatch()
   guard.seededRoot = nil
   D.missLockout, D.abilityPause = false, nil
   clash.dirty, clash.stamp, clash.parryClock, clash.opponentId, clash.opponent = true, nil, -INF, nil, nil
+  clash.receivedAt, clash.receivedFrom = nil, nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
   budgets.match.cadenceAt, lastEval = nil, -INF
   cancel()
@@ -2355,7 +2289,7 @@ for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBal
   track(workspace:GetAttributeChangedSignal(key):Connect(invalidateClash))
 end
 track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(queueWake))
-for _, key in ipairs({ "CPS_LIMIT", "ClashStartedAt" }) do
+for _, key in ipairs({ "ClashStartedAt" }) do
   track(workspace:GetAttributeChangedSignal(key):Connect(queueWake))
 end
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
@@ -2580,3 +2514,4 @@ end
 
 return stop
 end)()
+
