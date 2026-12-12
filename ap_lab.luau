@@ -1993,7 +1993,8 @@ do
 
   startSpamMotor = function(a)
     stopSpamMotor()
-    local epoch, credit = spamEpoch, 0
+    local epoch, nextAt = spamEpoch, clock()
+    local interval = 1 / CONFIG.spamCps
     D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
     D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
     spam.motorEpoch = epoch
@@ -2010,23 +2011,27 @@ do
         return
       end
       if stopped or not running or spamEpoch ~= epoch or spam.ability ~= a then return end
-      if D.spamGate == "hold" then credit = 0; return end
-      credit = credit + min(max(0, dt), 0.05) * CONFIG.spamCps
-      local attempts = floor(credit)
-      credit = credit - attempts
-      for _ = 1, attempts do
-        if not running or spamEpoch ~= epoch or spam.ability ~= a or D.spamGate == "hold" then return end
-        S.spamAttempts = S.spamAttempts + 1
-        D.lastSpamAttemptAt = clock()
-        local ok, err = pcall(a.Deflect, a)
-        if not ok then
-          S.transportErrors = S.transportErrors + 1
-          report(err)
-          stopSpam("runtime-error")
-          return
-        end
-      end
       local now = clock()
+      if D.spamGate == "hold" then nextAt = now; return end
+      -- Select the nearest frame to each ideal deadline. Never batch overdue calls.
+      local halfFrame = min(max(0, dt) * 0.5, interval * 0.5)
+      if now + halfFrame < nextAt then return end
+      -- Preserve phase during normal frame rounding; discard late slots after stalls.
+      nextAt = max(nextAt + interval, now + interval * 0.5)
+      if D.lastSpamAttemptAt then
+        local gapMs = (now - D.lastSpamAttemptAt) * 1000
+        D.lastSpamAttemptGapMs = gapMs
+        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
+      end
+      S.spamAttempts = S.spamAttempts + 1
+      D.lastSpamAttemptAt = now
+      local ok, err = pcall(a.Deflect, a)
+      if not ok then
+        S.transportErrors = S.transportErrors + 1
+        report(err)
+        stopSpam("runtime-error")
+        return
+      end
       if now - sampleAt >= 0.5 then
         D.spamMeasuredCps = (S.spamAttempts - sampleAttempts) / (now - sampleAt)
         sampleAt, sampleAttempts = now, S.spamAttempts
