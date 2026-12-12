@@ -495,6 +495,11 @@ for _, key in ipairs({
   "duplicatePackets",
   "calls",
   "spamCalls",
+  "spamAttempts",
+  "spamAdmittedLocal",
+  "spamBudgetWaitFrames",
+  "serverParryEvents",
+  "spamServerParryEvents",
   "spamStops",
   "manualCalls",
   "confirmations",
@@ -1027,6 +1032,21 @@ end
 local function matchMiss()
   if mode == "match" then
     S.misses = S.misses + 1
+    D.lastMissDiagnostic = {
+      at = clock(), spamActive = spam.ability ~= nil,
+      attempts = S.spamAttempts, admittedLocal = S.spamAdmittedLocal,
+      serverParryEvents = S.spamServerParryEvents,
+      budgetWaitFrames = S.spamBudgetWaitFrames,
+      lastAttemptAgeMs = D.lastSpamAttemptAt and (clock() - D.lastSpamAttemptAt) * 1000,
+      lastAdmittedAgeMs = D.lastSpamAdmittedAt and (clock() - D.lastSpamAdmittedAt) * 1000,
+      lastParryEventAgeMs = D.lastServerParryEventAt and (clock() - D.lastServerParryEventAt) * 1000,
+      lastAttemptGapMs = D.lastSpamAttemptGapMs,
+      maxAttemptGapMs = D.maxSpamAttemptGapMs,
+      nativeClickCount = D.nativeClickCount, clientCpsLimit = D.clientCpsLimit,
+      frameMs = frame * 1000, pingMs = ping * 1000, jitterMs = jitter * 1000,
+      clashHits = workspace:GetAttribute("ClashHits"),
+      previousStopReason = D.spamStopReason,
+    }
     match.spent = true
     guard.recovery.ability, guard.recovery.miss, guard.recovery.confirmedMiss = ability(), true, true
     D.missLockout = true
@@ -1533,6 +1553,9 @@ local function immunityEnd(owner)
   queueWake()
 end
 local function parryConfirm()
+  S.serverParryEvents = S.serverParryEvents + 1
+  if spam.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
+  D.lastServerParryEventAt = clock()
   if confirm(match, clock()) then
     S.confirmations = S.confirmations + 1
   end
@@ -1740,6 +1763,8 @@ do
   startSpamMotor = function(a)
     stopSpamMotor()
     local epoch, nextAt = spamEpoch, clock()
+    D.lastSpamAttemptAt, D.lastSpamAdmittedAt = nil, nil
+    D.lastSpamAttemptGapMs, D.maxSpamAttemptGapMs = nil, nil
     spam.motorEpoch = epoch
     D.spamMode, D.spamPower, D.spamInputMethod = "CPS", 1, "native Deflect"
     D.spamNominalCps = CONFIG.spamCps
@@ -1750,6 +1775,7 @@ do
       local allowed = nativeInputBudget(a, now)
       D.spamEffectiveTargetCps = CONFIG.spamCps
       if not allowed then
+        S.spamBudgetWaitFrames = S.spamBudgetWaitFrames + 1
         -- Wait for the native queue to drain; never stop the clash here.
         nextAt = now + 0.008
         return
@@ -1757,7 +1783,20 @@ do
       -- Fixed nominal cadence; skip overdue slots without catch-up bursts.
       -- Native admission remains intact.
       nextAt = now + 1 / CONFIG.spamCps
+      if D.lastSpamAttemptAt then
+        local gapMs = (now - D.lastSpamAttemptAt) * 1000
+        D.lastSpamAttemptGapMs = gapMs
+        D.maxSpamAttemptGapMs = max(D.maxSpamAttemptGapMs or 0, gapMs)
+      end
+      D.lastSpamAttemptAt = now
+      S.spamAttempts = S.spamAttempts + 1
+      local previous = lastClientClick(a)
       local ok, e = pcall(sendMatch, a)
+      local current = lastClientClick(a)
+      if ok and current ~= nil and current ~= previous then
+        S.spamAdmittedLocal = S.spamAdmittedLocal + 1
+        D.lastSpamAdmittedAt = clock()
+      end
       if not ok then
         S.transportErrors = S.transportErrors + 1
         report(e)
