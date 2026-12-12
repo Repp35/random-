@@ -1412,8 +1412,6 @@ local function spamExitReason(a, now)
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
   -- Experimental AP has no radius immunity for its cooldown gate.
   local experimental = spam.profile == "experimental-ap"
-  -- Experimental AP bursts end on departure from the original full radius.
-  if experimental and not spam.inFullRadius then return "player-far" end
   local radiusProtected = not experimental and spam.inFullRadius
   local clashAge = max(0, now - (spam.clickAt or now))
   local grace = experimental and CONFIG.apBurstCooldownGrace or CONFIG.spamCooldownGrace
