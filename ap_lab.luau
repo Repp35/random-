@@ -29,7 +29,7 @@ end
 
 -- configuration
 local CONFIG = {
-  autoUpdateInterval = 15,
+  autoUpdateInterval = 5,
   clickCps = 125,
   spamCps = 125,
   muteSwordSounds = true,
