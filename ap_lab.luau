@@ -1416,27 +1416,66 @@ local function spamExitReason(a, now, observedActive, observedSource)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
-  -- Full radius protects only the cooldown gate; miss and other exits remain independent.
-  local clashAge = max(0, now - (spam.clickAt or now))
-  local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
-  D.spamCooldownProtected = protected
-  D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
-  local hasCooldown, source = observedActive, observedSource
-  if source == nil then hasCooldown, source = M.readSpamCooldown(a, now) end
-  D.spamCooldownSource, D.spamCooldownReadable = source, hasCooldown ~= nil
-  local speed = M.rep and M.rep.syncData and M.rep.syncData.Speed or (match.sample and match.sample.speed)
-  local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
-  local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
-  local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
-  -- Count only uninterrupted cooldown outside full radius; re-entry resets the timer.
-  spam.cooldownGateAt = hasCooldown and not spam.inFullRadius and (spam.cooldownGateAt or now) or nil
-  local elapsed = spam.cooldownGateAt and max(0, now - spam.cooldownGateAt) or 0
-  D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = elapsed * 1000, timeout * 1000
-  if not protected and hasCooldown and elapsed >= timeout then return "cooldown" end
-  -- A confirmed outbound ball far beyond the clash is no longer a close rally,
-  -- even when the two characters remain near each other.
-  if finite(target) and target ~= uid and D.spamBallDistanceSq > (fullRadius * 2)^2 then
-    return "ball-far"
+  -- Preventive exit gate: the native clash, synchronized flight and dynamic
+  -- defense window are the decision inputs. Cooldown observations are diagnostic.
+  D.spamGateImpactMs, D.spamGateReturnMs, D.spamGateWindowMs = nil, nil, nil
+  D.spamGateMarginMs, D.spamGatePendingMs = nil, nil
+  D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
+  D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = nil, nil
+  spam.cooldownGateAt = nil
+  if observedSource ~= nil then
+    D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
+  end
+  if not M.game or not M.game:IsInClash(player) then
+    return "native-clash-ended"
+  end
+  local stamp, s = server(), match.sample
+  if not fresh(s, now, stamp) then return "flight-stale" end
+  if target ~= uid and target ~= spam.partnerId then return "target-unconfirmed" end
+  if s.targetId ~= target then return "flight-target-transition" end
+  if s.locked or not finite(s.speed) or s.speed <= 0 then return "flight-unavailable" end
+  local w = window(s.speed, false)
+  local margin = max(CONFIG.step, frame * 0.5) + min(jitter * 2, 0.05)
+  D.spamGateWindowMs, D.spamGateMarginMs = w * 1000, margin * 1000
+  if w <= margin then return "clash-window-exhausted" end
+
+  -- An early press must still have a plausible ball contact inside its
+  -- native defense window. Use the existing trajectory predictor for incoming
+  -- flights, not the distance between characters or the locally rendered ball.
+  local radius = range(player, ownRaw)
+  local usable = max(0, w - margin)
+  if target == uid then
+    local lead = min(1, max(0, ping) + usable)
+    local impact = predict(match, stamp - s.serverTime, root.Position, rootVelocity(), radius, lead, H)
+    D.spamGateImpactMs = impact and impact * 1000 or nil
+    if impact == nil or impact > lead then return "incoming-outside-window" end
+    -- A still-pending native prediction is not confirmation. If its deadline
+    -- is already too short for this same incoming flight, hand off to AP.
+    local pendingUntil, pressedAt = a.PendingPredictUntil, a.PendingPressAt
+    local lastParryAt, lastParryBy = workspace:GetAttribute("LastParryAt"), workspace:GetAttribute("LastParryBy")
+    if finite(pendingUntil) and finite(pressedAt) and pressedAt >= (spam.clickAt or now)
+      and not (lastParryBy == uid and finite(lastParryAt) and lastParryAt >= stamp - max(0, now - pressedAt)) then
+      local remaining = pendingUntil - now
+      D.spamGatePendingMs = remaining * 1000
+      if remaining <= margin and impact > max(0, remaining) then
+        return "pending-window-expiring"
+      end
+    end
+  else
+    -- For an outbound flight use a conservative geometric lower bound on
+    -- the return, allowing for both players' movement and maximum ball speed.
+    local opponentRange = range(who, otherRaw)
+    local speedCap = max(1, s.speed, s.maxSpeed, M.maxSpeed or s.maxSpeed)
+    local movement = (rootVelocity().Magnitude + other.AssemblyLinearVelocity.Magnitude) * min(1, w + max(0, ping))
+    local separation = max(0, delta.Magnitude - radius - opponentRange - movement)
+    local outbound = max(0, (s.position - other.Position).Magnitude - opponentRange
+      - speedCap * max(0, stamp - s.serverTime) - movement)
+    local earliestReturn = (separation + outbound) / speedCap
+    D.spamGateReturnMs = earliestReturn * 1000
+    if earliestReturn > usable + max(0, ping) then return "return-outside-window" end
+    if not spam.inFullRadius and D.spamBallDistanceSq > (fullRadius * 2)^2 then
+      return "ball-far"
+    end
   end
   return nil
 end
@@ -1445,7 +1484,12 @@ local function checkSpamStop(now, observedActive, observedSource)
   local a = spam.ability
   if not a then return false end
   local reason = spamExitReason(a, now, observedActive, observedSource)
-  if reason then return stopSpam(reason) end
+  if reason then
+    D.spamGate, D.spamGateReason = "stop", reason
+    local stopped = stopSpam(reason)
+    queueWake()
+    return stopped
+  end
   return false
 end
 
@@ -1648,6 +1692,9 @@ stopSpam = function(reason)
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
+  D.lastSpamGate = { at = clock(), reason = reason, impactMs = D.spamGateImpactMs,
+    returnMs = D.spamGateReturnMs, windowMs = D.spamGateWindowMs,
+    marginMs = D.spamGateMarginMs, pendingMs = D.spamGatePendingMs }
   D.spamCooldownProtected, D.spamCooldownGraceRemainingMs = nil, nil
   spam.cooldownGateAt, spam.cooldownServerUntil = nil, nil
   D.spamCooldownMs, D.status = at and (clock() - at) * 1000 or 0, "spam encerrado: " .. reason
@@ -1842,8 +1889,11 @@ local function spamPreflight(a, now)
   end
   local observedActive, observedSource = observeCooldown(now)
   local exitReason = spamExitReason(a, now, observedActive, observedSource)
-  if exitReason then return "stop", exitReason end
-  D.spamGate, D.spamGateReason, D.spamGateImpactMs = "run", nil, nil
+  if exitReason then
+    D.spamGate, D.spamGateReason = "stop", exitReason
+    return "stop", exitReason
+  end
+  D.spamGate, D.spamGateReason = "run", nil
   return "run"
 end
 -- cadence admission
