@@ -45,8 +45,8 @@ local CONFIG = {
   apWindowFactor = 0.4,
   apSpeedDivisor = 9.5,
   spamCooldownGrace = 0.15, -- From activation of the current clash spam.
-  spamCooldownFast = 0.009, -- Continuous cooldown at maximum ball speed.
-  spamCooldownSlow = 0.015, -- Continuous cooldown at base ball speed.
+  spamCooldownFast = 0.05, -- Continuous cooldown outside full radius at maximum ball speed.
+  spamCooldownSlow = 0.05 * (250 / 150), -- Preserve the original speed scaling.
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -1392,9 +1392,9 @@ local function spamExitReason(a, now)
   spam.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   spam.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
   D.spamInFullRadius, D.spamOutsideRawRadius = spam.inFullRadius, spam.outsideRawRadius
-  -- Cooldown protection is time-based only, never extended by distance.
+  -- Full radius protects only the cooldown gate; miss and other exits remain independent.
   local clashAge = max(0, now - (spam.clickAt or now))
-  local protected = clashAge < CONFIG.spamCooldownGrace
+  local protected = clashAge < CONFIG.spamCooldownGrace or spam.inFullRadius
   D.spamCooldownProtected = protected
   D.spamCooldownGraceRemainingMs = max(0, CONFIG.spamCooldownGrace - clashAge) * 1000
   local hasCooldown, source = M.readSpamCooldown(a, now)
@@ -1403,8 +1403,8 @@ local function spamExitReason(a, now)
   local lo, hi = M.baseSpeed or 16, M.maxSpeed or 600
   local weight = clamp(((finite(speed) and speed or lo) - lo) / max(1, hi - lo), 0, 1)
   local timeout = CONFIG.spamCooldownSlow + (CONFIG.spamCooldownFast - CONFIG.spamCooldownSlow) * weight
-  -- Continuous cooldown duration is independent of clash age and radius.
-  spam.cooldownGateAt = hasCooldown and (spam.cooldownGateAt or now) or nil
+  -- Count only uninterrupted cooldown outside full radius; re-entry resets the timer.
+  spam.cooldownGateAt = hasCooldown and not spam.inFullRadius and (spam.cooldownGateAt or now) or nil
   local elapsed = spam.cooldownGateAt and max(0, now - spam.cooldownGateAt) or 0
   D.spamCooldownGateElapsedMs, D.spamCooldownGateTimeoutMs = elapsed * 1000, timeout * 1000
   if not protected and hasCooldown and elapsed >= timeout then return "cooldown" end
