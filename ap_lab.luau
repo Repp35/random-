@@ -412,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.31-LowVFX", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.32-NoAuraVFX", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -457,9 +457,8 @@ local spamEpoch = 0
 
 local cooldownHooks = setmetatable({}, { __mode = "k" })
 local deathWatches = {}
-local savedSwordSounds, savedWeaponVFX
+local savedSwordSounds, savedWeaponVFX, savedShowAuras
 local mutedVisuals = setmetatable({}, { __mode = "k" })
-local mutedVisualScripts = setmetatable({}, { __mode = "k" })
 
 local specs = {
   { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
@@ -612,20 +611,36 @@ function Game.muteSwordAudio()
 end
 
 -- Cosmetic-only: native sword effect setting, attached sword emitters,
--- and the standalone Resilience outline renderer. No gameplay changes.
+-- and the native aura and Resilience growth effects. Preserve the ring.
 function Game.muteWeaponVFX()
   if running and CONFIG.reduceCosmeticVFX and player:GetAttribute("Setting_WeaponVFX") ~= false then
     player:SetAttribute("Setting_WeaponVFX", false)
   end
 end
 
-function Game.muteResilienceRenderer(node)
-  if not running or not CONFIG.reduceCosmeticVFX or not node:IsA("LocalScript")
-    or node.Name ~= "ResilienceHitbox" then return end
-  local scripts = player:FindFirstChildOfClass("PlayerScripts")
-  if node ~= path(scripts, "TS/VFX/ResilienceHitbox") then return end
-  if mutedVisualScripts[node] == nil then mutedVisualScripts[node] = node.Disabled end
-  node.Disabled = true
+function Game.hideAuras()
+  if running and CONFIG.reduceCosmeticVFX and workspace:GetAttribute("ShowAuras") ~= false then
+    workspace:SetAttribute("ShowAuras", false)
+  end
+end
+
+function Game.muteResilienceVFX()
+  local module = path(RS, "TS/VFX")
+  if not module or not module:IsA("ModuleScript") then return end
+  local ok, exports = pcall(require, module)
+  if not ok or type(exports) ~= "table" or type(exports.VFX) ~= "table" or not running then return end
+  local vfx = exports.VFX
+  for _, method in ipairs({ "Spawn", "SpawnAtCFrame" }) do
+    local original = vfx[method]
+    if type(original) == "function" then
+      local wrapper = function(self, name, ...)
+        if running and name == "HitboxGrow" then return end
+        return original(self, name, ...)
+      end
+      hooks[#hooks + 1] = { object = vfx, method = method, original = rawget(vfx, method), wrapper = wrapper }
+      vfx[method] = wrapper
+    end
+  end
 end
 
 function Game.muteSwordVisual(node)
@@ -640,11 +655,6 @@ function Game.watchCosmeticVFX(char, prefix)
   if not CONFIG.reduceCosmeticVFX or not char then Runtime.bind(key, nil); return end
   local function inspect(node)
     if not running then return end
-    -- The dump creates this non-colliding disc solely for its visual outline.
-    if node.Parent == char and node.Name == "ResilienceHitbox" and node:IsA("BasePart") then
-      node:Destroy()
-      return
-    end
     local sword = char:FindFirstChild("Sword")
     if not sword then return end
     if node == sword then
@@ -665,11 +675,10 @@ function Game.restoreCosmeticVFX()
   for node, enabled in pairs(mutedVisuals) do
     if node.Parent then node.Enabled = enabled end
   end
-  for node, disabled in pairs(mutedVisualScripts) do
-    if node.Parent then node.Disabled = disabled end
+  if workspace:GetAttribute("ShowAuras") == false then
+    workspace:SetAttribute("ShowAuras", savedShowAuras)
   end
   table.clear(mutedVisuals)
-  table.clear(mutedVisualScripts)
 end
 
 function Game.ageLimit(m) return min(1, max(m == "training" and CONFIG.trainAge or CONFIG.matchAge, ping + jitter * 2 + 0.25)) end
@@ -2522,12 +2531,10 @@ if CONFIG.reduceCosmeticVFX then
   savedWeaponVFX = player:GetAttribute("Setting_WeaponVFX")
   Runtime.track(player:GetAttributeChangedSignal("Setting_WeaponVFX"):Connect(Game.muteWeaponVFX))
   Game.muteWeaponVFX()
-  local scripts = player:FindFirstChildOfClass("PlayerScripts")
-  if scripts then
-    Runtime.track(scripts.DescendantAdded:Connect(Game.muteResilienceRenderer))
-    local renderer = path(scripts, "TS/VFX/ResilienceHitbox")
-    if renderer then Game.muteResilienceRenderer(renderer) end
-  end
+  savedShowAuras = workspace:GetAttribute("ShowAuras")
+  Runtime.track(workspace:GetAttributeChangedSignal("ShowAuras"):Connect(Game.hideAuras))
+  Game.hideAuras()
+  task.defer(Game.muteResilienceVFX)
 end
 if CONFIG.muteSwordSounds then
   Runtime.track(player:GetAttributeChangedSignal("Setting_SwordSounds"):Connect(Game.muteSwordAudio))
