@@ -48,6 +48,7 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
+  clashActivationMaxDistance = 40,
 }
 
 -- helpers
@@ -410,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.41-Update10s", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.42-ActivationDualRange", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2012,7 +2013,7 @@ end
 
 function AS.activationReach(who)
   local fullRadius = Game.rawRange() + Game.rawRange(who) + H.kill
-  return fullRadius, fullRadius
+  return min(CONFIG.clashActivationMaxDistance, fullRadius), fullRadius
 end
 
 function AS.reciprocalEntry(a, now, target)
