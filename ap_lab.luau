@@ -41,9 +41,6 @@ local CONFIG = {
   radius = 8.5,
   maxRadius = 16,
   rallyAge = 2,
-  naturalLead = 0.035,
-  speedLead = 0.1,
-  apWindowFactorMax = 0.85,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
@@ -410,7 +407,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.13-DeactAudit", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.14-LatencyOnly", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1540,13 +1537,11 @@ function AP:targetConfirmed(f)
   return Game.targetConfirmed(f, uid)
 end
 
-function AP:matchEarly(speed, radius, w, usable, factor)
-  local base = mode == "training" and T.BaseSpeed or Game.baseSpeed
-  local cap = mode == "training" and T.MaxSpeed or Game.maxSpeed
-  local ratio = clamp((speed - base) / max(1, cap - base), 0, 1)
-  local wanted = CONFIG.naturalLead + CONFIG.speedLead * ratio
-  local early = factor and w * factor or wanted
-  return min(usable, w * CONFIG.apWindowFactorMax, early), CONFIG.speedLead * ratio
+-- Speed defines the native window and trajectory, not an extra early-press bonus.
+function AP:latencyLead(w, training)
+  local usable = max(0, w - Game.uncertainty(training))
+  local frameCompensation = min(usable, Game.frameBudget())
+  return max(0, ping) + frameCompensation, frameCompensation
 end
 
 function AP:apMovement(s, own, velocity)
@@ -1566,22 +1561,6 @@ function AP:apMovement(s, own, velocity)
     end
   end
   return horizontal, retreat > 0.5
-end
-
-function AP:flightWindowFactor(f, w)
-  if w <= 0 then return 0 end
-  local speed = f.sample.speed
-  local ratio = clamp((speed - Game.baseSpeed) / max(1, Game.maxSpeed - Game.baseSpeed), 0, 1)
-  local cycle
-  if AS.ownAt and AS.ownCycle and clock() - AS.ownAt <= CONFIG.clashTargetAge then
-    cycle = AS.ownCycle
-  elseif f.rallyAt and f.rally and clock() - f.rallyAt <= CONFIG.rallyAge then
-    cycle = f.rally
-  end
-  local reaction = ping + Game.frameBudget() + jitter * 2
-  local pressure = cycle and clamp(reaction * 2 / max(CONFIG.step, cycle), 0, 1) or 0
-  local wanted = CONFIG.naturalLead + CONFIG.speedLead * ratio + CONFIG.naturalLead * ratio * pressure
-  return min(CONFIG.apWindowFactorMax, wanted / w)
 end
 
 function AP:rescueEvidence(a, now)
@@ -1606,10 +1585,7 @@ function AP:rescueDue(f, now)
   local age, limit = stamp - s.serverTime, Game.ageLimit("match")
   if age < -0.02 or age > limit or now - s.receivedAt > limit then return false, nil end
   local radius, w = Game.range(), Game.deflectWindow(s.speed, false)
-  local uncertainty = Game.uncertainty(false)
-  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
-  early = min(max(0, w - uncertainty), w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
-  local lead = ping + early
+  local lead = self:latencyLead(w, false)
   local impact = AP.forecast(f, age, root.Position, Game.rootVelocity(), radius, max(0.06, lead + max(Game.frameBudget() * 2, 0.035)), H)
   D.rescueImpactMs, D.rescueLeadMs = impact and impact * 1000 or nil, lead * 1000
   if not impact then return false, nil end
@@ -1808,28 +1784,18 @@ function AP.evaluate()
   end
   lastEval, lastSample, lastEpoch = now, s, f.epoch
   local radius, w = s.training and T.DeflectDistance or Game.range(), Game.deflectWindow(s.speed, s.training)
-  local uncertainty = Game.uncertainty(s.training)
-  local usable = max(0, w - uncertainty)
-  local factor = not s.training and AP:flightWindowFactor(f, w) or nil
-  local early, speedLead = AP:matchEarly(s.speed, radius, w, usable, factor)
-  D.apWindowFactor, D.apWindowFactorEpoch = factor, f.epoch
-  D.speedLeadMs, D.windowMs = speedLead * 1000, w * 1000
+  local lead, frameCompensation = AP:latencyLead(w, s.training)
+  D.apWindowFactor, D.apWindowFactorEpoch = nil, nil
+  D.speedLeadMs, D.windowMs = 0, w * 1000
+  D.apRadius, D.apPingLeadMs = radius, max(0, ping) * 1000
+  D.earlyMs, D.apFrameLeadMs = frameCompensation * 1000, frameCompensation * 1000
   local own, velocity, apMotion = root.Position, Game.rootVelocity(), nil
   if not s.training then
     local retreat
     apMotion, retreat = AP:apMovement(s, own, velocity)
     D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
-    if retreat then
-      -- Do not let randomized early timing widen the window during retreat.
-      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
-      early = min(early, normalEarly)
-    end
-    D.earlyMs = early * 1000
   end
-  -- Account for the next input opportunity, bounded by the actual defense window.
-  early = min(usable, w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
-  local lead, start = ping + early, clock()
-  D.earlyMs = early * 1000
+  local start = clock()
   S.evaluations = S.evaluations + 1
   local horizon = min(1, max(0.06, lead + Game.frameBudget() * 2))
   local impact
