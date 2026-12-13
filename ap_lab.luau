@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 125,
+  spamCps = 50,
   apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.28-SpamClock", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.29-NativeWindow", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2272,6 +2272,11 @@ function Spam.stop(reason)
     graceRemainingMs = D.spamCooldownGraceRemainingMs,
     flight = D.spamExitUncertain, nativeClash = D.spamNativeClash,
     impactMs = D.spamGateImpactMs, returnMs = D.spamGateReturnMs,
+    attempts = S.spamAttempts, nativeAdmitted = D.spamNativeAdmitted,
+    measuredCps = D.spamMeasuredCps, nativeWaitReason = D.spamNativeWaitReason,
+    nativeWaits = D.spamNativeWaits, rejected = D.spamRejectedAttempts,
+    fakePresses = S.nativeFakePresses - (Spam.state.fakeBaseline or S.nativeFakePresses),
+    confirmedParries = S.spamServerParryEvents - (Spam.state.parryBaseline or S.spamServerParryEvents),
   }
   Spam.reset(false)
   S.spamStops = S.spamStops + 1
@@ -2316,13 +2321,19 @@ function Spam.scheduleMotor(epoch, delay)
   end)
 end
 
+function Spam.rate()
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  if not finite(limit) then limit = 50 end
+  return min(CONFIG.spamCps, max(0, floor(limit)), 125)
+end
+
 function Spam.startMotor(a)
   local now = clock()
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native SendPress transport", 0, 0
+  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, Spam.rate()
+  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native Deflect", 0, 0
   D.spamLastCallGapMs, D.spamMaxCallGapMs = nil, 0
   D.spamLastNativeGapMs, D.spamMaxNativeGapMs = nil, 0
-  D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / CONFIG.spamCps, 0, 0
+  D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / max(1, Spam.rate()), 0, 0
   D.spamGapOverTargetCount, D.spamRejectedAttempts = 0, 0
   D.spamNativeWaits, D.spamNativeWaitReason = 0, nil
   D.lastSpamLocalRequestAt = nil
@@ -2330,7 +2341,9 @@ function Spam.startMotor(a)
   Spam.state.sampleAt, Spam.state.sampleAttempts = now, S.spamAttempts
   Spam.state.sampleCalls = S.spamCalls
   Spam.state.fakeBaseline = S.nativeFakePresses
-  D.spamFakePresses = 0
+  Spam.state.parryBaseline = S.spamServerParryEvents
+  D.spamFakePresses, D.spamConfirmedParries = 0, 0
+  D.spamNativeAdmitted = 0
   D.spamScheduler = "clock timer"
   Spam.scheduleMotor(spamEpoch, 0)
 end
@@ -2338,7 +2351,7 @@ end
 function Spam.step(validate)
   local state, epoch = Spam.state, spamEpoch
   if not running or busy or state.inStep or state.motorEpoch ~= epoch or not state.ability then return end
-  local now, interval = clock(), 1 / CONFIG.spamCps
+  local now, rate = clock(), Spam.rate()
   if now < state.nextAt then return end
   state.inStep = true
   if validate and AS.checkStop(now) then return end
@@ -2347,35 +2360,48 @@ function Spam.step(validate)
 
   local ability = state.ability
   now = clock()
-  -- Use the game's network sender so its packet format and sequence remain native.
-  if type(ability.SendPress) ~= "function" then
-    state.inStep = nil
-    Spam.stop("transport-unavailable")
-    return
-  end
-  local late = max(0, now - state.nextAt)
-  local skipped = floor(late / interval)
-  state.nextAt = state.nextAt + (skipped + 1) * interval
-  D.spamSkippedSlots = D.spamSkippedSlots + skipped
-  D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
-  D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
-  D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
-  if state.lastAt and now - state.lastAt > interval + 0.0005 then
-    D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
-  end
-  state.lastAt = now
-  S.spamAttempts = S.spamAttempts + 1
-  local ok, err = pcall(ability.SendPress, ability, 1)
-  if state.motorEpoch ~= epoch then return end
-  if not ok then
-    state.inStep = nil
-    S.transportErrors = S.transportErrors + 1
-    Runtime.report(err)
-    Spam.stop("runtime-error")
-    return
+  local interval = 1 / max(1, rate)
+  D.spamEffectiveTargetCps, D.spamTargetGapMs = rate, interval * 1000
+  local reason = rate <= 0 and "native-disabled" or Game.nativePressGate(ability, now)
+  D.spamNativeWaitReason = reason
+  if reason then
+    D.spamNativeWaits = D.spamNativeWaits + 1
+    state.nextAt = now + interval
+  else
+    -- Use the same complete input path as the normal game controls.
+    -- Do not send invalid presses or modify the game's click records.
+    local previous = Game.lastClientClick(ability)
+    local late = max(0, now - state.nextAt)
+    local skipped = floor(late / interval)
+    state.nextAt = state.nextAt + (skipped + 1) * interval
+    D.spamSkippedSlots = D.spamSkippedSlots + skipped
+    D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
+    D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
+    D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
+    if state.lastAt and now - state.lastAt > interval + 0.0005 then
+      D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
+    end
+    state.lastAt = now
+    S.spamAttempts = S.spamAttempts + 1
+    local ok, err = pcall(ability.Deflect, ability)
+    if state.motorEpoch ~= epoch then return end
+    if not ok then
+      state.inStep = nil
+      S.transportErrors = S.transportErrors + 1
+      Runtime.report(err)
+      Spam.stop("runtime-error")
+      return
+    end
+    local current = Game.lastClientClick(ability)
+    if current == nil or current == previous then
+      D.spamRejectedAttempts = D.spamRejectedAttempts + 1
+    else
+      D.spamNativeAdmitted = D.spamNativeAdmitted + 1
+    end
   end
   state.inStep = nil
   D.spamFakePresses = S.nativeFakePresses - state.fakeBaseline
+  D.spamConfirmedParries = S.spamServerParryEvents - state.parryBaseline
   if now - state.sampleAt >= 0.5 then
     local elapsed = now - state.sampleAt
     D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
