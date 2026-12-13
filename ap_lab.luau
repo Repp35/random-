@@ -33,7 +33,6 @@ local CONFIG = {
   clickCps = 125,
   spamCps = 80,
   closeTargetSpamDistance = 5,
-  spamActivationRadiusExtra = 0, -- Optional extra studs on the full activation radius.
   spamExitGrace = 0.15, -- Initial clash protection; no exit-condition debounce.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
@@ -2397,13 +2396,8 @@ local function autoSpam(a, now)
     return reject("transport-unavailable")
   end
   if spam.ability ~= a then
-    -- Admission depends only on the current target and current ball distance.
     if workspace:GetAttribute("GameBallTarget") ~= uid then return reject("not-target") end
     if not root or not ball or not ball.Parent then return reject("position-unavailable") end
-    local fullRadius = rawRange() + H.kill + max(0, CONFIG.spamActivationRadiusExtra)
-    local delta = ball.Position - root.Position
-    D.spamActivationRadius, D.spamActivationDistance = fullRadius, delta.Magnitude
-    if delta:Dot(delta) > fullRadius * fullRadius then return reject("ball-outside-full-radius") end
 
     readClash(now)
     local close = M.closeTargetReceipt
@@ -2462,6 +2456,14 @@ local function autoSpam(a, now)
         return reject("activation-distance")
       end
     end
+    -- Use the very same effective combined radius as the existing gates,
+    -- for the participant they actually selected (not an earlier opponent).
+    local who = opponent(partner)
+    local fullRadius = range() + range(who) + H.kill
+    local ballDelta = ball.Position - root.Position
+    D.spamActivationRadius, D.spamActivationDistance = fullRadius, ballDelta.Magnitude
+    if ballDelta:Dot(ballDelta) > fullRadius * fullRadius then return reject("ball-outside-full-radius") end
+
     M.closeTargetReceipt = nil
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
