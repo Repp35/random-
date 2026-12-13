@@ -2421,10 +2421,7 @@ local function autoSpam(a, now)
       -- Evaluate the original gates independently. In particular, localClash
       -- accepts lastHit and pressureEntry has its own server-grace path.
       -- Neither may be vetoed by a separate reciprocal-history requirement.
-      local s = match.sample
-      if s and s.targetId == uid then
-        demand, partner, reason = pressureEntry(a, now)
-      end
+      demand, partner, reason = pressureEntry(a, now)
       if not demand or not finite(partner) or partner == uid or partner == 0 then
         if not localClash(now) then
           return reject("contact-or-cadence-not-ready")
@@ -2432,15 +2429,6 @@ local function autoSpam(a, now)
         demand, partner, reason = false, clash.opponentId, nil
       end
       D.spamGateReason = nil
-      local _, other = liveOpponent(partner)
-      if not root or not other then
-        return reject("partner-unavailable")
-      end
-      -- Shared admission cap for every gate, including server-grace fallback.
-      local delta = root.Position - other.Position
-      if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
-        return reject("activation-distance")
-      end
     end
     -- Use the very same effective combined radius as the existing gates,
     -- for the participant they actually selected (not an earlier opponent).
@@ -2607,7 +2595,7 @@ local function evaluate()
         end
       end
     end
-    local recoveryAt
+    local recoveryAt, recoveryBlocked, recoveryRescueAt
     if a then
       guard:observeNativeMiss(a, now)
       local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
@@ -2661,19 +2649,21 @@ local function evaluate()
           end
         end
       end
-      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
-        if spam.ability then stopSpam("confirmed-miss") end
-        D.spamming, active = false, f
-        pause(guard.missReceipt and guard.missReceipt.attempted and "deflexo feroz solicitado"
-          or guard.missReceipt and "miss confirmado; aguardando timing de deflexo"
-          or "aguardando recuperacao da defesa", rescueAt and min(at or INF, rescueAt) or at)
-        return
-      end
+      recoveryBlocked, recoveryRescueAt = blocked, rescueAt
       if rescueAt then schedule(rescueAt) end
     end
     local protected, untilAt = guard:blocked(now)
     active = f
     if autoSpam(a, now) then return end
+    -- Recovery controls AP after the independent Auto Spam gate evaluation.
+    if recoveryBlocked and (not spam.ability or guard.recovery.confirmedMiss) then
+      if spam.ability then stopSpam("confirmed-miss") end
+      D.spamming, active = false, f
+      pause(guard.missReceipt and guard.missReceipt.attempted and "deflexo feroz solicitado"
+        or guard.missReceipt and "miss confirmado; aguardando timing de deflexo"
+        or "aguardando recuperacao da defesa", recoveryRescueAt and min(recoveryAt or INF, recoveryRescueAt) or recoveryAt)
+      return
+    end
     if not manifestReady then
       pause("manifest: aguardando nova trajetoria")
       return
