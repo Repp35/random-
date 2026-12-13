@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.5-BinaryGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.6-SpamCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1075,6 +1075,7 @@ function Game.bindPressObserver(a)
         D.lastSpamLocalRequestAt = clock()
       elseif value == 0 then
         S.nativeFakePresses = S.nativeFakePresses + 1
+        D.lastNativeFakeAt = clock()
       end
     end
     return ...
@@ -2193,26 +2194,33 @@ end
 
 function Spam.startMotor(a)
   D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMeasuredCps = "native Deflect", 0
+  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native Deflect", 0, 0
+  D.spamLastCallGapMs, D.spamMaxCallGapMs = nil, 0
   Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, clock()
   Spam.state.sampleAt, Spam.state.sampleAttempts = clock(), S.spamAttempts
+  Spam.state.sampleCalls = S.spamCalls
 end
 
-function Spam.step(dt)
+function Spam.step()
   local state = Spam.state
   if not running or busy or state.motorEpoch ~= spamEpoch or not state.ability then return end
   local now, interval = clock(), 1 / CONFIG.spamCps
-  local halfFrame = min(max(0, dt) * 0.5, interval * 0.5)
-  if now + halfFrame < state.nextAt then return end
+  if now < state.nextAt then return end
+  -- Keep cadence phase, discard late backlog and never anticipate a click.
   state.nextAt = max(state.nextAt + interval, now + interval * 0.5)
+  D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
+  D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
+  state.lastAt = now
   local ok, err = pcall(Game.deflect, state.ability, "spam")
   if not ok then
     S.transportErrors = S.transportErrors + 1
     Runtime.report(err)
     Spam.stop("runtime-error")
   elseif now - state.sampleAt >= 0.5 then
-    D.spamMeasuredCps = (S.spamAttempts - state.sampleAttempts) / (now - state.sampleAt)
-    state.sampleAt, state.sampleAttempts = now, S.spamAttempts
+    local elapsed = now - state.sampleAt
+    D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
+    D.spamMeasuredCps = (S.spamCalls - state.sampleCalls) / elapsed
+    state.sampleAt, state.sampleAttempts, state.sampleCalls = now, S.spamAttempts, S.spamCalls
   end
 end
 
@@ -2319,7 +2327,7 @@ Runtime.wake = function()
     Runtime.queue()
   end
   if running then
-    local motorOK, motorError = pcall(Spam.step, Game.frameBudget())
+    local motorOK, motorError = pcall(Spam.step)
     if not motorOK then
       Runtime.report(motorError)
       Spam.stop("runtime-error")
