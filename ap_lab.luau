@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.8-FrameCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.9-NativeAdmission", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1104,6 +1104,17 @@ function Game.lastClientClick(a)
   return type(q) == "table" and q[#q] or nil
 end
 
+-- Respect native admission without changing its state, limits or transport.
+function Game.nativePressGate(a, now)
+  local last = a.LastDeflectCallAt
+  if finite(last) and now - last < 0.008 then return "native-spacing" end
+  local clicks = a.ClickInstances
+  if type(clicks) ~= "table" then return "native-queue-unavailable" end
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  if type(limit) ~= "number" then limit = 50 end
+  if #clicks >= limit then return "native-capacity" end
+end
+
 function Game.deflect(a, origin, fierce)
   if mode == "training" then
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return false end
@@ -1127,6 +1138,11 @@ function Game.deflect(a, origin, fierce)
       D.lastPressGateReason = "window-does-not-fit"
       return false
     end
+  end
+  local gate = Game.nativePressGate(a, clock())
+  if gate then
+    D.lastPressGateReason = gate
+    return false, gate
   end
   local previous = Game.lastClientClick(a)
   if origin == "spam" then S.spamAttempts = S.spamAttempts + 1 end
@@ -2203,6 +2219,7 @@ function Spam.startMotor(a)
   D.spamLastNativeGapMs, D.spamMaxNativeGapMs = nil, 0
   D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / CONFIG.spamCps, 0, 0
   D.spamGapOverTargetCount, D.spamRejectedAttempts = 0, 0
+  D.spamNativeWaits, D.spamNativeWaitReason = 0, nil
   D.lastSpamLocalRequestAt = nil
   Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, now
   Spam.state.sampleAt, Spam.state.sampleAttempts = now, S.spamAttempts
@@ -2215,25 +2232,14 @@ function Spam.step(validate)
   local now, interval = clock(), 1 / CONFIG.spamCps
   if now < state.nextAt or (state.lastAt and now - state.lastAt < interval * 0.5) then return end
   state.inStep = true
-  -- An independent simulation tick must revalidate the same exit gates.
+  -- Revalidate the exit gates before touching the native input.
   if validate and AS.checkStop(now) then return end
   if not running or state.motorEpoch ~= epoch or not state.ability then return end
   if busy then state.inStep = nil; return end
   now = clock()
   local due = state.nextAt
-  local late = max(0, now - due)
-  local skipped = floor(late / interval)
-  -- Maintain the absolute cadence. Never replay missed slots or send a burst.
-  state.nextAt = due + (skipped + 1) * interval
-  D.spamSkippedSlots = D.spamSkippedSlots + skipped
-  D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
-  D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
-  D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
-  if state.lastAt and now - state.lastAt > interval + 0.0005 then
-    D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
-  end
-  state.lastAt = now
-  local ok, admitted = pcall(Game.deflect, state.ability, "spam")
+  local attemptsBefore = S.spamAttempts
+  local ok, admitted, reason = pcall(Game.deflect, state.ability, "spam")
   if state.motorEpoch ~= epoch then return end
   state.inStep = nil
   if not ok then
@@ -2242,7 +2248,24 @@ function Spam.step(validate)
     Spam.stop("runtime-error")
     return
   end
-  if not admitted then D.spamRejectedAttempts = D.spamRejectedAttempts + 1 end
+  D.spamNativeWaitReason = reason
+  if reason then D.spamNativeWaits = D.spamNativeWaits + 1 end
+  -- A wait is not a click: leave the slot due and retry on a later tick.
+  -- Once a real attempt happens, discard old slots; never replay a burst.
+  if S.spamAttempts ~= attemptsBefore then
+    local late = max(0, now - due)
+    local skipped = floor(late / interval)
+    state.nextAt = due + (skipped + 1) * interval
+    D.spamSkippedSlots = D.spamSkippedSlots + skipped
+    D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
+    D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
+    D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
+    if state.lastAt and now - state.lastAt > interval + 0.0005 then
+      D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
+    end
+    state.lastAt = now
+    if not admitted then D.spamRejectedAttempts = D.spamRejectedAttempts + 1 end
+  end
   if now - state.sampleAt >= 0.5 then
     local elapsed = now - state.sampleAt
     D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
