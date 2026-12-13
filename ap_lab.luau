@@ -25,15 +25,13 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  clickCps = 125,
-  spamCps = 50,
+  spamCps = 80,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
   cooldownGrace = 0.15,
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
   muteSwordSounds = true,
-  matchGap = 1 / 125,
   trainGap = 0.03,
   serverWindowAllowance = 0.15, -- Server noob allowance; never infer it from cooldown.
   maxFrameCompensation = 0.1,
@@ -379,8 +377,6 @@ local Players, RS, Run, Tags =
   game:GetService("RunService"),
   game:GetService("CollectionService")
 local player = assert(Players.LocalPlayer, "Execute no cliente")
-local UserInputService = game:GetService("UserInputService")
-local TextChatService = game:GetService("TextChatService")
 local uid, env = player.UserId, _G
 if type(getgenv) == "function" then
   local ok, value = pcall(getgenv)
@@ -413,7 +409,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.2-TwoActivationGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.3-NativeDeflect", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1094,45 +1090,13 @@ function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.clickCps
+  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.spamCps
   return D.transportReady
 end
 
 function Game.lastClientClick(a)
   local q = a and a.ClickInstances
   return type(q) == "table" and q[#q] or nil
-end
-
-function Game.cpsLimit()
-  local value = workspace:GetAttribute("CPS_LIMIT")
-  if type(value) ~= "number" then return 50 end
-  return finite(value) and max(0, value) or 0
-end
-
-function Game.hasCapacity(a)
-  return a and type(a.ClickInstances) == "table" and #a.ClickInstances < Game.cpsLimit()
-end
-
-function Game.nativeInputBudget(a, now)
-  local limit = Game.cpsLimit()
-  local cap = limit
-  local clicks = a and a.ClickInstances
-  local count = type(clicks) == "table" and #clicks or nil
-  D.clientCpsLimit, D.nativeClickCount, D.nativeSafeCps = limit, count, cap
-  local uis = UserInputService
-  local chat = TextChatService:FindFirstChild("ChatInputBarConfiguration")
-  local reason
-  if uis:GetFocusedTextBox() or (chat and chat.IsFocused) then
-    reason = "input-focused"
-  elseif not a or type(a.Deflect) ~= "function" or not a:IsOwnerAlive() then
-    reason = "owner-unavailable"
-  elseif count == nil or cap <= 0 or count >= cap then
-    reason = "native-cps-limit"
-  elseif finite(a.LastDeflectCallAt) and now - a.LastDeflectCallAt < 0.008 then
-    reason = "native-min-gap"
-  end
-  D.nativeInputWaiting, D.nativeInputReason = reason ~= nil, reason
-  return reason == nil, cap
 end
 
 function Game.deflect(a, origin, fierce)
@@ -1144,20 +1108,13 @@ function Game.deflect(a, origin, fierce)
   if not running or not a or Game.blockAbility() ~= a then return false end
   if origin == "fierce" then
     if not AP:rescueEvidence(a, clock()) or not AP:targetConfirmed(match)
-      or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false)
-      or not Game.nativeInputBudget(a, clock()) then return false end
+      or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
     AP.missReceipt.attempted = true
     fierce:ActivateAndBlock()
     return true
   end
   if AP:missed(a) then return false end
-  if origin == "spam" then
-    local target = workspace:GetAttribute("GameBallTarget")
-    if Spam.state.ability ~= a or (target ~= uid and target ~= Spam.state.partnerId) then return false end
-    if not Game.nativeInputBudget(a, clock()) then return false end
-  elseif not AP:pressReady(a, clock()) then
-    return false
-  end
+  if origin ~= "spam" and not AP:pressReady(a) then return false end
   if origin ~= "spam" and AP.attempt and AP.attempt.ability == a and not AP.attempt.predicted
     and not a:IsAvailable(true) and AP.contactSample == match.sample and AP.contactAt then
     local endAt = AP.attempt.untilAt + ping - Game.uncertainty(false)
@@ -1616,7 +1573,7 @@ function AP:rescueDue(f, now)
   return deadline <= clock() + 0.000001, deadline
 end
 
-function AP:pressReady(a, now)
+function AP:pressReady(a)
   local reason
   if not running or not a or Game.blockAbility() ~= a or not a:IsOwnerAlive() then
     reason = "owner-unavailable"
@@ -1624,8 +1581,6 @@ function AP:pressReady(a, now)
     reason = "miss"
   elseif not self:targetConfirmed(match) then
     reason = "target-unconfirmed"
-  elseif not Game.nativeInputBudget(a, now) then
-    reason = D.nativeInputReason
   end
   D.lastPressGateReason = reason
   return reason == nil
@@ -1651,12 +1606,8 @@ function AP.dispatch(f, a)
       D.status = "aguardando alvo confirmado"
       return
     end
-    -- Do not reserve a flight if native input cannot currently be admitted.
-    if not AP:pressReady(a, now) then
+    if not AP:pressReady(a) then
       D.status = "aguardando entrada nativa: " .. tostring(D.lastPressGateReason)
-      if D.lastPressGateReason == "native-min-gap" then
-        Runtime.schedule(a.LastDeflectCallAt + 0.008)
-      end
       return
     end
     at = now
@@ -1976,7 +1927,6 @@ function AS.exitReason(a, now, observedActive, observedSource)
     return "owner-dead"
   end
   if Game.blockAbility() ~= a then return "transport-unavailable" end
-  if not Game.hasCapacity(a) then return "native-cps-limit" end
   if workspace:GetAttribute("MatchStatus") ~= (Game.enum and Game.enum.InGame or 6) then
     return "match-ended"
   end
@@ -2110,7 +2060,6 @@ function AS:admit(a, now)
     return false
   end
   if not a or not a:IsOwnerAlive() then return reject("transport-unavailable") end
-  if not Game.hasCapacity(a) then return reject("native-cps-limit") end
   if AP:missed(a) then return reject("miss") end
   if not root or not AP:targetConfirmed(match) then return reject("await-current-incoming-flight") end
   AS.read(now)
@@ -2194,20 +2143,15 @@ end
 function Spam.step(dt)
   local state = Spam.state
   if not running or busy or state.motorEpoch ~= spamEpoch or not state.ability then return end
-  local limit = Game.cpsLimit()
-  local rate = min(CONFIG.spamCps, max(1, limit), 125)
-  local now, interval = clock(), 1 / rate
+  local now, interval = clock(), 1 / CONFIG.spamCps
   local halfFrame = min(max(0, dt) * 0.5, interval * 0.5)
   if now + halfFrame < state.nextAt then return end
   state.nextAt = max(state.nextAt + interval, now + interval * 0.5)
-  local ok, result = pcall(Game.deflect, state.ability, "spam")
+  local ok, err = pcall(Game.deflect, state.ability, "spam")
   if not ok then
     S.transportErrors = S.transportErrors + 1
-    Runtime.report(result)
+    Runtime.report(err)
     Spam.stop("runtime-error")
-  elseif result == false and D.nativeInputReason == "native-min-gap" then
-    state.nextAt = state.ability.LastDeflectCallAt + 0.008
-    Runtime.schedule(state.nextAt)
   elseif now - state.sampleAt >= 0.5 then
     D.spamMeasuredCps = (S.spamAttempts - state.sampleAttempts) / (now - state.sampleAt)
     state.sampleAt, state.sampleAttempts = now, S.spamAttempts
