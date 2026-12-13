@@ -28,7 +28,6 @@ local CONFIG = {
   spamCps = 50,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
-  cooldownGrace = 0.15,
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
   muteSwordSounds = true,
@@ -410,7 +409,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.9-NativeAdmission", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.10-ExitGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1153,16 +1152,17 @@ function Game.deflect(a, origin, fierce)
 end
 
 function Game.abilityEvent(id, event, remaining)
-  if id ~= 1 or not Spam.state.ability then return end
-  local state = Spam.state
+  if id ~= 1 or mode ~= "match" then return end
+  local a = Game.blockAbility()
+  if not a then return end
   if event == 5.93848805167512e76 and finite(remaining) then
-    state.cooldownServerUntil = remaining > 0 and clock() + remaining or nil
+    Game.cooldownReceipt = remaining > 0 and { ability = a, untilAt = clock() + remaining } or nil
   elseif event == 6.60750295352893e76 then
-    state.cooldownServerUntil = nil
+    Game.cooldownReceipt = nil
   else
     return
   end
-  Runtime.queue()
+  Game.cooldownChanged()
 end
 
 function Game.parryConfirm()
@@ -1230,7 +1230,10 @@ function Game.readSpamCooldown(a, now)
   else
     state.heldValue, state.heldAt = nil, nil
   end
-  local replicated = not deferred and state.cooldownServerUntil and max(0, state.cooldownServerUntil - now) or 0
+  -- A confirmed server cooldown is distinct from the speculative held
+  -- cooldown created by local parry prediction.
+  local receipt = Game.cooldownReceipt
+  local replicated = receipt and receipt.ability == a and max(0, receipt.untilAt - now) or 0
   local remaining = max(direct, replicated)
   return remaining > 0, replicated > direct and "server-event" or "native", remaining
 end
@@ -1245,16 +1248,20 @@ function Game.observeCooldown(now)
 end
 
 function Game.cooldownChanged()
-  if running and Spam.state.ability then Runtime.queue() end
+  if running and Spam.state.ability then
+    Game.invalidateClash()
+  elseif AS.cooldown and AS.cooldown.ability then
+    local active = Game.readSpamCooldown(AS.cooldown.ability, clock())
+    if not active then AS.cooldown.since = nil end
+  end
 end
 
 function Game.bindDeflectCooldown(a)
   if cooldownHooks[a] or type(a.SetCooldown) ~= "function" then return end
   Runtime.hook(a, "SetCooldown", nil, function(object)
-    if object.Cooldown <= 0 and AS.cooldown and AS.cooldown.ability == object then
-      AS.cooldown.since = nil
+    if Spam.state.ability == object or (AS.cooldown and AS.cooldown.ability == object) then
+      Game.cooldownChanged()
     end
-    if Spam.state.ability == object then Game.cooldownChanged() end
   end)
   if type(a.OnClientTick) == "function" then
     Runtime.hook(a, "OnClientTick", nil, function(object)
@@ -1262,6 +1269,8 @@ function Game.bindDeflectCooldown(a)
         local previous = Spam.state.cooldownActive
         Game.observeCooldown(clock())
         if previous ~= Spam.state.cooldownActive then Game.cooldownChanged() end
+      elseif AS.cooldown and AS.cooldown.ability == object and AS.cooldown.since then
+        if not Game.readSpamCooldown(object, clock()) then AS.cooldown.since = nil end
       end
     end)
   end
@@ -1281,7 +1290,8 @@ function Game.observeParry()
     if confirm(match, clock(), stamp) then S.confirmations = S.confirmations + 1 end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
     AP.attempt, AP.missReceipt = nil, nil
-    Spam.state.cooldownServerUntil = nil
+    Game.cooldownReceipt = nil
+    if AS.cooldown then AS.cooldown.since = nil end
   end
 end
 
@@ -1856,6 +1866,7 @@ end
 function AS:forget()
   self.lastHit, self.entry, self.cooldown = nil, nil, nil
   self.ownAt, self.ownCycle = nil, nil
+  Game.cooldownReceipt = nil
 end
 
 function AS:hit(position, by, now)
@@ -1960,24 +1971,28 @@ AS.activationGates = { AS.closeEntry, AS.reciprocalEntry, AS.predictedEntry }
 function AS.cooldownGate(a, now, context)
   local sample, near = context.sample, context.near
   local state = AS.cooldown
-  local stamp = workspace:GetAttribute("ClashStartedAt")
-  if not state or state.ability ~= a or state.partner ~= Spam.state.partnerId or state.stamp ~= stamp then
-    local started = max(Spam.state.clickAt or now, finite(stamp) and now - max(0, Game.server() - stamp) or -INF)
-    state = { ability = a, partner = Spam.state.partnerId, stamp = stamp, started = started }
+  -- Track continuous cooldown on the ability, not on a clash stamp or
+  -- a spam activation. Neither can restart a cooldown that is still active.
+  if not state or state.ability ~= a then
+    state = { ability = a }
     AS.cooldown = state
   end
-  local active, source = Game.readSpamCooldown(a, now)
+  local active, source, remaining = Game.readSpamCooldown(a, now)
   D.spamCooldownSource = source
+  D.spamCooldownRemainingMs = remaining * 1000
   if not active then
     state.since = nil
+    D.spamCooldownMs = 0
     return nil
   end
   state.since = state.since or now
   D.spamCooldownMs = (now - state.since) * 1000
-  if near or now - state.started < CONFIG.cooldownGrace then return nil end
   local speed = clamp(sample.speed, 150, 250)
   local timeout = clamp(CONFIG.cooldownFast * 250 / speed, CONFIG.cooldownFast, CONFIG.cooldownSlow)
-  if now - state.since >= timeout then return "cooldown-gate" end
+  D.spamCooldownThresholdMs = timeout * 1000
+  -- Proximity protects only while inside fullRadius. Once outside, an
+  -- already elapsed cooldown timeout can stop the motor immediately.
+  if not near and now - state.since >= timeout then return "cooldown-gate" end
 end
 
 function AS.flightExit(_, now, context)
@@ -2059,7 +2074,7 @@ function AS.windowExit(a, now, context)
   end
 end
 
-AS.deactivationGates = { AS.flightExit, AS.clashExit, AS.windowExit, AS.cooldownGate }
+AS.deactivationGates = { AS.flightExit, AS.clashExit, AS.cooldownGate, AS.windowExit }
 AS.exitContext = {}
 
 function AS.exitReason(a, now)
@@ -2173,7 +2188,7 @@ function Spam.reset(clearHistory)
     Game.closeTargetReceipt = nil
   end
   table.clear(Spam.state)
-  AS.cooldown = nil
+  D.spamCooldownRemainingMs, D.spamCooldownThresholdMs = nil, nil
   D.spamNativeClash, D.spamGateNativeClose = nil, nil
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
@@ -2355,13 +2370,16 @@ Runtime.wake = function()
   if not running then
     return
   end
-  if busy then
-    -- Keep cancellation responsive to yielding callbacks.
+  -- Check exit gates on every wake, independently of click cadence and
+  -- before an evaluator can yield. A stop does not skip ordinary AP.
+  if Spam.state.ability then
     local ok, e = xpcall(AS.checkStop, debug.traceback)
     if not ok then
       if Spam.state.ability then Spam.stop("runtime-error") else Runtime.cancel() end
       Runtime.report(e)
     end
+  end
+  if busy then
     pending = true
     return
   end
@@ -2475,8 +2493,8 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
   end
   Game.invalidateClash()
 end))
-Runtime.track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(Runtime.queue))
-Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Runtime.queue))
+Runtime.track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(Game.invalidateClash))
+Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Game.invalidateClash))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
