@@ -1293,11 +1293,21 @@ end
 -- Match presses require the actual target, not the highlight/color or an old
 -- flight. Manifest can change the target and direction in separate updates.
 function guard:targetConfirmed(f)
-  local s = f and f.sample
-  -- The accepted packet and authoritative target are the admission inputs.
-  -- Renderer state can lag the packet and must not latch future flights.
-  return s ~= nil and s.targetId == uid and not s.locked
-    and workspace:GetAttribute("GameBallTarget") == uid
+  local s, rep = f and f.sample, M.rep
+  if workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6)
+    or workspace:GetAttribute("GameBallTarget") ~= uid
+    or not s or s.targetId ~= uid or s.locked
+    or not fresh(s, clock(), server()) then return false end
+  local lastParryAt = workspace:GetAttribute("LastParryAt")
+  if (finite(lastParryAt) and s.serverTime < lastParryAt)
+    or s.serverTime <= (f.departureFloor or -INF) then return false end
+  -- Do not send a defense while the native target state contradicts the packet.
+  -- This is a per-attempt check, not a persistent admission lock.
+  local sync = rep and rep.syncData
+  if sync and (sync.Locked or (finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= uid)) then return false end
+  if rep and finite(rep.latestTargetId) and rep.latestTargetId ~= uid then return false end
+  local ballData = child(workspace, "BallData")
+  return not (ballData and ballData:GetAttribute("Frozen") == true)
 end
 function guard:manifestSettled(f)
   local pending = self.manifestPending
@@ -1581,7 +1591,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
   if not who then
     if spam.retargeted and unavailable == "player-unavailable" then
       D.spamExitUncertain = "retarget-character-unavailable"
-      return nil
+      return "retarget-character-unavailable", "hold"
     end
     return unavailable
   end
@@ -1614,10 +1624,6 @@ local function spamExitReason(a, now, observedActive, observedSource)
   -- A confirmed native clash inside the combined defense radius is stronger
   -- evidence than a temporarily stale flight or an uncertain impact estimate.
   -- All structural/authoritative stops above still take priority.
-  if not spam.retargeted and nativeClash and spam.inFullRadius and (target == uid or target == spam.partnerId) then
-    D.spamGateNativeClose = true
-    return nil
-  end
   D.spamGateNativeClose = false
   -- Missing, outdated or mismatched replication is not evidence of clash exit.
   -- Never pause/stop on an uncertain flight; wait for a current snapshot.
@@ -1636,6 +1642,10 @@ local function spamExitReason(a, now, observedActive, observedSource)
   end
   if uncertain then
     D.spamExitUncertain = uncertain
+    return uncertain, "hold"
+  end
+  if not spam.retargeted and nativeClash and spam.inFullRadius and target == uid then
+    D.spamGateNativeClose = true
     return nil
   end
   if not spam.retargeted and spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
@@ -1689,14 +1699,15 @@ local function spamExitReason(a, now, observedActive, observedSource)
       if earliestReturn > usable + max(0, ping) then
         return "retarget-outside-window"
       end
-      return nil
+      return "await-own-target", "hold"
     end
     if earliestReturn > usable + max(0, ping) then
-      return "return-outside-window", spam.inFullRadius and "hold" or "stop"
+      return "return-outside-window"
     end
     if not spam.inFullRadius and D.spamBallDistanceSq > (fullRadius * 2)^2 then
       return "ball-far"
     end
+    return "await-own-target", "hold"
   end
   return nil
 end
@@ -1723,7 +1734,20 @@ local function spamExitDecision(a, now, observedActive, observedSource)
   local remaining = max(0, CONFIG.spamExitGrace - max(0, now - started))
   D.spamExitGraceRemainingMs = remaining * 1000
   D.spamExitPendingReason = preventive and remaining > 0 and reason or nil
-  if preventive and remaining > 0 then reason, action = nil, nil end
+  -- Grace may preserve the exchange, but never authorize a click while held.
+  if preventive and remaining > 0 and action ~= "hold" then action = "hold" end
+  local uncertainHold = action == "hold" and (reason == "flight-stale"
+    or reason == "flight-before-latest-parry" or reason == "target-unconfirmed"
+    or reason == "flight-target-transition" or reason == "flight-unavailable"
+    or reason == "retarget-character-unavailable")
+  if uncertainHold then
+    spam.uncertainSince = spam.uncertainSince or now
+    if now - spam.uncertainSince > max(CONFIG.spamExitGrace, guard:window() + max(ping * 2, 0.05)) then
+      reason, action = "flight-confirmation-timeout", "stop"
+    end
+  else
+    spam.uncertainSince = nil
+  end
   local decision = reason and (action or "stop") or "run"
   if D.spamGate ~= decision or D.spamGateReason ~= reason then
     local snapshot = { at = now, action = decision, reason = reason,
@@ -1836,12 +1860,33 @@ local function nativeInputBudget(a, now)
   return reason == nil, cap
 end
 
+-- Single last-mile admission gate shared by AP and Auto Spam. No local
+-- reservation, grace period or stale clash state can bypass this check.
+function guard:pressReady(a, now)
+  local reason
+  if not running or ability() ~= a or not a or not a:IsOwnerAlive() then
+    reason = "owner-unavailable"
+  elseif not self:manifestSettled(match) or not self:targetConfirmed(match) then
+    reason = "target-unconfirmed"
+  elseif self:blocked(now) or self.recovery.confirmedMiss then
+    reason = "ability-or-miss"
+  elseif localCooldown(a, now) > 0 or (type(a.IsAvailable) ~= "function" or not a:IsAvailable(true)) then
+    reason = "native-cooldown"
+  elseif spam.ability == a and M.readSpamCooldown(a, now) == true then
+    reason = "native-cooldown"
+  elseif not nativeInputBudget(a, now) then
+    reason = D.nativeInputReason
+  end
+  D.lastPressGateReason = reason
+  return reason == nil
+end
+
 -- Use the original native click function with its original dependencies.
 -- No cloned functions, focus override, forced cooldown or direct SendPress.
 local function sendMatch(a)
   if not a or type(a.Deflect) ~= "function" then error("Deflect transport unavailable", 0) end
   D.focusGateMode, D.focusGateError = "native", nil
-  if not nativeInputBudget(a, clock()) then return false end
+  if not guard:pressReady(a, clock()) then return false end
   local previous = lastClientClick(a)
   a:Deflect()
   local current = lastClientClick(a)
@@ -1930,7 +1975,7 @@ stopSpam = function(reason)
   local windowExit = reason == "retarget-outside-window" or reason == "return-outside-window"
     or reason == "incoming-outside-window" or reason == "pending-window-expiring"
     or reason == "native-clash-ended" or reason == "ball-far" or reason == "clash-window-exhausted"
-    or reason == "manifest-retarget"
+    or reason == "manifest-retarget" or reason == "flight-confirmation-timeout"
   if spam.ability then
     if windowExit then D.spamRearmAt = nil else D.spamRearmAt = clock() + 0.1 end
   end
@@ -1942,7 +1987,7 @@ stopSpam = function(reason)
   spam.stopStamp = max(spam.stopStamp or -INF, observedStamp, windowExit and -INF or server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
-  spam.retargeted = nil
+  spam.retargeted, spam.uncertainSince = nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.lastSpamGate = { at = clock(), reason = reason, impactMs = D.spamGateImpactMs,
@@ -2280,6 +2325,10 @@ do
       if now + halfFrame < nextAt then return end
       -- Preserve phase during normal frame rounding; discard late slots after stalls.
       nextAt = max(nextAt + interval, now + interval * 0.5)
+      if not guard:pressReady(a, now) then
+        D.spamming = false
+        return
+      end
       if D.lastSpamAttemptAt then
         local gapMs = (now - D.lastSpamAttemptAt) * 1000
         D.lastSpamAttemptGapMs = gapMs
@@ -2321,6 +2370,10 @@ local function autoSpam(a, now)
       return reject("await-new-manifest-flight")
     end
     if workspace:GetAttribute("GameBallTarget") ~= uid then return reject("not-target") end
+    if not guard:targetConfirmed(match) then return reject("await-current-incoming-flight") end
+    if localCooldown(a, now) > 0 or type(a.IsAvailable) ~= "function" or not a:IsAvailable(true) then
+      return reject("native-cooldown")
+    end
     local close = M.closeTargetReceipt
     -- A receipt is sampled on the actual target change and cleared on stop,
     -- miss, departure and match reset. Do not compare it to old parry clocks.
@@ -2435,9 +2488,9 @@ local function dispatch(f, a)
       return
     end
     -- Do not reserve a flight if native input cannot currently be admitted.
-    if not nativeInputBudget(a, now) then
-      D.status = "aguardando entrada nativa: " .. tostring(D.nativeInputReason)
-      if D.nativeInputReason == "native-min-gap" then
+    if not guard:pressReady(a, now) then
+      D.status = "aguardando entrada nativa: " .. tostring(D.lastPressGateReason)
+      if D.lastPressGateReason == "native-min-gap" then
         schedule(a.LastDeflectCallAt + 0.008)
       end
       return
