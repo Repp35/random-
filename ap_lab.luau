@@ -47,6 +47,7 @@ local CONFIG = {
   rallyAge = 2,
   apWindowFactor = 0.4,
   apWindowFactorMax = 0.85, -- Match AP only; bounded by native window minus uncertainty.
+  apWindowVariationMax = 0.1, -- At most 100 ms above the 0.4x window baseline.
   apSpeedDivisor = 9.5,
   spamCooldownGrace = 0.15, -- From activation of the current clash spam.
   spamCooldownFast = 0.05, -- Continuous cooldown outside full radius at maximum ball speed.
@@ -1343,22 +1344,25 @@ function guard:apMovement(s, own, velocity)
 end
 
 -- Choose once per incoming flight so reevaluations do not shift its deadline randomly.
-function guard:flightWindowFactor(f)
+function guard:flightWindowFactor(f, w)
   if f.apFactorEpoch ~= f.epoch then
-    local low, high = CONFIG.apWindowFactor, CONFIG.apWindowFactorMax
-    local middle = (low + high) * 0.5
-    local previous = self.lastAPWindowFactor
-    local from, to = low, low + (high - low) * 0.3
+    -- Keep the random quantile stable for the entire flight. Alternate low
+    -- and high bands without letting a changing window exceed the time cap.
+    local previous = self.lastAPWindowQuantile
+    local from, to = 0, 0.3
     if previous == nil then
-      from, to = low, high
-    elseif previous < middle then
-      from, to = high - (high - low) * 0.3, high
+      to = 1
+    elseif previous < 0.5 then
+      from, to = 0.7, 1
     end
-    f.apWindowFactor = from + (to - from) * math.random()
+    f.apWindowQuantile = from + (to - from) * math.random()
     f.apFactorEpoch = f.epoch
-    self.lastAPWindowFactor = f.apWindowFactor
+    self.lastAPWindowQuantile = f.apWindowQuantile
   end
-  return f.apWindowFactor
+  local base = CONFIG.apWindowFactor
+  local variation = min(CONFIG.apWindowVariationMax, max(0, w * (CONFIG.apWindowFactorMax - base)))
+  local factor = w > 0 and base + variation * f.apWindowQuantile / w or base
+  return factor
 end
 -- Observe the native pending prediction created by a real admitted Deflect.
 -- A failed local prediction is not a server-confirmed hit (BallMiss).
@@ -2656,7 +2660,7 @@ local function evaluate()
   else
     local round = f.rallyAt and now - f.rallyAt <= CONFIG.rallyAge and f.rally
     local speedLead
-    local factor = guard:flightWindowFactor(f)
+    local factor = guard:flightWindowFactor(f, w)
     early, speedLead = guard:matchEarly(s.speed, radius, w, early, factor)
     D.apWindowFactor, D.apWindowFactorEpoch = factor, f.epoch
     D.speedLeadMs = speedLead * 1000
