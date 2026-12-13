@@ -948,33 +948,6 @@ function guard:blocked(now)
   return reason ~= nil, nextAt
 end
 
--- Match decision state has one lifetime: the current flight. Keep packet
--- ordering watermarks and diagnostics, never a previous flight's decisions.
-function guard:invalidateFlight(reason, discardSample)
-  local f = match
-  if discardSample and f.sample then
-    f.floor = max(f.floor or -INF, f.sample.serverTime)
-    f.sample = nil
-  end
-  f.epoch, f.spent, f.shot = f.epoch + 1, false, nil
-  f.cache, f.departed, f.rally, f.rallyAt = nil, nil, nil, nil
-  f.apFactorEpoch, f.apWindowQuantile, f.startedAt = nil, nil, clock()
-  table.clear(f.shots)
-  self.nativePending = nil
-  if self.missReceipt and self.missReceipt.source == "native-window-expired" then
-    self.missReceipt = nil
-  end
-  -- Confirmed native cooldowns are independent of the ball's trajectory.
-  -- Only discard the inferred timeout/deadline for the previous attempt.
-  local recovery = self.recovery
-  recovery.started, recovery.deadline, recovery.timedOut = nil, nil, nil
-  if not recovery.confirmedMiss then recovery.miss = nil end
-  lastEval, lastSample, lastEpoch = -INF, nil, nil
-  D.lastFlightInvalidation, D.currentFlightEpoch = reason, f.epoch
-  S.flightResets = (S.flightResets or 0) + 1
-  cancel()
-end
-
 -- snapshots
 local function acceptMatch(s, source)
   if type(s) ~= "table" then
@@ -1010,25 +983,9 @@ local function acceptMatch(s, source)
   end
   D.packetAgeMs, D.matchStateSource = (stamp - s.serverTime) * 1000, source
   S.packets, accepted[source] = S.packets + 1, (accepted[source] or 0) + 1
-  local current = match.sample
-  if old and old.targetId ~= current.targetId then
-    guard:invalidateFlight("snapshot-target-replaced", false)
-    S.newFlights = S.newFlights + 1
-  elseif returnFlight(match, old, current, uid) then
-    guard:invalidateFlight("snapshot-return", false)
-    S.newFlights = S.newFlights + 1
+  if returnFlight(match, old, match.sample, uid) then
+    S.newFlights, lastEval = S.newFlights + 1, -INF
     log("match-return", "snapshot flight reset")
-  else
-    -- Cached simulation input from the replaced sample is not decision state.
-    local cache = match.cache
-    if cache then
-      cache.sample, cache.historySample = nil, nil
-    end
-    lastSample = nil
-  end
-  -- A newer accepted sample supersedes the departure watermark.
-  if match.departureFloor and current.serverTime > match.departureFloor then
-    match.departureFloor = nil
   end
   return true
 end
@@ -1141,6 +1098,7 @@ local function matchMiss(nonfatal, lastDeflector)
     D.missLockout = true
     M.closeTargetReceipt = nil
     if spam.ability then stopSpam("confirmed-miss") end
+    spam.stopStamp = max(spam.stopStamp or -INF, server())
     lastEval = -INF
     queueWake()
   end
@@ -1202,16 +1160,14 @@ end
 local function observeMatch()
   local target, now, s = workspace:GetAttribute("GameBallTarget"), clock(), match.sample
   if target ~= lastTarget then
-    local previous = lastTarget
-    lastTarget = target
-    -- If the packet for the new target already arrived, retain it. Otherwise
-    -- discard the obsolete packet, retaining only its ordering watermark.
-    if s and finite(target) and s.targetId ~= target and s.targetId == previous then
-      guard:invalidateFlight("attribute-target-replaced", true)
-    else
-      guard:invalidateFlight("attribute-target-replaced", false)
+    lastTarget, lastEval = target, -INF
+    if target ~= uid then
+      guard.nativePending = nil
+      if guard.missReceipt and guard.missReceipt.source == "native-window-expired" then
+        guard.missReceipt = nil
+      end
     end
-    s = match.sample
+    cancel()
   end
   local red, visible
   if ball and ball.Parent and ball.Transparency < 1 then
@@ -1221,9 +1177,10 @@ local function observeMatch()
   D.matchColor = visible == nil and "unavailable" or visible and "red" or "non-red"
   if finite(target) then
     red, D.matchTargetSource = target == uid, "GameBallTarget"
-  else
-    -- The old rendered color is diagnostic only; an absent target is unknown.
-    red, D.matchTargetSource = false, "target-unavailable"
+  elseif visible ~= nil then
+    red, D.matchTargetSource = visible, "GameBall.Color"
+  elseif s and now - s.receivedAt <= ageLimit("match") then
+    red, D.matchTargetSource = s.targetId == uid, "snapshot"
   end
   if red == false and match.red == true then
     local stamp = workspace:GetAttribute("LastParryAt")
@@ -1235,7 +1192,6 @@ local function observeMatch()
   if color(match, red, now) then
     S.newFlights, lastEval = S.newFlights + 1, -INF
   end
-  D.currentFlightEpoch = match.epoch
   return red
 end
 local function ballChanged()
@@ -1248,10 +1204,8 @@ local function readMatch()
   local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
   b = b and b:IsA("BasePart") and b or nil
   if b ~= ball then
-    if ball then
-      guard:invalidateFlight("ball-instance-replaced", true)
-      M.closeTargetReceipt = nil
-      if spam.ability then stopSpam("ball-replaced") end
+    if ball and not finite(workspace:GetAttribute("GameBallTarget")) then
+      match, lastHistory = feed(), nil
     end
     ball = b
     bind("ballColor", b, b and b:GetPropertyChangedSignal("Color"), ballChanged)
@@ -1339,7 +1293,7 @@ end
 -- Match presses require the actual target, not the highlight/color or an old
 -- flight. Manifest can change the target and direction in separate updates.
 function guard:targetConfirmed(f)
-  local s = f and f.sample
+  local s, rep = f and f.sample, M.rep
   if workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6)
     or workspace:GetAttribute("GameBallTarget") ~= uid
     or not s or s.targetId ~= uid or s.locked
@@ -1347,8 +1301,11 @@ function guard:targetConfirmed(f)
   local lastParryAt = workspace:GetAttribute("LastParryAt")
   if (finite(lastParryAt) and s.serverTime < lastParryAt)
     or s.serverTime <= (f.departureFloor or -INF) then return false end
-  -- The latest accepted packet and authoritative attribute decide. Render
-  -- interpolation is not an independent source of current target authority.
+  -- Do not send a defense while the native target state contradicts the packet.
+  -- This is a per-attempt check, not a persistent admission lock.
+  local sync = rep and rep.syncData
+  if sync and (sync.Locked or (finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= uid)) then return false end
+  if rep and finite(rep.latestTargetId) and rep.latestTargetId ~= uid then return false end
   local ballData = child(workspace, "BallData")
   return not (ballData and ballData:GetAttribute("Frozen") == true)
 end
@@ -1562,9 +1519,6 @@ function M.readSpamCooldown(a, now)
     spam.heldObservedValue, spam.heldObservedAt = nil, nil
   end
   local replicated = spam.cooldownServerUntil and max(0, spam.cooldownServerUntil - now) or nil
-  if (direct == 0 and (held or 0) <= 0) or (replicated and replicated <= 0) then
-    spam.cooldownServerUntil, replicated = nil, nil
-  end
   D.spamCooldownNativeRemainingMs = direct and direct * 1000
   D.spamCooldownHeldRemainingMs = held and held * 1000
   D.spamCooldownServerRemainingMs = replicated and replicated * 1000
@@ -1997,7 +1951,7 @@ local function resetSpam()
   cancel()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
-  -- Restart only the motor/session, not the continuously observed parry history.
+  clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamRearmAt = nil
@@ -2016,13 +1970,24 @@ stopSpam = function(reason)
   M.closeTargetReceipt = nil
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
+  -- A normal window exit is not a miss. Use the observed parry watermark,
+  -- not local receipt time, so newly replicated returns can rearm immediately.
+  local windowExit = reason == "retarget-outside-window" or reason == "return-outside-window"
+    or reason == "incoming-outside-window" or reason == "pending-window-expiring"
+    or reason == "native-clash-ended" or reason == "ball-far" or reason == "clash-window-exhausted"
+    or reason == "manifest-retarget" or reason == "flight-confirmation-timeout"
+  if spam.ability then
+    if windowExit then D.spamRearmAt = nil else D.spamRearmAt = clock() + 0.1 end
+  end
   local at = spam.cooldownAt
   readClash(clock())
+  local observedStamp = finite(clash.stamp) and clash.stamp or -INF
+  clash:forget()
   bind("spamCooldown", nil)
-  -- Retire the motor state; the current trajectory and parry history remain
-  -- available independently of whether Auto Spam is running.
-  table.clear(spam)
-  D.spamRearmAt = nil
+  spam.stopStamp = max(spam.stopStamp or -INF, observedStamp, windowExit and -INF or server())
+  spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
+  spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
+  spam.retargeted, spam.uncertainSince = nil, nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.lastSpamGate = { at = clock(), reason = reason, impactMs = D.spamGateImpactMs,
@@ -2050,7 +2015,7 @@ local function playerDied(who)
   if who.UserId ~= spam.partnerId then return end
   readClash(clock())
   stopSpam("player-death")
-  D.spamDeathUserId = who and who.UserId or nil
+  spam.stopStamp, D.spamDeathUserId = max(spam.stopStamp or -INF, server()), who and who.UserId or nil
 end
 
 -- ability events
@@ -2135,14 +2100,15 @@ end
 -- only the old exchange and wait for a newer synchronized target/trajectory.
 function guard:onManifest()
   if not running or workspace:GetAttribute("MatchStatus") ~= (M.enum and M.enum.InGame or 6) then return end
-  self.manifestPending = { flightStamp = match.sample and match.sample.serverTime or match.floor or -INF }
-  self:invalidateFlight("manifest-replaced-flight", true)
+  self.manifestPending = { flightStamp = match.sample and match.sample.serverTime or -INF }
+  self.nativePending = nil
+  if self.missReceipt and self.missReceipt.source == "native-window-expired" then
+    self.missReceipt = nil
+  end
   M.closeTargetReceipt = nil
   D.manifestWaiting, D.lastManifestAt = true, clock()
   if spam.ability then stopSpam("manifest-retarget") end
-  -- Manifest invalidates the old flight and derived exchange candidate,
-  -- not the factual history of previously observed parries.
-  clash.entry = nil
+  clash:forget()
   lastEval = -INF
   cancel()
   queueWake()
@@ -2395,11 +2361,19 @@ local function autoSpam(a, now)
     if spam.ability then resetSpam() end
     return reject("transport-unavailable")
   end
+  readClash(now)
   if spam.ability ~= a then
+    -- Manifest retains its synchronization barrier. Ordinary clash admission
+    -- already validates the actual target in both entry paths.
+    if not guard:manifestSettled(match) then
+      D.spamGateReason = "await-new-manifest-flight"
+      return reject("await-new-manifest-flight")
+    end
     if workspace:GetAttribute("GameBallTarget") ~= uid then return reject("not-target") end
-    if not root or not ball or not ball.Parent then return reject("position-unavailable") end
-
-    readClash(now)
+    if not guard:targetConfirmed(match) then return reject("await-current-incoming-flight") end
+    if localCooldown(a, now) > 0 or type(a.IsAvailable) ~= "function" or not a:IsAvailable(true) then
+      return reject("native-cooldown")
+    end
     local close = M.closeTargetReceipt
     -- A receipt is sampled on the actual target change and cleared on stop,
     -- miss, departure and match reset. Do not compare it to old parry clocks.
@@ -2418,26 +2392,48 @@ local function autoSpam(a, now)
     end
     if not partner then
       close = nil
-      -- Evaluate the original gates independently. In particular, localClash
-      -- accepts lastHit and pressureEntry has its own server-grace path.
-      -- Neither may be vetoed by a separate reciprocal-history requirement.
-      demand, partner, reason = pressureEntry(a, now)
-      if not demand or not finite(partner) or partner == uid or partner == 0 then
-        if not localClash(now) then
-          return reject("contact-or-cadence-not-ready")
-        end
-        demand, partner, reason = false, clash.opponentId, nil
+      if now < (D.spamRearmAt or 0) then return reject("rearm-delay") end
+      if spam.blocked and not (finite(clash.stamp) and clash.stamp > (spam.stopStamp or INF)) then
+        return reject("await-new-parry")
       end
+      -- The original admission path requires a confirmed reciprocal exchange.
+      -- A predicted return, grace snapshot or isolated opponent hit is not
+      -- sufficient evidence that we have already received/parried the ball.
+      local s, entry = match.sample, clash.entry
+      local stamp = server()
+      local incoming = workspace:GetAttribute("GameBallTarget") == uid
+        and match.red == true and s and s.targetId == uid
+        and fresh(s, now, stamp)
+        and finite(clash.stamp) and s.serverTime >= clash.stamp
+        and s.serverTime > (match.departureFloor or -INF)
+      if not incoming then return reject("await-current-incoming-flight") end
+      if not entry or not clash.ownAt then return reject("await-reciprocal-receipt") end
+      if now - entry.at > entry.lifetime or now - clash.ownAt > CONFIG.clashTargetAge then
+        return reject("reciprocal-receipt-expired")
+      end
+      if clash.by ~= entry.partner or clash.target ~= uid then
+        return reject("reciprocal-target-mismatch")
+      end
+      demand, partner, reason = pressureEntry(a, now)
+      local standard = not demand and localClash(now)
+      if not standard and not demand then
+        return reject("contact-or-cadence-not-ready")
+      end
+      if standard then
+        partner = clash.opponentId
+      end
+      if partner ~= entry.partner then return reject("partner-mismatch") end
       D.spamGateReason = nil
+      local _, other = liveOpponent(partner)
+      if not root or not other then
+        return reject("partner-unavailable")
+      end
+      -- Shared admission cap for every gate, including server-grace fallback.
+      local delta = root.Position - other.Position
+      if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
+        return reject("activation-distance")
+      end
     end
-    -- Use the very same effective combined radius as the existing gates,
-    -- for the participant they actually selected (not an earlier opponent).
-    local who = opponent(partner)
-    local fullRadius = range() + range(who) + H.kill
-    local ballDelta = ball.Position - root.Position
-    D.spamActivationRadius, D.spamActivationDistance = fullRadius, ballDelta.Magnitude
-    if ballDelta:Dot(ballDelta) > fullRadius * fullRadius then return reject("ball-outside-full-radius") end
-
     M.closeTargetReceipt = nil
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
@@ -2572,9 +2568,10 @@ local function evaluate()
     end
     red = readMatch()
     f, a = match, ability()
-    -- The AP synchronization barrier must not suppress the independent
-    -- Auto Spam entry check.
-    local manifestReady = guard:manifestSettled(f)
+    if not guard:manifestSettled(f) then
+      pause("manifest: aguardando nova trajetoria")
+      return
+    end
     if a ~= lastAbility then
       lastAbility, lastManual, lastManualClick = a, a and a.LastDeflectCallAt, lastClientClick(a)
     end
@@ -2589,21 +2586,16 @@ local function evaluate()
         end
         record(budgets.match, t, not fromSpam)
         budgets.match.cadenceAt = t + 1 / CONFIG.clickCps
-        if red and not f.spent and f.sample and f.sample.targetId == uid
-          and t >= (f.startedAt or -INF) then
+        if red and not f.spent and f.sample and f.sample.targetId == uid then
           guard:reserve(t, server() - max(0, now - t))
         end
       end
     end
-    local recoveryAt, recoveryBlocked, recoveryRescueAt
+    local recoveryAt
     if a then
       guard:observeNativeMiss(a, now)
       local blocked, at, missed, rearmed = recover(f, guard.recovery, a, now, guard:window(), guard:padding())
       recoveryAt, D.missLockout = at, blocked
-      if not blocked and localCooldown(a, now) <= 0
-        and not (finite(a.PendingPredictUntil) and a.PendingPredictUntil > now) then
-        guard.missReceipt = nil
-      end
       if missed then
         log("recovery-timeout", "janela local encerrada; sem confirmacao de miss do servidor")
       end
@@ -2649,30 +2641,24 @@ local function evaluate()
           end
         end
       end
-      recoveryBlocked, recoveryRescueAt = blocked, rescueAt
+      if blocked and (not spam.ability or guard.recovery.confirmedMiss) then
+        if spam.ability then stopSpam("confirmed-miss") end
+        D.spamming, active = false, f
+        pause(guard.missReceipt and guard.missReceipt.attempted and "deflexo feroz solicitado"
+          or guard.missReceipt and "miss confirmado; aguardando timing de deflexo"
+          or "aguardando recuperacao da defesa", rescueAt and min(at or INF, rescueAt) or at)
+        return
+      end
       if rescueAt then schedule(rescueAt) end
     end
     local protected, untilAt = guard:blocked(now)
     active = f
-    if autoSpam(a, now) then return end
-    -- Recovery controls AP after the independent Auto Spam gate evaluation.
-    if recoveryBlocked and (not spam.ability or guard.recovery.confirmedMiss) then
-      if spam.ability then stopSpam("confirmed-miss") end
-      D.spamming, active = false, f
-      pause(guard.missReceipt and guard.missReceipt.attempted and "deflexo feroz solicitado"
-        or guard.missReceipt and "miss confirmado; aguardando timing de deflexo"
-        or "aguardando recuperacao da defesa", recoveryRescueAt and min(recoveryAt or INF, recoveryRescueAt) or recoveryAt)
-      return
-    end
-    if not manifestReady then
-      pause("manifest: aguardando nova trajetoria")
-      return
-    end
     if protected and not spam.ability then
       D.spamming = false
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
+    if autoSpam(a, now) then return end
     if f.spent then
       pause("aguardando resultado da defesa", recoveryAt)
       return
@@ -2833,10 +2819,7 @@ local function observeParry()
     if confirm(match, clock(), stamp) then
       S.confirmations = S.confirmations + 1
     end
-    -- A parry timestamp only invalidates an older sample, never a newer one.
-    if not match.sample or match.sample.serverTime <= stamp then
-      match.departureFloor = max(match.departureFloor or -INF, stamp)
-    end
+    match.departureFloor = max(match.departureFloor or -INF, stamp)
     table.clear(guard.recovery)
     if not guard.missReceipt or not finite(guard.missReceipt.parryStamp) or stamp > guard.missReceipt.parryStamp then
       guard.missReceipt = nil
@@ -2894,8 +2877,6 @@ local function resetMatch()
   M.closeTargetReceipt = nil
   M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   resetSpam()
-  -- A new match is a genuine history boundary.
-  clash:forget()
   table.clear(guard.recovery)
   guard.missReceipt, guard.nativePending, guard.manifestPending = nil, nil, nil
   D.manifestWaiting = false
@@ -2906,8 +2887,6 @@ local function resetMatch()
   clash.dirty, clash.stamp, clash.parryClock, clash.opponentId, clash.opponent = true, nil, -INF, nil, nil
   clash.entryFloor, clash.by, clash.target, clash.ballTarget = nil, nil, nil, nil
   D.spamAdmissionReason = nil
-  M.opponentInfo = nil
-  lastParry, lastSample, lastEpoch = nil, nil, nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
   budgets.match.cadenceAt, lastEval = nil, -INF
   cancel()
@@ -3043,6 +3022,7 @@ track(Players.PlayerAdded:Connect(watchDeaths))
 track(Players.PlayerRemoving:Connect(function(who)
   if spam.ability and spam.partnerId == who.UserId then
     stopSpam("player-left")
+    spam.stopStamp = max(spam.stopStamp or -INF, server())
     queueWake()
   end
   if clash.opponent == who then
