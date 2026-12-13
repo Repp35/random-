@@ -1292,22 +1292,22 @@ end
 -- Match presses require the actual target, not the highlight/color or an old
 -- flight. Manifest can change the target and direction in separate updates.
 function guard:targetConfirmed(f)
-  local s, rep = f and f.sample, M.rep
-  local sync = rep and rep.syncData
+  local s = f and f.sample
+  -- The accepted packet and authoritative target are the admission inputs.
+  -- Renderer state can lag the packet and must not latch future flights.
   return s ~= nil and s.targetId == uid and not s.locked
     and workspace:GetAttribute("GameBallTarget") == uid
-    and sync ~= nil and sync.TargetPlayerID == uid and not sync.Locked
-    and rep.latestTargetId == uid
 end
 function guard:manifestSettled(f)
   local pending = self.manifestPending
   if not pending then return true end
-  local s, rep = f and f.sample, M.rep
-  local sync = rep and rep.syncData
+  local s = f and f.sample
   local target = workspace:GetAttribute("GameBallTarget")
-  if not s or s.serverTime <= pending.flightStamp or not sync
-    or not finite(target) or s.targetId ~= target
-    or sync.TargetPlayerID ~= target or rep.latestTargetId ~= target then
+  -- Only invalidate the pre-Manifest sample. A newer accepted flight with
+  -- a matching authoritative target resolves the barrier even if rendering
+  -- is delayed, including a later return after the ball went far away.
+  if not s or s.serverTime <= pending.flightStamp or not finite(target)
+    or s.targetId ~= target or not fresh(s, clock(), server()) then
     return false
   end
   self.manifestPending = nil
@@ -1904,6 +1904,7 @@ local function resetSpam()
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
+  D.spamRearmAt = nil
   D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
   D.spamNativeClash, D.spamGateNativeClose = nil, nil
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
@@ -1924,6 +1925,7 @@ stopSpam = function(reason)
   local windowExit = reason == "retarget-outside-window" or reason == "return-outside-window"
     or reason == "incoming-outside-window" or reason == "pending-window-expiring"
     or reason == "native-clash-ended" or reason == "ball-far" or reason == "clash-window-exhausted"
+    or reason == "manifest-retarget"
   if spam.ability then
     if windowExit then D.spamRearmAt = nil else D.spamRearmAt = clock() + 0.1 end
   end
@@ -2305,7 +2307,10 @@ local function autoSpam(a, now)
   if spam.ability ~= a then
     -- Manifest retains its synchronization barrier. Ordinary clash admission
     -- already validates the actual target in both entry paths.
-    if not guard:manifestSettled(match) then return false end
+    if not guard:manifestSettled(match) then
+      D.spamGateReason = "await-new-manifest-flight"
+      return false
+    end
     if workspace:GetAttribute("GameBallTarget") ~= uid then return false end
     local close = M.closeTargetReceipt
     if close and (now - close.at >= CONFIG.spamExitGrace or close.ball ~= ball
@@ -2862,7 +2867,7 @@ track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
   M.closeTargetPrevious = target
   if target ~= previous then
     M.closeTargetReceipt = nil
-    if running and not spam.ability and not guard.manifestPending and target == uid and finite(previous)
+    if running and not spam.ability and target == uid and finite(previous)
       and previous ~= uid and previous ~= 0
       and workspace:GetAttribute("MatchStatus") == (M.enum and M.enum.InGame or 6) then
       local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
