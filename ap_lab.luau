@@ -48,6 +48,8 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashRecent = 0.7,
   clashTargetAge = 1.75,
+  clashActivationMaxDistance = 40,
+  clashActivationRadiusFactor = 1.1,
 }
 
 -- helpers
@@ -410,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.45-NativeDeflect50", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.46-RestoreActivationRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2010,9 +2012,9 @@ function AS.closeEntry(_, now, target)
   end
 end
 
-function AS.activationReach(who)
-  local fullRadius = Game.rawRange() + Game.rawRange(who) + H.kill
-  return fullRadius * 1.3, fullRadius
+function AS.activationReach(ownRange, otherRange)
+  local fullRadius = ownRange + otherRange + H.kill
+  return min(CONFIG.clashActivationMaxDistance, fullRadius * CONFIG.clashActivationRadiusFactor), fullRadius
 end
 
 function AS.reciprocalEntry(a, now, target)
@@ -2025,7 +2027,7 @@ function AS.reciprocalEntry(a, now, target)
   local who, other = Game.liveOpponent(entry.partner)
   if not who then return end
   local ownRange = Game.range()
-  local reach = AS.activationReach(who)
+  local reach = AS.activationReach(ownRange, Game.range(who))
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
   local lead = AS.windowLead(a, now)
@@ -2246,7 +2248,7 @@ function AS:admit(a, now)
       if who and other then
         -- The 5-stud receipt measures ball distance, not player separation.
         -- All proposals must also satisfy a current player-to-player range.
-        local reach, fullRadius = AS.activationReach(who)
+        local reach, fullRadius = AS.activationReach(Game.range(), Game.range(who))
         D.spamEntryFullRadius = fullRadius
         local delta = root.Position - other.Position
         local distanceSq = delta:Dot(delta)
