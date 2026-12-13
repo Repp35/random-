@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.16-NoRallyPressure", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.17-ActivationRange", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1933,7 +1933,7 @@ function AS.reciprocalEntry(a, now, target)
   local who, other = Game.liveOpponent(entry.partner)
   if not who then return end
   local ownRange = Game.range()
-  local reach = min(CONFIG.clashActivationMaxDistance, ownRange + Game.range(who) + H.kill) * CONFIG.clashActivationRadiusFactor
+  local reach = min(CONFIG.clashActivationMaxDistance, (ownRange + Game.range(who) + H.kill) * CONFIG.clashActivationRadiusFactor)
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
   local lead = AS.windowLead(a, now)
@@ -2171,15 +2171,31 @@ function AS:admit(a, now)
   end
   if (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then return reject("flight-unavailable") end
   AS.read(now)
+  local outside = false
+  D.spamEntryDistance, D.spamEntryPlayerReach, D.spamEntryGate = nil, nil, nil
   for _, gate in ipairs(self.activationGates) do
     local entry = gate(a, now, target)
-    if entry and finite(entry.partner) and entry.partner ~= uid and entry.partner ~= 0
-      and Game.liveOpponent(entry.partner) then
-      D.spamEntryReach, D.spamEntryImpactMs = entry.reach, entry.impact and entry.impact * 1000 or nil
-      return entry
+    if entry and finite(entry.partner) and entry.partner ~= uid and entry.partner ~= 0 then
+      local who, other = Game.liveOpponent(entry.partner)
+      if who and other then
+        -- The 5-stud receipt measures ball distance, not player separation.
+        -- All proposals must also satisfy a current player-to-player range.
+        local fullRadius = Game.range() + Game.range(who) + H.kill
+        local reach = gate == AS.reciprocalEntry
+          and min(CONFIG.clashActivationMaxDistance, fullRadius * CONFIG.clashActivationRadiusFactor)
+          or fullRadius
+        local delta = root.Position - other.Position
+        local distanceSq = delta:Dot(delta)
+        D.spamEntryDistance, D.spamEntryPlayerReach, D.spamEntryGate = sqrt(distanceSq), reach, entry.reason
+        if distanceSq <= reach * reach then
+          D.spamEntryReach, D.spamEntryImpactMs = entry.reach, entry.impact and entry.impact * 1000 or nil
+          return entry
+        end
+        outside = true
+      end
     end
   end
-  return reject("activation-not-ready")
+  return reject(outside and "activation-outside-radius" or "activation-not-ready")
 end
 
 function AS:decide(a, now)
