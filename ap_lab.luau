@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.44-UncappedActivationRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.45-NativeDeflect50", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2331,7 +2331,7 @@ function Spam.scheduleMotor(epoch, at)
     local ok, err = pcall(function()
       if AS.checkStop(clock()) then return end
       if not running or state.motorEpoch ~= epoch or not state.ability then return end
-      state.ability:SendPress(1)
+      state.ability:Deflect()
     end)
     if not ok then
       Runtime.report(err)
