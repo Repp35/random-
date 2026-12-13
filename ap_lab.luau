@@ -2013,7 +2013,7 @@ local function resetSpam()
   cancel()
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
-  clash:forget()
+  -- Restart only the motor/session, not the continuously observed parry history.
   bind("spamCooldown", nil)
   table.clear(spam)
   D.spamRearmAt = nil
@@ -2034,9 +2034,9 @@ stopSpam = function(reason)
   if stopSpamMotor then stopSpamMotor() end
   local at = spam.cooldownAt
   readClash(clock())
-  clash:forget()
   bind("spamCooldown", nil)
-  -- No field of a retired exchange survives into the next activation.
+  -- Retire the motor state; the current trajectory and parry history remain
+  -- available independently of whether Auto Spam is running.
   table.clear(spam)
   D.spamRearmAt = nil
   S.spamStops = S.spamStops + 1
@@ -2156,7 +2156,9 @@ function guard:onManifest()
   M.closeTargetReceipt = nil
   D.manifestWaiting, D.lastManifestAt = true, clock()
   if spam.ability then stopSpam("manifest-retarget") end
-  clash:forget()
+  -- Manifest invalidates the old flight and derived exchange candidate,
+  -- not the factual history of previously observed parries.
+  clash.entry = nil
   lastEval = -INF
   cancel()
   queueWake()
@@ -2865,6 +2867,8 @@ local function resetMatch()
   M.closeTargetReceipt = nil
   M.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   resetSpam()
+  -- A new match is a genuine history boundary.
+  clash:forget()
   table.clear(guard.recovery)
   guard.missReceipt, guard.nativePending, guard.manifestPending = nil, nil, nil
   D.manifestWaiting = false
