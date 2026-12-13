@@ -26,7 +26,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   clickCps = 125,
-  spamCps = 80,
+  spamCps = 50,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
   cooldownGrace = 0.15,
@@ -2389,7 +2389,7 @@ function Spam.step(dt)
   local state = Spam.state
   if not running or busy or state.motorEpoch ~= spamEpoch or not state.ability then return end
   local limit = Game.cpsLimit()
-  local rate = min(CONFIG.spamCps, max(1, limit - 1), 125)
+  local rate = min(CONFIG.spamCps, max(1, limit), 125)
   local now, interval = clock(), 1 / rate
   local halfFrame = min(max(0, dt) * 0.5, interval * 0.5)
   if now + halfFrame < state.nextAt then return end
