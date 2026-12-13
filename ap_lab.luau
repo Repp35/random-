@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.20-NativeSpam50", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.21-LiveUpdate", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2409,10 +2409,6 @@ end
 function Runtime.applyUpdate()
   local update = Runtime.pendingUpdate
   if not running or not update or Runtime.applying then return end
-  if workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
-    D.updateStatus = "deferred-match"
-    return
-  end
   Runtime.applying, Runtime.pendingUpdate, D.updateStatus = true, nil, "applying"
   local ok, result = pcall(update.chunk, LOADER_MARKER, update.date, update.revision, update.source)
   if ok and env.AutoParryLabStop ~= Runtime.stop and type(env.AutoParryLabStop) == "function" then
