@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 80,
+  spamCps = 130,
   apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.24-NativeSpam80", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.25-RemoteSpam130", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2302,7 +2302,7 @@ end
 function Spam.startMotor(a)
   local now = clock()
   D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
-  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native Deflect", 0, 0
+  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native SendPress transport", 0, 0
   D.spamLastCallGapMs, D.spamMaxCallGapMs = nil, 0
   D.spamLastNativeGapMs, D.spamMaxNativeGapMs = nil, 0
   D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / CONFIG.spamCps, 0, 0
@@ -2328,39 +2328,32 @@ function Spam.step(validate)
 
   local ability = state.ability
   now = clock()
-  -- Do not invoke the native overflow branch, which cancels the defense.
-  -- Read native admission state only; never edit its queue or send remotes.
-  local reason = Game.nativePressGate(ability, now)
-  D.spamNativeWaitReason = reason
-  if reason then
-    D.spamNativeWaits = D.spamNativeWaits + 1
-  else
-    local previous = Game.lastClientClick(ability)
-    local late = max(0, now - state.nextAt)
-    local skipped = floor(late / interval)
-    state.nextAt = state.nextAt + (skipped + 1) * interval
-    D.spamSkippedSlots = D.spamSkippedSlots + skipped
-    D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
-    D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
-    D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
-    if state.lastAt and now - state.lastAt > interval + 0.0005 then
-      D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
-    end
-    state.lastAt = now
-    S.spamAttempts = S.spamAttempts + 1
-    local ok, err = pcall(ability.Deflect, ability)
-    if state.motorEpoch ~= epoch then return end
-    if not ok then
-      state.inStep = nil
-      S.transportErrors = S.transportErrors + 1
-      Runtime.report(err)
-      Spam.stop("runtime-error")
-      return
-    end
-    local current = Game.lastClientClick(ability)
-    if current == nil or current == previous then
-      D.spamRejectedAttempts = D.spamRejectedAttempts + 1
-    end
+  -- Use the game's network sender so its packet format and sequence remain native.
+  if type(ability.SendPress) ~= "function" then
+    state.inStep = nil
+    Spam.stop("transport-unavailable")
+    return
+  end
+  local late = max(0, now - state.nextAt)
+  local skipped = floor(late / interval)
+  state.nextAt = state.nextAt + (skipped + 1) * interval
+  D.spamSkippedSlots = D.spamSkippedSlots + skipped
+  D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
+  D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
+  D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
+  if state.lastAt and now - state.lastAt > interval + 0.0005 then
+    D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
+  end
+  state.lastAt = now
+  S.spamAttempts = S.spamAttempts + 1
+  local ok, err = pcall(ability.SendPress, ability, 1)
+  if state.motorEpoch ~= epoch then return end
+  if not ok then
+    state.inStep = nil
+    S.transportErrors = S.transportErrors + 1
+    Runtime.report(err)
+    Spam.stop("runtime-error")
+    return
   end
   state.inStep = nil
   D.spamFakePresses = S.nativeFakePresses - state.fakeBaseline
