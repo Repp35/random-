@@ -1919,11 +1919,20 @@ stopSpam = function(reason)
   M.closeTargetReceipt = nil
   spamEpoch = spamEpoch + 1
   if stopSpamMotor then stopSpamMotor() end
-  if spam.ability then D.spamRearmAt = clock() + 0.1 end
+  -- A normal window exit is not a miss. Use the observed parry watermark,
+  -- not local receipt time, so newly replicated returns can rearm immediately.
+  local windowExit = reason == "retarget-outside-window" or reason == "return-outside-window"
+    or reason == "incoming-outside-window" or reason == "pending-window-expiring"
+    or reason == "native-clash-ended" or reason == "ball-far" or reason == "clash-window-exhausted"
+  if spam.ability then
+    if windowExit then D.spamRearmAt = nil else D.spamRearmAt = clock() + 0.1 end
+  end
   local at = spam.cooldownAt
+  readClash(clock())
+  local observedStamp = finite(clash.stamp) and clash.stamp or -INF
   clash:forget()
   bind("spamCooldown", nil)
-  spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
+  spam.stopStamp = max(spam.stopStamp or -INF, observedStamp, windowExit and -INF or server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
   spam.retargeted = nil
@@ -2294,7 +2303,10 @@ local function autoSpam(a, now)
   end
   readClash(now)
   if spam.ability ~= a then
-    if not guard:manifestSettled(match) or not guard:targetConfirmed(match) then return false end
+    -- Manifest retains its synchronization barrier. Ordinary clash admission
+    -- already validates the actual target in both entry paths.
+    if not guard:manifestSettled(match) then return false end
+    if workspace:GetAttribute("GameBallTarget") ~= uid then return false end
     local close = M.closeTargetReceipt
     if close and (now - close.at >= CONFIG.spamExitGrace or close.ball ~= ball
       or close.character ~= player.Character or workspace:GetAttribute("GameBallTarget") ~= uid
