@@ -1562,16 +1562,26 @@ local function spamExitReason(a, now, observedActive, observedSource)
   if currentBall ~= ball then return "ball-unavailable" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
-  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
-  if not who then return unavailable end
-  if spam.targetCharacter and spam.targetCharacter ~= who.Character then return "player-unavailable" end
-  spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = spam.partnerId, who, who.Character, other
-  local target = workspace:GetAttribute("GameBallTarget")
-  if finite(target) and target ~= 0 and target ~= uid and target ~= spam.partnerId then
-    return "target-changed"
-  end
   if guard.recovery.confirmedMiss then return "confirmed-miss" end
   if guard:blocked(now) then return "ability-active" end
+  local target = workspace:GetAttribute("GameBallTarget")
+  if finite(target) and target ~= 0 and target ~= uid and target ~= spam.partnerId then
+    -- A third target is not itself evidence that the defense window is lost.
+    -- Track the new participant without restarting the motor or grace period.
+    spam.partnerId, spam.retargeted = target, true
+    spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
+    D.spamThirdTarget = target
+  end
+  local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
+  if not who then
+    if spam.retargeted and unavailable == "player-unavailable" then
+      D.spamExitUncertain = "retarget-character-unavailable"
+      return nil
+    end
+    return unavailable
+  end
+  if spam.targetCharacter and spam.targetCharacter ~= who.Character then return "player-unavailable" end
+  spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = spam.partnerId, who, who.Character, other
   local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
   local ownRaw, otherRaw = rawRange(), rawRange(who)
   local fullRadius = range(player, ownRaw) + range(who, otherRaw) + H.kill
@@ -1599,7 +1609,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
   -- A confirmed native clash inside the combined defense radius is stronger
   -- evidence than a temporarily stale flight or an uncertain impact estimate.
   -- All structural/authoritative stops above still take priority.
-  if nativeClash and spam.inFullRadius and (target == uid or target == spam.partnerId) then
+  if not spam.retargeted and nativeClash and spam.inFullRadius and (target == uid or target == spam.partnerId) then
     D.spamGateNativeClose = true
     return nil
   end
@@ -1623,7 +1633,7 @@ local function spamExitReason(a, now, observedActive, observedSource)
     D.spamExitUncertain = uncertain
     return nil
   end
-  if spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
+  if not spam.retargeted and spam.nativeClashSeen and not nativeClash and not spam.inFullRadius then
     return "native-clash-ended"
   end
   local w = window(s.speed, false)
@@ -1643,6 +1653,8 @@ local function spamExitReason(a, now, observedActive, observedSource)
     if impact == nil or impact > lead then
       return "incoming-outside-window", spam.inFullRadius and "hold" or "stop"
     end
+    -- A fresh incoming flight has returned from the replacement participant.
+    spam.retargeted = nil
     -- A still-pending native prediction is not confirmation. If its deadline
     -- is already too short for this same incoming flight, hand off to AP.
     local pendingUntil, pressedAt = a.PendingPredictUntil, a.PendingPressAt
@@ -1666,6 +1678,14 @@ local function spamExitReason(a, now, observedActive, observedSource)
       - speedCap * max(0, stamp - s.serverTime) - movement)
     local earliestReturn = (separation + outbound) / speedCap
     D.spamGateReturnMs = earliestReturn * 1000
+    if spam.retargeted then
+      -- Only a fresh, matching flight outside the usable window ends this
+      -- transfer. Neither the old clash nor a fixed player radius is decisive.
+      if earliestReturn > usable + max(0, ping) then
+        return "retarget-outside-window"
+      end
+      return nil
+    end
     if earliestReturn > usable + max(0, ping) then
       return "return-outside-window", spam.inFullRadius and "hold" or "stop"
     end
@@ -1906,6 +1926,7 @@ stopSpam = function(reason)
   spam.stopStamp = max(spam.stopStamp or -INF, finite(clash.stamp) and clash.stamp or -INF, server())
   spam.ability, spam.blocked, spam.nextAt, spam.ui = nil, true, nil, nil
   spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetRoot = nil, nil, nil, nil
+  spam.retargeted = nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
   D.lastSpamGate = { at = clock(), reason = reason, impactMs = D.spamGateImpactMs,
