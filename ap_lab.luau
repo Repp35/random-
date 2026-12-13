@@ -33,6 +33,7 @@ local CONFIG = {
   clickCps = 125,
   spamCps = 80,
   closeTargetSpamDistance = 5,
+  spamActivationRadiusExtra = 0, -- Optional extra studs on the full activation radius.
   spamExitGrace = 0.15, -- Initial clash protection; no exit-condition debounce.
   muteSwordSounds = true,
   spamCadenceFactor = 0.8,
@@ -1608,34 +1609,6 @@ function M.readSpamCooldown(a, now)
 end
 
 -- AP Lab decides when the clash ends; Deflect owns all input validation.
--- Additional exit safety only. Does not grant permission to click.
-function guard:spamReturnTimeout(target, now)
-  if not spam.ability then return false end
-  local deadline = spam.returnDeadline
-  if deadline and now >= deadline then return true end
-  if target == uid then
-    spam.wasOwnTarget, spam.returnDeadline = true, nil
-    D.spamReturnRemainingMs, D.spamReturnTimeoutMs = nil, nil
-    return false
-  end
-  if spam.wasOwnTarget and not deadline then
-    local base = M.baseSpeed or M.game:GetBaseSpeed()
-    local cap = M.maxSpeed or M.game:GetMaxSpeed()
-    local speed = match.sample and match.sample.speed
-    if not finite(speed) then
-      local sync = M.rep and M.rep.syncData
-      speed = sync and sync.Speed
-    end
-    if not finite(speed) then speed = base end
-    local timeout = 0.4 - 0.2 * clamp((speed - base) / max(cap - base, 1), 0, 1)
-    deadline = now + timeout
-    spam.wasOwnTarget, spam.returnDeadline = false, deadline
-    D.spamReturnTimeoutMs = timeout * 1000
-  end
-  D.spamReturnRemainingMs = deadline and max(0, deadline - now) * 1000 or nil
-  return false
-end
-
 local function spamExitReason(a, now, observedActive, observedSource)
   now = now or clock()
   if not root or not root.Parent or root.Parent ~= player.Character
@@ -1654,7 +1627,6 @@ local function spamExitReason(a, now, observedActive, observedSource)
   if guard.recovery.confirmedMiss then return "confirmed-miss" end
   if guard:blocked(now) then return "ability-active" end
   local target = workspace:GetAttribute("GameBallTarget")
-  if guard:spamReturnTimeout(target, now) then return "target-return-timeout" end
   if finite(target) and target ~= 0 and target ~= uid and target ~= spam.partnerId then
     -- A third target is not itself evidence that the defense window is lost.
     -- Track the new participant without restarting the motor or grace period.
@@ -1662,8 +1634,23 @@ local function spamExitReason(a, now, observedActive, observedSource)
     spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil
     D.spamThirdTarget = target
   end
+  -- The first incoming contact need not have a known opponent. Do not
+  -- make optional partner history a disguised admission requirement.
+  if not spam.partnerId and target == uid then
+    if not guard:targetConfirmed(match) then return "flight-target-transition", "hold" end
+    local s = match.sample
+    local w = window(s.speed, false)
+    local lead = min(1, max(0, ping) + max(0, w - max(CONFIG.step, frame * 0.5) - min(jitter * 2, 0.05)))
+    local impact = predict(match, server() - s.serverTime, root.Position, rootVelocity(), range(), lead, H)
+    if impact == nil or impact > lead then return "incoming-outside-window" end
+    return nil
+  end
   local who, other, unavailable = liveOpponent(spam.partnerId, spam.targetId == spam.partnerId and spam.targetPlayer or nil)
   if not who then
+    if target == uid and unavailable == "player-left" then
+      spam.partnerId, spam.targetId, spam.targetPlayer, spam.targetCharacter, spam.targetRoot = nil, nil, nil, nil, nil
+      return "partner-context-replaced", "hold"
+    end
     if spam.retargeted and unavailable == "player-unavailable" then
       D.spamExitUncertain = "retarget-character-unavailable"
       return "retarget-character-unavailable", "hold"
@@ -2029,7 +2016,6 @@ local function resetSpam()
   clash:forget()
   bind("spamCooldown", nil)
   table.clear(spam)
-  D.spamReturnRemainingMs, D.spamReturnTimeoutMs = nil, nil
   D.spamRearmAt = nil
   D.spamExitPendingReason, D.spamExitGraceRemainingMs = nil, nil
   D.spamNativeClash, D.spamGateNativeClose = nil, nil
@@ -2052,7 +2038,6 @@ stopSpam = function(reason)
   bind("spamCooldown", nil)
   -- No field of a retired exchange survives into the next activation.
   table.clear(spam)
-  D.spamReturnRemainingMs, D.spamReturnTimeoutMs = nil, nil
   D.spamRearmAt = nil
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason, D.spamInFullRadius = false, false, reason, nil
@@ -2424,92 +2409,24 @@ local function autoSpam(a, now)
     if spam.ability then resetSpam() end
     return reject("transport-unavailable")
   end
-  readClash(now)
   if spam.ability ~= a then
-    -- Manifest retains its synchronization barrier. Ordinary clash admission
-    -- already validates the actual target in both entry paths.
-    if not guard:manifestSettled(match) then
-      D.spamGateReason = "await-new-manifest-flight"
-      return reject("await-new-manifest-flight")
-    end
+    -- Admission depends only on the current target and current ball distance.
     if workspace:GetAttribute("GameBallTarget") ~= uid then return reject("not-target") end
-    if not guard:targetConfirmed(match) then return reject("await-current-incoming-flight") end
-    if localCooldown(a, now) > 0 or type(a.IsAvailable) ~= "function" or not a:IsAvailable(true) then
-      return reject("native-cooldown")
-    end
-    local close = M.closeTargetReceipt
-    -- A receipt is sampled on the actual target change and cleared on stop,
-    -- miss, departure and match reset. Do not compare it to old parry clocks.
-    if close and (now - close.at >= CONFIG.spamExitGrace or close.ball ~= ball
-      or close.character ~= player.Character or workspace:GetAttribute("GameBallTarget") ~= uid) then
-      M.closeTargetReceipt, close = nil, nil
-    end
-    local partner, demand, reason
-    if close and not guard.recovery.miss and not guard.recovery.timedOut and not guard:blocked(now)
-      and a:IsOwnerAlive() then
-      local _, other = liveOpponent(close.previousTarget)
-      local ballData = child(workspace, "BallData")
-      if other and root and not (ballData and ballData:GetAttribute("Frozen") == true) then
-        partner, demand, reason = close.previousTarget, true, "close-target-transition"
-      end
-    end
-    if not partner then
-      close = nil
-      -- The original admission path requires a confirmed reciprocal exchange.
-      -- A predicted return, grace snapshot or isolated opponent hit is not
-      -- sufficient evidence that we have already received/parried the ball.
-      local s, entry = match.sample, clash.entry
-      local stamp = server()
-      local incoming = workspace:GetAttribute("GameBallTarget") == uid
-        and match.red == true and s and s.targetId == uid
-        and fresh(s, now, stamp)
-        and finite(clash.stamp) and s.serverTime >= clash.stamp
-        and s.serverTime > (match.departureFloor or -INF)
-      if not incoming then return reject("await-current-incoming-flight") end
-      if not entry or not clash.ownAt then return reject("await-reciprocal-receipt") end
-      if now - entry.at > entry.lifetime or now - clash.ownAt > CONFIG.clashTargetAge then
-        return reject("reciprocal-receipt-expired")
-      end
-      if clash.by ~= entry.partner or clash.target ~= uid then
-        return reject("reciprocal-target-mismatch")
-      end
-      demand, partner, reason = pressureEntry(a, now)
-      local standard = not demand and localClash(now)
-      if not standard and not demand then
-        return reject("contact-or-cadence-not-ready")
-      end
-      if standard then
-        partner = clash.opponentId
-      end
-      if partner ~= entry.partner then return reject("partner-mismatch") end
-      D.spamGateReason = nil
-      local _, other = liveOpponent(partner)
-      if not root or not other then
-        return reject("partner-unavailable")
-      end
-      -- Shared admission cap for every gate, including server-grace fallback.
-      local delta = root.Position - other.Position
-      if delta:Dot(delta) >= CONFIG.clashActivationMaxDistance ^ 2 then
-        return reject("activation-distance")
-      end
-    end
+    if not root or not ball or not ball.Parent then return reject("position-unavailable") end
+    local fullRadius = rawRange() + H.kill + max(0, CONFIG.spamActivationRadiusExtra)
+    local delta = ball.Position - root.Position
+    D.spamActivationRadius, D.spamActivationDistance = fullRadius, delta.Magnitude
+    if delta:Dot(delta) > fullRadius * fullRadius then return reject("ball-outside-full-radius") end
+
+    -- Partner context is optional and does not control admission.
+    local partner = workspace:GetAttribute("LastParryBy")
+    if not finite(partner) or partner == uid or partner == 0 then partner = nil end
     M.closeTargetReceipt = nil
     resetSpam()
     spam.ability, spam.partnerId, spam.clickAt = a, partner, now
-    spam.wasOwnTarget = workspace:GetAttribute("GameBallTarget") == uid
-    if close then
-      -- The transition itself starts the initial protection for this entry path.
-      spam.clashGraceStartedAt, spam.nativeGraceStamp = close.at, true
-      D.closeTargetSpamDistance = close.distance
-      D.closeTargetSpamAt = close.at
-    end
     budgets.match.cadenceAt = max(now, budgets.match.cadenceAt or now)
     bindDeflectCooldown(a)
-    D.clashDetector = close and "close-target-transition" or demand and ("pressure:" .. reason) or "confirmed-reciprocal-contact"
-    D.spamAdmissionReason = "admitted"
-    if demand then
-      log("spam-pressure", reason)
-    end
+    D.clashDetector, D.spamAdmissionReason = "target-and-full-radius", "admitted"
   end
   D.inClash, D.spamming = true, true
   local action, reason = spamPreflight(a, now)
@@ -2628,10 +2545,9 @@ local function evaluate()
     end
     red = readMatch()
     f, a = match, ability()
-    if not guard:manifestSettled(f) then
-      pause("manifest: aguardando nova trajetoria")
-      return
-    end
+    -- The AP synchronization barrier must not suppress the independent
+    -- Auto Spam entry check.
+    local manifestReady = guard:manifestSettled(f)
     if a ~= lastAbility then
       lastAbility, lastManual, lastManualClick = a, a and a.LastDeflectCallAt, lastClientClick(a)
     end
@@ -2718,12 +2634,16 @@ local function evaluate()
     end
     local protected, untilAt = guard:blocked(now)
     active = f
+    if autoSpam(a, now) then return end
+    if not manifestReady then
+      pause("manifest: aguardando nova trajetoria")
+      return
+    end
     if protected and not spam.ability then
       D.spamming = false
       pause("aguardando habilidade: " .. D.abilityPause, untilAt)
       return
     end
-    if autoSpam(a, now) then return end
     if f.spent then
       pause("aguardando resultado da defesa", recoveryAt)
       return
@@ -3006,10 +2926,6 @@ track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
   local target, previous = workspace:GetAttribute("GameBallTarget"), M.closeTargetPrevious
   M.closeTargetPrevious = target
   if target ~= previous then
-    -- Capture the departure speed before the old snapshot is invalidated.
-    if spam.ability and guard:spamReturnTimeout(target, clock()) then
-      stopSpam("target-return-timeout")
-    end
     M.closeTargetReceipt = nil
     if running and not spam.ability and target == uid and finite(previous)
       and previous ~= uid and previous ~= 0
