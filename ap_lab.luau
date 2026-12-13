@@ -28,6 +28,7 @@ local CONFIG = {
   spamCps = 50,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
+  cooldownGrace = 0.15,
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
   muteSwordSounds = true,
@@ -409,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.10-ExitGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.11-ExitGrace", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1983,6 +1984,7 @@ function AS.cooldownGate(a, now, context)
   if not active then
     state.since = nil
     D.spamCooldownMs = 0
+    D.spamCooldownGraceRemainingMs = nil
     return nil
   end
   state.since = state.since or now
@@ -1990,9 +1992,12 @@ function AS.cooldownGate(a, now, context)
   local speed = clamp(sample.speed, 150, 250)
   local timeout = clamp(CONFIG.cooldownFast * 250 / speed, CONFIG.cooldownFast, CONFIG.cooldownSlow)
   D.spamCooldownThresholdMs = timeout * 1000
-  -- Proximity protects only while inside fullRadius. Once outside, an
-  -- already elapsed cooldown timeout can stop the motor immediately.
-  if not near and now - state.since >= timeout then return "cooldown-gate" end
+  -- Fixed initial protection applies both inside and outside fullRadius.
+  -- Anchor it to this activation, never to the changing native clash stamp.
+  local graceRemaining = max(0, CONFIG.cooldownGrace - (now - (Spam.state.clickAt or now)))
+  D.spamCooldownGraceRemainingMs = graceRemaining * 1000
+  if graceRemaining > 0 or near then return nil end
+  if now - state.since >= timeout then return "cooldown-gate" end
 end
 
 function AS.flightExit(_, now, context)
@@ -2188,7 +2193,7 @@ function Spam.reset(clearHistory)
     Game.closeTargetReceipt = nil
   end
   table.clear(Spam.state)
-  D.spamCooldownRemainingMs, D.spamCooldownThresholdMs = nil, nil
+  D.spamCooldownRemainingMs, D.spamCooldownThresholdMs, D.spamCooldownGraceRemainingMs = nil, nil, nil
   D.spamNativeClash, D.spamGateNativeClose = nil, nil
   D.spamming, D.inClash, D.spamCooldownMs, D.spamStopReason = false, false, nil, nil
   D.spamDistanceSq, D.spamRadius, D.spamTargetReach, D.spamInFullRadius = nil, nil, nil, nil
