@@ -412,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.33-LaterAP", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.34-SimpleSpam", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2348,80 +2348,40 @@ end
 
 function Spam.stopMotor()
   local timer = Spam.state.motorTimer
-  Spam.state.motorTimer = nil
-  Spam.state.nextAt, Spam.state.motorEpoch, Spam.state.inStep = nil, nil, nil
+  Spam.state.motorTimer, Spam.state.motorEpoch = nil, nil
   if timer then pcall(task.cancel, timer) end
 end
 
-function Spam.scheduleMotor(epoch, delay)
+function Spam.scheduleMotor(epoch, at)
   local state = Spam.state
-  if not running or state.motorEpoch ~= epoch or not state.ability or state.motorTimer then return end
-  state.motorTimer = task.delay(max(0, delay), function()
-    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch then return end
-    state.motorTimer = nil
-    Spam.tick(true)
+  if not running or state.motorEpoch ~= epoch or not state.ability then return end
+  state.motorTimer = task.delay(max(0, at - clock()), function()
     if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch or not state.ability then return end
-    local remaining = state.nextAt - clock()
-    -- Never spin on a due slot if another evaluation is busy.
-    Spam.scheduleMotor(epoch, remaining > 0 and remaining or 1 / CONFIG.spamCps)
+    state.motorTimer = nil
+    local ok, err = pcall(function()
+      if AS.checkStop(clock()) then return end
+      if not running or state.motorEpoch ~= epoch or not state.ability then return end
+      state.ability:Deflect()
+    end)
+    if not ok then
+      Runtime.report(err)
+      if state.motorEpoch == epoch then Spam.stop("runtime-error") end
+      return
+    end
+    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch or not state.ability then return end
+    local interval = 1 / CONFIG.spamCps
+    local nextAt = at + interval
+    local now = clock()
+    if nextAt <= now then
+      nextAt = nextAt + (floor((now - nextAt) / interval) + 1) * interval
+    end
+    Spam.scheduleMotor(epoch, nextAt)
   end)
 end
 
-function Spam.rate()
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  if not finite(limit) then limit = 50 end
-  return min(CONFIG.spamCps, max(0, floor(limit)), 125)
-end
-
 function Spam.startMotor(a)
-  local now = clock()
-  Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, now
-  Spam.scheduleMotor(spamEpoch, 0)
-end
-
-function Spam.step(validate)
-  local state, epoch = Spam.state, spamEpoch
-  if not running or busy or state.inStep or state.motorEpoch ~= epoch or not state.ability then return end
-  local now, rate = clock(), Spam.rate()
-  if now < state.nextAt then return end
-  state.inStep = true
-  if validate and AS.checkStop(now) then return end
-  if not running or state.motorEpoch ~= epoch or not state.ability then return end
-  if busy then state.inStep = nil; return end
-
-  local ability = state.ability
-  now = clock()
-  local interval = 1 / max(1, rate)
-  local reason = rate <= 0 and "native-disabled" or Game.nativePressGate(ability, now)
-  if reason then
-    state.nextAt = now + interval
-  else
-    -- Use the same complete input path as the normal game controls.
-    -- Do not send invalid presses or modify the game's click records.
-    local late = max(0, now - state.nextAt)
-    local skipped = floor(late / interval)
-    state.nextAt = state.nextAt + (skipped + 1) * interval
-    S.spamAttempts = S.spamAttempts + 1
-    local ok, err = pcall(ability.Deflect, ability)
-    if state.motorEpoch ~= epoch then return end
-    if not ok then
-      state.inStep = nil
-      S.transportErrors = S.transportErrors + 1
-      Runtime.report(err)
-      Spam.stop("runtime-error")
-      return
-    end
-  end
-  state.inStep = nil
-end
-
-function Spam.tick(validate)
-  local epoch = spamEpoch
-  local ok, err = pcall(Spam.step, validate)
-  if not ok then
-    Runtime.report(err)
-    if spamEpoch == epoch and Spam.state.ability then Spam.stop("runtime-error") end
-  end
+  Spam.state.motorEpoch = spamEpoch
+  Spam.scheduleMotor(spamEpoch, clock())
 end
 
 function Spam.update(a, now)
