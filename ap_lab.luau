@@ -33,6 +33,7 @@ local CONFIG = {
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
   muteSwordSounds = true,
+  reduceCosmeticVFX = true,
   trainGap = 0.03,
   serverWindowAllowance = 0.15, -- Server noob allowance; never infer it from cooldown.
   maxFrameCompensation = 0.1,
@@ -411,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.30-CleanRuntime", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.31-LowVFX", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -456,7 +457,9 @@ local spamEpoch = 0
 
 local cooldownHooks = setmetatable({}, { __mode = "k" })
 local deathWatches = {}
-local savedSwordSounds
+local savedSwordSounds, savedWeaponVFX
+local mutedVisuals = setmetatable({}, { __mode = "k" })
+local mutedVisualScripts = setmetatable({}, { __mode = "k" })
 
 local specs = {
   { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
@@ -589,6 +592,7 @@ Runtime.stop = function()
   if CONFIG.muteSwordSounds and player:GetAttribute("Setting_SwordSounds") == false then
     player:SetAttribute("Setting_SwordSounds", savedSwordSounds)
   end
+  if Game.restoreCosmeticVFX then Game.restoreCosmeticVFX() end
   D.ready, D.phase = false, "stopped"
   if env.AutoParryLabStop == Runtime.stop then
     env.AutoParryLabStop = nil
@@ -605,6 +609,67 @@ function Game.muteSwordAudio()
   if running and CONFIG.muteSwordSounds and player:GetAttribute("Setting_SwordSounds") ~= false then
     player:SetAttribute("Setting_SwordSounds", false)
   end
+end
+
+-- Cosmetic-only: native sword effect setting, attached sword emitters,
+-- and the standalone Resilience outline renderer. No gameplay changes.
+function Game.muteWeaponVFX()
+  if running and CONFIG.reduceCosmeticVFX and player:GetAttribute("Setting_WeaponVFX") ~= false then
+    player:SetAttribute("Setting_WeaponVFX", false)
+  end
+end
+
+function Game.muteResilienceRenderer(node)
+  if not running or not CONFIG.reduceCosmeticVFX or not node:IsA("LocalScript")
+    or node.Name ~= "ResilienceHitbox" then return end
+  local scripts = player:FindFirstChildOfClass("PlayerScripts")
+  if node ~= path(scripts, "TS/VFX/ResilienceHitbox") then return end
+  if mutedVisualScripts[node] == nil then mutedVisualScripts[node] = node.Disabled end
+  node.Disabled = true
+end
+
+function Game.muteSwordVisual(node)
+  if not (node:IsA("ParticleEmitter") or node:IsA("Trail") or node:IsA("Beam") or node:IsA("Light")) then return end
+  if mutedVisuals[node] == nil then mutedVisuals[node] = node.Enabled end
+  node.Enabled = false
+  if node:IsA("ParticleEmitter") or node:IsA("Trail") then node:Clear() end
+end
+
+function Game.watchCosmeticVFX(char, prefix)
+  local key = prefix .. "cosmetic-vfx"
+  if not CONFIG.reduceCosmeticVFX or not char then Runtime.bind(key, nil); return end
+  local function inspect(node)
+    if not running then return end
+    -- The dump creates this non-colliding disc solely for its visual outline.
+    if node.Parent == char and node.Name == "ResilienceHitbox" and node:IsA("BasePart") then
+      node:Destroy()
+      return
+    end
+    local sword = char:FindFirstChild("Sword")
+    if not sword then return end
+    if node == sword then
+      for _, effect in ipairs(sword:GetDescendants()) do Game.muteSwordVisual(effect) end
+    elseif node:IsDescendantOf(sword) then
+      Game.muteSwordVisual(node)
+    end
+  end
+  Runtime.bind(key, char, char.DescendantAdded, inspect)
+  for _, node in ipairs(char:GetChildren()) do inspect(node) end
+end
+
+function Game.restoreCosmeticVFX()
+  if not CONFIG.reduceCosmeticVFX then return end
+  if player:GetAttribute("Setting_WeaponVFX") == false then
+    player:SetAttribute("Setting_WeaponVFX", savedWeaponVFX)
+  end
+  for node, enabled in pairs(mutedVisuals) do
+    if node.Parent then node.Enabled = enabled end
+  end
+  for node, disabled in pairs(mutedVisualScripts) do
+    if node.Parent then node.Disabled = disabled end
+  end
+  table.clear(mutedVisuals)
+  table.clear(mutedVisualScripts)
 end
 
 function Game.ageLimit(m) return min(1, max(m == "training" and CONFIG.trainAge or CONFIG.matchAge, ping + jitter * 2 + 0.25)) end
@@ -1391,6 +1456,7 @@ function Game.watchDeaths(who)
     Runtime.bind(prefix .. "died", nil)
     Runtime.bind(prefix .. "child", char, char and char.ChildAdded, function() watchHumanoid(char) end)
     watchHumanoid(char)
+    Game.watchCosmeticVFX(char, prefix)
   end
   Runtime.bind(prefix .. "character", who, who.CharacterAdded, watchCharacter)
   local removing = who.CharacterRemoving
@@ -2452,6 +2518,17 @@ end
 
 if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
 savedSwordSounds = player:GetAttribute("Setting_SwordSounds")
+if CONFIG.reduceCosmeticVFX then
+  savedWeaponVFX = player:GetAttribute("Setting_WeaponVFX")
+  Runtime.track(player:GetAttributeChangedSignal("Setting_WeaponVFX"):Connect(Game.muteWeaponVFX))
+  Game.muteWeaponVFX()
+  local scripts = player:FindFirstChildOfClass("PlayerScripts")
+  if scripts then
+    Runtime.track(scripts.DescendantAdded:Connect(Game.muteResilienceRenderer))
+    local renderer = path(scripts, "TS/VFX/ResilienceHitbox")
+    if renderer then Game.muteResilienceRenderer(renderer) end
+  end
+end
 if CONFIG.muteSwordSounds then
   Runtime.track(player:GetAttributeChangedSignal("Setting_SwordSounds"):Connect(Game.muteSwordAudio))
   Game.muteSwordAudio()
@@ -2568,7 +2645,7 @@ Runtime.track(Players.PlayerRemoving:Connect(function(who)
   if not state then
     return
   end
-  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives" }) do
+  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives", "cosmetic-vfx" }) do
     Runtime.bind(state.prefix .. suffix, nil)
   end
   deathWatches[who] = nil
