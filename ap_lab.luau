@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 500,
+  spamCps = 2000,
   apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
@@ -412,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.36-SimpleSpam500", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.37-SimpleSpam2000", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
