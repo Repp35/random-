@@ -412,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.32-NoAuraVFX", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.33-LaterAP", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1653,10 +1653,9 @@ end
 
 function AP:flightWindowFactor(f, w)
   if w <= 0 then return 0 end
-  local speed = f.sample.speed
-  local ratio = clamp((speed - Game.baseSpeed) / max(1, Game.maxSpeed - Game.baseSpeed), 0, 1)
-  local wanted = CONFIG.naturalLead + CONFIG.speedLead * ratio
-  return min(CONFIG.apWindowFactorMax, wanted / w)
+  -- Normal match AP: the native window shrinks as the ball accelerates.
+  -- Keep the natural lead without adding an advance for high speed.
+  return min(CONFIG.apWindowFactorMax, CONFIG.naturalLead / w)
 end
 
 function AP:rescueEvidence(a, now)
@@ -1893,7 +1892,7 @@ function AP.evaluate()
   local factor = not s.training and AP:flightWindowFactor(f, w) or nil
   local early, speedLead = AP:matchEarly(s.speed, radius, w, usable, factor)
   D.apWindowFactor, D.apWindowFactorEpoch = factor, f.epoch
-  D.speedLeadMs, D.windowMs = speedLead * 1000, w * 1000
+  D.speedLeadMs, D.windowMs = (s.training and speedLead or 0) * 1000, w * 1000
   local own, velocity, apMotion = root.Position, Game.rootVelocity(), nil
   if not s.training then
     local retreat
@@ -1901,13 +1900,16 @@ function AP.evaluate()
     D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
     if retreat then
       -- Keep the normal early timing cap during retreat.
-      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
+      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty), factor)
       early = min(early, normalEarly)
     end
     D.earlyMs = early * 1000
   end
-  -- Account for the next input opportunity, bounded by the actual defense window.
-  early = min(usable, w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
+  -- Training keeps its original timing. In matches, the scheduled deadline
+  -- already accounts for the next evaluation: do not advance by a full frame.
+  if s.training then
+    early = min(usable, w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
+  end
   local lead, start = ping + early, clock()
   D.earlyMs = early * 1000
   S.evaluations = S.evaluations + 1
