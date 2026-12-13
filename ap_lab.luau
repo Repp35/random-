@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.21-LiveUpdate", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.22-RawExitRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2087,16 +2087,15 @@ function AS.windowExit(a, now, context)
       if impact > max(0, remaining - margin) then return "window-will-expire" end
     end
   else
-    -- For an outbound flight use a conservative geometric lower bound on
-    -- the return, allowing for both players' movement and maximum ball speed.
+    -- For an outbound flight estimate the return using raw player ranges,
+    -- without expanding the geometric reach for player movement.
     local opponentRange = context.otherRange
     local speedCap = max(1, s.speed, s.maxSpeed, Game.maxSpeed or s.maxSpeed)
     local travelTime = min(1, w + ping + max(0, stamp - s.serverTime))
     local reachableSpeed = min(speedCap, max(1, s.speed + max(0, s.accel) * travelTime))
-    local movement = (Game.rootVelocity().Magnitude + other.AssemblyLinearVelocity.Magnitude) * min(1, w + max(0, ping))
-    local separation = max(0, delta.Magnitude - radius - opponentRange - movement)
+    local separation = max(0, delta.Magnitude - radius - opponentRange)
     local outwardDistance = max(0, (s.position - other.Position).Magnitude - opponentRange
-      - reachableSpeed * max(0, stamp - s.serverTime) - movement)
+      - reachableSpeed * max(0, stamp - s.serverTime))
     local outwardTime = s.grace and s.oldGrace and 0 or outwardDistance / reachableSpeed
     local earliestReturn = separation / speedCap + outwardTime
     D.spamGateReturnMs = earliestReturn * 1000
@@ -2108,7 +2107,7 @@ function AS.windowExit(a, now, context)
     if earliestReturn > usable + max(0, ping) then
       return "return-outside-window"
     end
-    if not Spam.state.inFullRadius and D.spamBallDistanceSq > (fullRadius * 2)^2 then
+    if not Spam.state.inFullRadius and D.spamBallDistanceSq > fullRadius * fullRadius then
       return "ball-far"
     end
   end
@@ -2147,10 +2146,12 @@ function AS.exitReason(a, now)
   Spam.state.targetId, Spam.state.targetPlayer, Spam.state.targetCharacter, Spam.state.targetRoot = Spam.state.partnerId, who, who.Character, other
   local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
   local ownRaw, otherRaw = Game.rawRange(), Game.rawRange(who)
-  local ownRange, otherRange = Game.range(player, ownRaw), Game.range(who, otherRaw)
-  local fullRadius = ownRange + otherRange + H.kill
+  -- Exit gates use only the raw native ranges, without activation margins
+  -- or the close-rally range adjustment.
+  local ownRange, otherRange = ownRaw, otherRaw
+  local fullRadius = ownRaw + otherRaw + H.kill
   D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
-  D.spamRawRadius, D.spamRadius = ownRaw + otherRaw + H.kill, fullRadius
+  D.spamRawRadius, D.spamRadius = fullRadius, fullRadius
   D.spamTargetReach = fullRadius
   Spam.state.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
   Spam.state.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
