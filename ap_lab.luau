@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.7-SpamCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.8-FrameCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2213,8 +2213,7 @@ function Spam.step(validate)
   local state, epoch = Spam.state, spamEpoch
   if not running or busy or state.inStep or state.motorEpoch ~= epoch or not state.ability then return end
   local now, interval = clock(), 1 / CONFIG.spamCps
-  local lead = min(interval * 0.25, frame * 0.5)
-  if now + lead < state.nextAt or (state.lastAt and now - state.lastAt < interval * 0.5) then return end
+  if now < state.nextAt or (state.lastAt and now - state.lastAt < interval * 0.5) then return end
   state.inStep = true
   -- An independent simulation tick must revalidate the same exit gates.
   if validate and AS.checkStop(now) then return end
@@ -2363,7 +2362,6 @@ Runtime.wake = function()
     pending = false
     Runtime.queue()
   end
-  if running then Spam.tick(false) end
 end
 
 Runtime.stats = function(includeTrace)
@@ -2459,12 +2457,8 @@ Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Runt
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
--- A second scheduler phase gives due clicks a chance before the next
--- Heartbeat evaluator; shared deadlines and the spacing guard prevent duplicates.
-Runtime.track(Run.PreSimulation:Connect(function()
-  Spam.tick(true)
-end))
-
+-- One motor opportunity per frame, after the native render-phase update.
+-- Event-driven evaluation can admit or stop spam but never sends its clicks.
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   -- wake() checks the exit gate before evaluation, including when busy.
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
@@ -2478,6 +2472,7 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     end
   end
   Runtime.wake()
+  Spam.tick(true)
 end))
 
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
