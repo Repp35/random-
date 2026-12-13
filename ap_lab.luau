@@ -2418,33 +2418,19 @@ local function autoSpam(a, now)
     end
     if not partner then
       close = nil
-      -- The original admission path requires a confirmed reciprocal exchange.
-      -- A predicted return, grace snapshot or isolated opponent hit is not
-      -- sufficient evidence that we have already received/parried the ball.
-      local s, entry = match.sample, clash.entry
-      local stamp = server()
-      local incoming = workspace:GetAttribute("GameBallTarget") == uid
-        and match.red == true and s and s.targetId == uid
-        and fresh(s, now, stamp)
-        and finite(clash.stamp) and s.serverTime >= clash.stamp
-        and s.serverTime > (match.departureFloor or -INF)
-      if not incoming then return reject("await-current-incoming-flight") end
-      if not entry or not clash.ownAt then return reject("await-reciprocal-receipt") end
-      if now - entry.at > entry.lifetime or now - clash.ownAt > CONFIG.clashTargetAge then
-        return reject("reciprocal-receipt-expired")
+      -- Evaluate the original gates independently. In particular, localClash
+      -- accepts lastHit and pressureEntry has its own server-grace path.
+      -- Neither may be vetoed by a separate reciprocal-history requirement.
+      local s = match.sample
+      if s and s.targetId == uid then
+        demand, partner, reason = pressureEntry(a, now)
       end
-      if clash.by ~= entry.partner or clash.target ~= uid then
-        return reject("reciprocal-target-mismatch")
+      if not demand or not finite(partner) or partner == uid or partner == 0 then
+        if not localClash(now) then
+          return reject("contact-or-cadence-not-ready")
+        end
+        demand, partner, reason = false, clash.opponentId, nil
       end
-      demand, partner, reason = pressureEntry(a, now)
-      local standard = not demand and localClash(now)
-      if not standard and not demand then
-        return reject("contact-or-cadence-not-ready")
-      end
-      if standard then
-        partner = clash.opponentId
-      end
-      if partner ~= entry.partner then return reject("partner-mismatch") end
       D.spamGateReason = nil
       local _, other = liveOpponent(partner)
       if not root or not other then
