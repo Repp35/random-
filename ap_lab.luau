@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.4-ActivationGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.5-BinaryGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1937,7 +1937,8 @@ end
 
 AS.activationGates = { AS.closeEntry, AS.reciprocalEntry, AS.predictedEntry }
 
-function AS.cooldownGate(a, now, sample, near)
+function AS.cooldownGate(a, now, context)
+  local sample, near = context.sample, context.near
   local state = AS.cooldown
   local stamp = workspace:GetAttribute("ClashStartedAt")
   if not state or state.ability ~= a or state.partner ~= Spam.state.partnerId or state.stamp ~= stamp then
@@ -1959,51 +1960,8 @@ function AS.cooldownGate(a, now, sample, near)
   if now - state.since >= timeout then return "cooldown-gate" end
 end
 
-function AS.exitReason(a, now, observedActive, observedSource)
-  now = now or clock()
-  if not root or not root.Parent or root.Parent ~= player.Character
-    or not humanoid or humanoid.Health <= 0 or not a:IsOwnerAlive() then
-    return "owner-dead"
-  end
-  if Game.blockAbility() ~= a then return "transport-unavailable" end
-  if workspace:GetAttribute("MatchStatus") ~= (Game.enum and Game.enum.InGame or 6) then
-    return "match-ended"
-  end
-  if not ball or not ball.Parent or not ball:IsA("BasePart") then return "ball-unavailable" end
-  local currentBall = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
-  if currentBall ~= ball then return "ball-unavailable" end
-  local ballData = child(workspace, "BallData")
-  if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
-  if AP:missed(a) then return "confirmed-miss" end
-  local target = workspace:GetAttribute("GameBallTarget")
-  if target ~= uid and target ~= Spam.state.partnerId then
-    return "exchange-changed"
-  end
-  local who, other, unavailable = Game.liveOpponent(Spam.state.partnerId, Spam.state.targetId == Spam.state.partnerId and Spam.state.targetPlayer or nil)
-  if not who then return unavailable end
-  if Spam.state.targetCharacter and Spam.state.targetCharacter ~= who.Character then return "player-unavailable" end
-  Spam.state.targetId, Spam.state.targetPlayer, Spam.state.targetCharacter, Spam.state.targetRoot = Spam.state.partnerId, who, who.Character, other
-  local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
-  local ownRaw, otherRaw = Game.rawRange(), Game.rawRange(who)
-  local fullRadius = Game.range(player, ownRaw) + Game.range(who, otherRaw) + H.kill
-  D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
-  D.spamRawRadius, D.spamRadius = ownRaw + otherRaw + H.kill, fullRadius
-  D.spamTargetReach = fullRadius
-  Spam.state.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
-  Spam.state.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
-  D.spamInFullRadius, D.spamOutsideRawRadius = Spam.state.inFullRadius, Spam.state.outsideRawRadius
-  -- Structural and trajectory exits always run; proximity protects only the cooldown gate.
-  D.spamGateImpactMs, D.spamGateReturnMs, D.spamGateWindowMs = nil, nil, nil
-  D.spamGateMarginMs, D.spamGatePendingMs = nil, nil
-  if observedSource ~= nil then
-    D.spamCooldownSource, D.spamCooldownReadable = observedSource, observedActive ~= nil
-  end
-  local stamp, s = Game.server(), match.sample
-  D.spamExitUncertain = nil
-  local nativeClash = Game.game and Game.game:IsInClash(player)
-  if nativeClash then Spam.state.nativeClashSeen = true end
-  D.spamNativeClash = nativeClash == true
-  -- Invalid state ends this activation; the valid exchange history remains available.
+function AS.flightExit(_, now, context)
+  local s, stamp, target = context.sample, context.stamp, context.target
   local lastParryAt = workspace:GetAttribute("LastParryAt")
   local uncertain
   if not Game.fresh(s, now, stamp) then
@@ -2019,9 +1977,18 @@ function AS.exitReason(a, now, observedActive, observedSource)
     D.spamExitUncertain = uncertain
     return uncertain
   end
-  if Spam.state.nativeClashSeen and not nativeClash and not Spam.state.inFullRadius then
+end
+
+function AS.clashExit(_ability, _now, context)
+  if Spam.state.nativeClashSeen and not context.nativeClash and not context.near then
     return "native-clash-ended"
   end
+end
+
+function AS.windowExit(a, now, context)
+  local s, stamp, target = context.sample, context.stamp, context.target
+  local who, other, delta = context.who, context.other, context.delta
+  local ownRaw, otherRaw, fullRadius = context.ownRaw, context.otherRaw, context.fullRadius
   local w = Game.deflectWindow(s.speed, false)
   local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
   D.spamGateWindowMs, D.spamGateMarginMs = w * 1000, margin * 1000
@@ -2070,20 +2037,71 @@ function AS.exitReason(a, now, observedActive, observedSource)
       return "ball-far"
     end
   end
-  return AS.cooldownGate(a, now, s, Spam.state.inFullRadius)
+end
+
+AS.deactivationGates = { AS.flightExit, AS.clashExit, AS.windowExit, AS.cooldownGate }
+AS.exitContext = {}
+
+function AS.exitReason(a, now)
+  now = now or clock()
+  -- Common validation and one shared snapshot, just as for activation.
+  if not root or not root.Parent or root.Parent ~= player.Character
+    or not humanoid or humanoid.Health <= 0 or not a:IsOwnerAlive() then
+    return "owner-dead"
+  end
+  if Game.blockAbility() ~= a then return "transport-unavailable" end
+  if workspace:GetAttribute("MatchStatus") ~= (Game.enum and Game.enum.InGame or 6) then
+    return "match-ended"
+  end
+  if not ball or not ball.Parent or not ball:IsA("BasePart") then return "ball-unavailable" end
+  local currentBall = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
+  if currentBall ~= ball then return "ball-unavailable" end
+  local ballData = child(workspace, "BallData")
+  if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
+  if AP:missed(a) then return "confirmed-miss" end
+  local target = workspace:GetAttribute("GameBallTarget")
+  if target ~= uid and target ~= Spam.state.partnerId then
+    return "exchange-changed"
+  end
+  local who, other, unavailable = Game.liveOpponent(Spam.state.partnerId, Spam.state.targetId == Spam.state.partnerId and Spam.state.targetPlayer or nil)
+  if not who then return unavailable end
+  if Spam.state.targetCharacter and Spam.state.targetCharacter ~= who.Character then return "player-unavailable" end
+  Spam.state.targetId, Spam.state.targetPlayer, Spam.state.targetCharacter, Spam.state.targetRoot = Spam.state.partnerId, who, who.Character, other
+  local delta, ballDelta = root.Position - other.Position, root.Position - ball.Position
+  local ownRaw, otherRaw = Game.rawRange(), Game.rawRange(who)
+  local fullRadius = Game.range(player, ownRaw) + Game.range(who, otherRaw) + H.kill
+  D.spamDistanceSq, D.spamBallDistanceSq = delta:Dot(delta), ballDelta:Dot(ballDelta)
+  D.spamRawRadius, D.spamRadius = ownRaw + otherRaw + H.kill, fullRadius
+  D.spamTargetReach = fullRadius
+  Spam.state.inFullRadius = D.spamDistanceSq <= fullRadius * fullRadius
+  Spam.state.outsideRawRadius = D.spamDistanceSq > D.spamRawRadius * D.spamRawRadius
+  D.spamInFullRadius, D.spamOutsideRawRadius = Spam.state.inFullRadius, Spam.state.outsideRawRadius
+  D.spamGateImpactMs, D.spamGateReturnMs, D.spamGateWindowMs = nil, nil, nil
+  D.spamGateMarginMs, D.spamGatePendingMs, D.spamExitUncertain = nil, nil, nil
+  local nativeClash = Game.game and Game.game:IsInClash(player)
+  if nativeClash then Spam.state.nativeClashSeen = true end
+  D.spamNativeClash = nativeClash == true
+  local context = AS.exitContext
+  context.sample, context.stamp, context.target = match.sample, Game.server(), target
+  context.who, context.other, context.delta = who, other, delta
+  context.ownRaw, context.otherRaw, context.fullRadius = ownRaw, otherRaw, fullRadius
+  context.nativeClash, context.near = nativeClash, Spam.state.inFullRadius
+  for _, gate in ipairs(AS.deactivationGates) do
+    local reason = gate(a, now, context)
+    if reason then return reason end
+  end
 end
 
 function AS.checkStop(now)
   local a = Spam.state.ability
   if not a then return false end
-  local reason = AS.exitReason(a, now or clock())
-  if reason then
-    D.spamGate, D.spamGateReason = "stop", reason
+  local action, reason = AS.preflight(a, now or clock())
+  if action == "stop" then
     Spam.stop(reason)
     Runtime.queue()
     return true
   end
-  D.spamGate, D.spamGateReason, D.spamming = "run", nil, true
+  D.spamming = true
   return false
 end
 
