@@ -412,7 +412,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.38-Spam50Sender", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.39-NoPredictedSpam", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1960,7 +1960,7 @@ end
 
 function AS:forget()
   self.lastHit, self.entry, self.cooldown = nil, nil, nil
-  self.ownAt, self.ownCycle = nil, nil
+  self.ownAt = nil
   Game.cooldownReceipt = nil
 end
 
@@ -1969,7 +1969,6 @@ function AS:hit(position, by, now)
     return
   end
   if by == uid then
-    self.ownCycle = self.ownAt and max(CONFIG.step, now - self.ownAt) or nil
     self.ownAt = now
   end
   local previous = self.lastHit
@@ -2039,34 +2038,7 @@ function AS.reciprocalEntry(a, now, target)
   end
 end
 
-function AS.predictedEntry(a, now, target)
-  local s, hit = match.sample, AS.lastHit
-  if target == uid or AS.by ~= uid or AS.target ~= target
-    or not AS.ownAt or now - AS.ownAt > CONFIG.clashTargetAge
-    or not hit or hit.by ~= uid or now - hit.at > CONFIG.clashRecent
-    or not finite(AS.stamp) or now - AS.parryClock < -0.02
-    or now - AS.parryClock > CONFIG.clashTargetAge then return end
-  local who, other = Game.liveOpponent(target)
-  if not who then return end
-  local ownRange, otherRange = Game.range(), Game.range(who)
-  local reach = AS.activationReach(ownRange, otherRange)
-  local distance = (root.Position - other.Position).Magnitude
-  if distance > reach then return end
-  local lead = AS.windowLead(a, now)
-  if not lead then return end
-  local velocity = other.AssemblyLinearVelocity
-  local outward = AP.forecast(match, Game.server() - s.serverTime, other.Position, vector(velocity) and velocity or ZERO,
-    otherRange, min(1, lead), H)
-  if not outward then return end
-  local cycle = max(CONFIG.step, 2 * max(0, distance - ownRange - otherRange) / max(1, s.speed))
-  if finite(AS.ownCycle) then cycle = min(cycle, AS.ownCycle) end
-  local impact = outward + cycle * 0.5
-  if impact <= lead then
-    return { partner = target, reason = "predicted-return", reach = reach, impact = impact }
-  end
-end
-
-AS.activationGates = { AS.closeEntry, AS.reciprocalEntry, AS.predictedEntry }
+AS.activationGates = { AS.closeEntry, AS.reciprocalEntry }
 
 function AS.cooldownGate(a, now, context)
   local sample, near = context.sample, context.near
