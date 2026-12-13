@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 126,
+  spamCps = 80,
   apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.23-Spam126", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.24-NativeSpam80", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2312,38 +2312,33 @@ function Spam.startMotor(a)
   Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, now
   Spam.state.sampleAt, Spam.state.sampleAttempts = now, S.spamAttempts
   Spam.state.sampleCalls = S.spamCalls
+  Spam.state.fakeBaseline = S.nativeFakePresses
+  D.spamFakePresses = 0
 end
 
 function Spam.step(validate)
   local state, epoch = Spam.state, spamEpoch
   if not running or busy or state.inStep or state.motorEpoch ~= epoch or not state.ability then return end
   local now, interval = clock(), 1 / CONFIG.spamCps
-  if now < state.nextAt or (state.lastAt and now - state.lastAt < interval * 0.5) then return end
+  if now < state.nextAt then return end
   state.inStep = true
-  -- Revalidate the exit gates before touching the native input.
   if validate and AS.checkStop(now) then return end
   if not running or state.motorEpoch ~= epoch or not state.ability then return end
   if busy then state.inStep = nil; return end
+
+  local ability = state.ability
   now = clock()
-  local due = state.nextAt
-  local attemptsBefore = S.spamAttempts
-  local ok, admitted, reason = pcall(Game.deflect, state.ability, "spam")
-  if state.motorEpoch ~= epoch then return end
-  state.inStep = nil
-  if not ok then
-    S.transportErrors = S.transportErrors + 1
-    Runtime.report(admitted)
-    Spam.stop("runtime-error")
-    return
-  end
+  -- Do not invoke the native overflow branch, which cancels the defense.
+  -- Read native admission state only; never edit its queue or send remotes.
+  local reason = Game.nativePressGate(ability, now)
   D.spamNativeWaitReason = reason
-  if reason then D.spamNativeWaits = D.spamNativeWaits + 1 end
-  -- A wait is not a click: leave the slot due and retry on a later tick.
-  -- Once a real attempt happens, discard old slots; never replay a burst.
-  if S.spamAttempts ~= attemptsBefore then
-    local late = max(0, now - due)
+  if reason then
+    D.spamNativeWaits = D.spamNativeWaits + 1
+  else
+    local previous = Game.lastClientClick(ability)
+    local late = max(0, now - state.nextAt)
     local skipped = floor(late / interval)
-    state.nextAt = due + (skipped + 1) * interval
+    state.nextAt = state.nextAt + (skipped + 1) * interval
     D.spamSkippedSlots = D.spamSkippedSlots + skipped
     D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
     D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
@@ -2352,8 +2347,23 @@ function Spam.step(validate)
       D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
     end
     state.lastAt = now
-    if not admitted then D.spamRejectedAttempts = D.spamRejectedAttempts + 1 end
+    S.spamAttempts = S.spamAttempts + 1
+    local ok, err = pcall(ability.Deflect, ability)
+    if state.motorEpoch ~= epoch then return end
+    if not ok then
+      state.inStep = nil
+      S.transportErrors = S.transportErrors + 1
+      Runtime.report(err)
+      Spam.stop("runtime-error")
+      return
+    end
+    local current = Game.lastClientClick(ability)
+    if current == nil or current == previous then
+      D.spamRejectedAttempts = D.spamRejectedAttempts + 1
+    end
   end
+  state.inStep = nil
+  D.spamFakePresses = S.nativeFakePresses - state.fakeBaseline
   if now - state.sampleAt >= 0.5 then
     local elapsed = now - state.sampleAt
     D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
