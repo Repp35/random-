@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.29-NativeWindow", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.30-CleanRuntime", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -454,7 +454,6 @@ local lastEval = -INF
 local Spam, AS, AP = { state = {} }, { dirty = true, parryClock = -INF }, {}
 local spamEpoch = 0
 
-local trace, traceIndex, lastErrorAt = table.create(160), 0, -INF
 local cooldownHooks = setmetatable({}, { __mode = "k" })
 local deathWatches = {}
 local savedSwordSounds
@@ -481,22 +480,11 @@ local budgets = { match = budget(), training = budget() }
 
 function Game.server() return workspace:GetServerTimeNow() end
 
-function Runtime.log(kind, detail)
-  traceIndex = traceIndex + 1
-  local index = (traceIndex - 1) % 160 + 1
-  local entry = trace[index] or {}
-  trace[index] = entry
-  entry.at, entry.kind, entry.detail = clock(), kind, detail
-end
+function Runtime.log() end
 
 function Runtime.report(e)
   S.errors = S.errors + 1
-  local detail, now = tostring(e), clock()
-  if detail ~= D.lastError or now - lastErrorAt >= 1 then
-    Runtime.log("error", detail)
-    lastErrorAt = now
-  end
-  D.lastError = detail
+  D.lastError = tostring(e)
 end
 
 function Runtime.track(c)
@@ -604,9 +592,6 @@ Runtime.stop = function()
   D.ready, D.phase = false, "stopped"
   if env.AutoParryLabStop == Runtime.stop then
     env.AutoParryLabStop = nil
-  end
-  if env.AutoParryLabStats == Runtime.stats then
-    env.AutoParryLabStats = nil
   end
 end
 
@@ -2262,22 +2247,6 @@ function Spam.stop(reason)
   if not Spam.state.ability then return false end
   local now = clock()
   local cooldownAt = AS.cooldown and AS.cooldown.since
-  -- Retain the actual exit context even if another evaluation clears
-  -- transient fields or immediately proposes a new activation.
-  D.lastSpamStop = {
-    reason = reason, at = now, partner = Spam.state.partnerId,
-    distanceSq = D.spamDistanceSq, fullRadius = D.spamRadius,
-    near = D.spamInFullRadius, cooldownMs = D.spamCooldownMs,
-    cooldownThresholdMs = D.spamCooldownThresholdMs,
-    graceRemainingMs = D.spamCooldownGraceRemainingMs,
-    flight = D.spamExitUncertain, nativeClash = D.spamNativeClash,
-    impactMs = D.spamGateImpactMs, returnMs = D.spamGateReturnMs,
-    attempts = S.spamAttempts, nativeAdmitted = D.spamNativeAdmitted,
-    measuredCps = D.spamMeasuredCps, nativeWaitReason = D.spamNativeWaitReason,
-    nativeWaits = D.spamNativeWaits, rejected = D.spamRejectedAttempts,
-    fakePresses = S.nativeFakePresses - (Spam.state.fakeBaseline or S.nativeFakePresses),
-    confirmedParries = S.spamServerParryEvents - (Spam.state.parryBaseline or S.spamServerParryEvents),
-  }
   Spam.reset(false)
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
@@ -2329,22 +2298,7 @@ end
 
 function Spam.startMotor(a)
   local now = clock()
-  D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, Spam.rate()
-  D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native Deflect", 0, 0
-  D.spamLastCallGapMs, D.spamMaxCallGapMs = nil, 0
-  D.spamLastNativeGapMs, D.spamMaxNativeGapMs = nil, 0
-  D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / max(1, Spam.rate()), 0, 0
-  D.spamGapOverTargetCount, D.spamRejectedAttempts = 0, 0
-  D.spamNativeWaits, D.spamNativeWaitReason = 0, nil
-  D.lastSpamLocalRequestAt = nil
   Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, now
-  Spam.state.sampleAt, Spam.state.sampleAttempts = now, S.spamAttempts
-  Spam.state.sampleCalls = S.spamCalls
-  Spam.state.fakeBaseline = S.nativeFakePresses
-  Spam.state.parryBaseline = S.spamServerParryEvents
-  D.spamFakePresses, D.spamConfirmedParries = 0, 0
-  D.spamNativeAdmitted = 0
-  D.spamScheduler = "clock timer"
   Spam.scheduleMotor(spamEpoch, 0)
 end
 
@@ -2361,27 +2315,15 @@ function Spam.step(validate)
   local ability = state.ability
   now = clock()
   local interval = 1 / max(1, rate)
-  D.spamEffectiveTargetCps, D.spamTargetGapMs = rate, interval * 1000
   local reason = rate <= 0 and "native-disabled" or Game.nativePressGate(ability, now)
-  D.spamNativeWaitReason = reason
   if reason then
-    D.spamNativeWaits = D.spamNativeWaits + 1
     state.nextAt = now + interval
   else
     -- Use the same complete input path as the normal game controls.
     -- Do not send invalid presses or modify the game's click records.
-    local previous = Game.lastClientClick(ability)
     local late = max(0, now - state.nextAt)
     local skipped = floor(late / interval)
     state.nextAt = state.nextAt + (skipped + 1) * interval
-    D.spamSkippedSlots = D.spamSkippedSlots + skipped
-    D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
-    D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
-    D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
-    if state.lastAt and now - state.lastAt > interval + 0.0005 then
-      D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
-    end
-    state.lastAt = now
     S.spamAttempts = S.spamAttempts + 1
     local ok, err = pcall(ability.Deflect, ability)
     if state.motorEpoch ~= epoch then return end
@@ -2392,22 +2334,8 @@ function Spam.step(validate)
       Spam.stop("runtime-error")
       return
     end
-    local current = Game.lastClientClick(ability)
-    if current == nil or current == previous then
-      D.spamRejectedAttempts = D.spamRejectedAttempts + 1
-    else
-      D.spamNativeAdmitted = D.spamNativeAdmitted + 1
-    end
   end
   state.inStep = nil
-  D.spamFakePresses = S.nativeFakePresses - state.fakeBaseline
-  D.spamConfirmedParries = S.spamServerParryEvents - state.parryBaseline
-  if now - state.sampleAt >= 0.5 then
-    local elapsed = now - state.sampleAt
-    D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
-    D.spamMeasuredCps = (S.spamCalls - state.sampleCalls) / elapsed
-    state.sampleAt, state.sampleAttempts, state.sampleCalls = now, S.spamAttempts, S.spamCalls
-  end
 end
 
 function Spam.tick(validate)
@@ -2520,22 +2448,6 @@ Runtime.wake = function()
     pending = false
     Runtime.queue()
   end
-end
-
-Runtime.stats = function(includeTrace)
-  local out = table.clone(S)
-  for key, value in pairs(D) do out[key] = value end
-  out.running, out.mode = running, mode or "idle"
-  out.pingMs, out.jitterMs, out.frameMs = ping * 1000, jitter * 1000, Game.frameBudget() * 1000
-  out.target, out.snapshotTarget = workspace:GetAttribute("GameBallTarget"), match.sample and match.sample.targetId
-  out.windowUntil = AP.attempt and AP.attempt.untilAt
-  out.missSource = AP.missReceipt and AP.missReceipt.source
-  out.spent, out.snapshotTarget = active and active.spent or false, active and active.sample and active.sample.targetId
-  if includeTrace then
-    out.trace = {}
-    for i = max(1, traceIndex - 159), traceIndex do out.trace[#out.trace + 1] = table.clone(trace[(i - 1) % 160 + 1]) end
-  end
-  return out
 end
 
 if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
@@ -2666,7 +2578,8 @@ for _, who in ipairs(Players:GetPlayers()) do
 end
 
 -- startup
-env.AutoParryLabDiagnostics, env.AutoParryLabStop, env.AutoParryLabStats = D, Runtime.stop, Runtime.stats
+env.AutoParryLabDiagnostics, env.AutoParryLabStats = nil, nil
+env.AutoParryLabStop = Runtime.stop
 D.ready, D.phase, lastParry = true, "running", workspace:GetAttribute("LastParryAt")
 Game.bindTraining()
 Game.resolveTransport()
