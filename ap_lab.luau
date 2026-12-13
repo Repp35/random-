@@ -31,7 +31,7 @@ local CONFIG = {
   cooldownGrace = 0.15,
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
-  muteSwordSounds = false,
+  muteSwordSounds = true,
   trainGap = 0.03,
   serverWindowAllowance = 0.15, -- Server noob allowance; never infer it from cooldown.
   maxFrameCompensation = 0.1,
@@ -407,7 +407,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.14-LatencyOnly", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.15-MuteSword", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
