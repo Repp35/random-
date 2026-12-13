@@ -26,6 +26,7 @@ end
 local CONFIG = {
   autoUpdateInterval = 15,
   spamCps = 50,
+  apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
   cooldownGrace = 0.15,
@@ -410,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.17-ActivationRange", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.18-SharedRangeAPGap", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1115,9 +1116,18 @@ function Game.nativePressGate(a, now)
   if #clicks >= limit then return "native-capacity" end
 end
 
+function AP:clickReadyAt(a)
+  local last = self.lastClickAt or -INF
+  if a and finite(a.LastDeflectCallAt) then last = max(last, a.LastDeflectCallAt) end
+  return last + CONFIG.apClickGap
+end
+
 function Game.deflect(a, origin, fierce)
   if mode == "training" then
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return false end
+    local now = clock()
+    if now < AP:clickReadyAt(nil) then return false, "ap-click-gap" end
+    AP.lastClickAt = now
     tap:Fire()
     return true
   end
@@ -1145,7 +1155,16 @@ function Game.deflect(a, origin, fierce)
     return false, gate
   end
   local previous = Game.lastClientClick(a)
-  if origin == "spam" then S.spamAttempts = S.spamAttempts + 1 end
+  if origin == "spam" then
+    S.spamAttempts = S.spamAttempts + 1
+  else
+    local now = clock()
+    if now < AP:clickReadyAt(a) then
+      D.lastPressGateReason = "ap-click-gap"
+      return false, "ap-click-gap"
+    end
+    AP.lastClickAt = now
+  end
   a:Deflect()
   if origin ~= "spam" and D.decisionReadyAt then D.inputDelayMs = (clock() - D.decisionReadyAt) * 1000 end
   local current = Game.lastClientClick(a)
@@ -1633,7 +1652,7 @@ function AP.dispatch(f, a)
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then
       return
     end
-    at = max(now, b.last + CONFIG.trainGap, lockout, trainPending)
+    at = max(now, b.last + CONFIG.trainGap, lockout, trainPending, AP:clickReadyAt(nil))
   else
     if f ~= match or Game.observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then
       return
@@ -1646,22 +1665,24 @@ function AP.dispatch(f, a)
       D.status = "aguardando entrada nativa: " .. tostring(D.lastPressGateReason)
       return
     end
-    at = now
+    at = max(now, AP:clickReadyAt(a))
   end
+  D.apClickGapMs, D.apClickWaitMs = CONFIG.apClickGap * 1000, max(0, at - now) * 1000
   if at > now then
+    D.status = "aguardando intervalo do AP"
     Runtime.schedule(at)
     return
   end
   local shot = training and reserve(f, now, Game.server()) or AP:reserve(now, Game.server())
-  local ok, result
+  local ok, result, reason
   if training then
-    ok, result = pcall(Game.deflect, a)
+    ok, result, reason = pcall(Game.deflect, a)
     D.trainingTransport = "TouchTap"
-    if ok then
+    if ok and result then
       trainPending = now + T.MissCooldown
     end
   else
-    ok, result = pcall(Game.deflect, a)
+    ok, result, reason = pcall(Game.deflect, a)
   end
   if not ok then
     release(f, shot)
@@ -1669,9 +1690,12 @@ function AP.dispatch(f, a)
     Runtime.report(result)
     return
   end
-  if not training and result == false then
+  if result == false then
     release(f, shot)
     D.status = "defesa nao admitida"
+    if reason == "ap-click-gap" then
+      Runtime.schedule(AP:clickReadyAt(training and nil or a))
+    end
     return
   end
   if training then
@@ -1923,6 +1947,11 @@ function AS.closeEntry(_, now, target)
   end
 end
 
+function AS.activationReach(ownRange, otherRange)
+  local fullRadius = ownRange + otherRange + H.kill
+  return min(CONFIG.clashActivationMaxDistance, fullRadius * CONFIG.clashActivationRadiusFactor), fullRadius
+end
+
 function AS.reciprocalEntry(a, now, target)
   local entry, s = AS.entry, match.sample
   if target ~= uid or not entry or not AS.ownAt or now - entry.at > entry.lifetime
@@ -1933,7 +1962,7 @@ function AS.reciprocalEntry(a, now, target)
   local who, other = Game.liveOpponent(entry.partner)
   if not who then return end
   local ownRange = Game.range()
-  local reach = min(CONFIG.clashActivationMaxDistance, (ownRange + Game.range(who) + H.kill) * CONFIG.clashActivationRadiusFactor)
+  local reach = AS.activationReach(ownRange, Game.range(who))
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
   local lead = AS.windowLead(a, now)
@@ -1954,7 +1983,7 @@ function AS.predictedEntry(a, now, target)
   local who, other = Game.liveOpponent(target)
   if not who then return end
   local ownRange, otherRange = Game.range(), Game.range(who)
-  local reach = ownRange + otherRange + H.kill
+  local reach = AS.activationReach(ownRange, otherRange)
   local distance = (root.Position - other.Position).Magnitude
   if distance > reach then return end
   local lead = AS.windowLead(a, now)
@@ -2172,7 +2201,7 @@ function AS:admit(a, now)
   if (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then return reject("flight-unavailable") end
   AS.read(now)
   local outside = false
-  D.spamEntryDistance, D.spamEntryPlayerReach, D.spamEntryGate = nil, nil, nil
+  D.spamEntryDistance, D.spamEntryPlayerReach, D.spamEntryGate, D.spamEntryFullRadius = nil, nil, nil, nil
   for _, gate in ipairs(self.activationGates) do
     local entry = gate(a, now, target)
     if entry and finite(entry.partner) and entry.partner ~= uid and entry.partner ~= 0 then
@@ -2180,10 +2209,8 @@ function AS:admit(a, now)
       if who and other then
         -- The 5-stud receipt measures ball distance, not player separation.
         -- All proposals must also satisfy a current player-to-player range.
-        local fullRadius = Game.range() + Game.range(who) + H.kill
-        local reach = gate == AS.reciprocalEntry
-          and min(CONFIG.clashActivationMaxDistance, fullRadius * CONFIG.clashActivationRadiusFactor)
-          or fullRadius
+        local reach, fullRadius = AS.activationReach(Game.range(), Game.range(who))
+        D.spamEntryFullRadius = fullRadius
         local delta = root.Position - other.Position
         local distanceSq = delta:Dot(delta)
         D.spamEntryDistance, D.spamEntryPlayerReach, D.spamEntryGate = sqrt(distanceSq), reach, entry.reason
