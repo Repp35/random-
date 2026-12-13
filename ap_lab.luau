@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.27-RemoteSpam125", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.28-SpamClock", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -2296,7 +2296,24 @@ function Spam.playerDied(who)
 end
 
 function Spam.stopMotor()
+  local timer = Spam.state.motorTimer
+  Spam.state.motorTimer = nil
   Spam.state.nextAt, Spam.state.motorEpoch, Spam.state.inStep = nil, nil, nil
+  if timer then pcall(task.cancel, timer) end
+end
+
+function Spam.scheduleMotor(epoch, delay)
+  local state = Spam.state
+  if not running or state.motorEpoch ~= epoch or not state.ability or state.motorTimer then return end
+  state.motorTimer = task.delay(max(0, delay), function()
+    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch then return end
+    state.motorTimer = nil
+    Spam.tick(true)
+    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch or not state.ability then return end
+    local remaining = state.nextAt - clock()
+    -- Never spin on a due slot if another evaluation is busy.
+    Spam.scheduleMotor(epoch, remaining > 0 and remaining or 1 / CONFIG.spamCps)
+  end)
 end
 
 function Spam.startMotor(a)
@@ -2314,6 +2331,8 @@ function Spam.startMotor(a)
   Spam.state.sampleCalls = S.spamCalls
   Spam.state.fakeBaseline = S.nativeFakePresses
   D.spamFakePresses = 0
+  D.spamScheduler = "clock timer"
+  Spam.scheduleMotor(spamEpoch, 0)
 end
 
 function Spam.step(validate)
@@ -2599,7 +2618,6 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     end
   end
   Runtime.wake()
-  Spam.tick(true)
 end))
 
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
