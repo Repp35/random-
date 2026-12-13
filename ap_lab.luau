@@ -410,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.6-SpamCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.7-SpamCadence", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1072,7 +1072,10 @@ function Game.bindPressObserver(a)
       if value == 1 then AP:observePress(self, clock()) end
       if value == 1 and Spam.state.ability == self then
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
-        D.lastSpamLocalRequestAt = clock()
+        local now, state = clock(), Spam.state
+        D.spamLastNativeGapMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000 or nil
+        D.spamMaxNativeGapMs = max(D.spamMaxNativeGapMs or 0, D.spamLastNativeGapMs or 0)
+        state.lastNativeAt, D.lastSpamLocalRequestAt = now, now
       elseif value == 0 then
         S.nativeFakePresses = S.nativeFakePresses + 1
         D.lastNativeFakeAt = clock()
@@ -2189,38 +2192,72 @@ function Spam.playerDied(who)
 end
 
 function Spam.stopMotor()
-  Spam.state.nextAt, Spam.state.motorEpoch = nil, nil
+  Spam.state.nextAt, Spam.state.motorEpoch, Spam.state.inStep = nil, nil, nil
 end
 
 function Spam.startMotor(a)
+  local now = clock()
   D.spamNominalCps, D.spamEffectiveTargetCps = CONFIG.spamCps, CONFIG.spamCps
   D.spamInputMethod, D.spamMeasuredCps, D.spamAttemptCps = "native Deflect", 0, 0
   D.spamLastCallGapMs, D.spamMaxCallGapMs = nil, 0
-  Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, clock()
-  Spam.state.sampleAt, Spam.state.sampleAttempts = clock(), S.spamAttempts
+  D.spamLastNativeGapMs, D.spamMaxNativeGapMs = nil, 0
+  D.spamTargetGapMs, D.spamSkippedSlots, D.spamMaxLatenessMs = 1000 / CONFIG.spamCps, 0, 0
+  D.spamGapOverTargetCount, D.spamRejectedAttempts = 0, 0
+  D.lastSpamLocalRequestAt = nil
+  Spam.state.motorEpoch, Spam.state.nextAt = spamEpoch, now
+  Spam.state.sampleAt, Spam.state.sampleAttempts = now, S.spamAttempts
   Spam.state.sampleCalls = S.spamCalls
 end
 
-function Spam.step()
-  local state = Spam.state
-  if not running or busy or state.motorEpoch ~= spamEpoch or not state.ability then return end
+function Spam.step(validate)
+  local state, epoch = Spam.state, spamEpoch
+  if not running or busy or state.inStep or state.motorEpoch ~= epoch or not state.ability then return end
   local now, interval = clock(), 1 / CONFIG.spamCps
-  if now < state.nextAt then return end
-  -- Keep cadence phase, discard late backlog and never anticipate a click.
-  state.nextAt = max(state.nextAt + interval, now + interval * 0.5)
+  local lead = min(interval * 0.25, frame * 0.5)
+  if now + lead < state.nextAt or (state.lastAt and now - state.lastAt < interval * 0.5) then return end
+  state.inStep = true
+  -- An independent simulation tick must revalidate the same exit gates.
+  if validate and AS.checkStop(now) then return end
+  if not running or state.motorEpoch ~= epoch or not state.ability then return end
+  if busy then state.inStep = nil; return end
+  now = clock()
+  local due = state.nextAt
+  local late = max(0, now - due)
+  local skipped = floor(late / interval)
+  -- Maintain the absolute cadence. Never replay missed slots or send a burst.
+  state.nextAt = due + (skipped + 1) * interval
+  D.spamSkippedSlots = D.spamSkippedSlots + skipped
+  D.spamMaxLatenessMs = max(D.spamMaxLatenessMs, late * 1000)
   D.spamLastCallGapMs = state.lastAt and (now - state.lastAt) * 1000 or nil
   D.spamMaxCallGapMs = max(D.spamMaxCallGapMs, D.spamLastCallGapMs or 0)
+  if state.lastAt and now - state.lastAt > interval + 0.0005 then
+    D.spamGapOverTargetCount = D.spamGapOverTargetCount + 1
+  end
   state.lastAt = now
-  local ok, err = pcall(Game.deflect, state.ability, "spam")
+  local ok, admitted = pcall(Game.deflect, state.ability, "spam")
+  if state.motorEpoch ~= epoch then return end
+  state.inStep = nil
   if not ok then
     S.transportErrors = S.transportErrors + 1
-    Runtime.report(err)
+    Runtime.report(admitted)
     Spam.stop("runtime-error")
-  elseif now - state.sampleAt >= 0.5 then
+    return
+  end
+  if not admitted then D.spamRejectedAttempts = D.spamRejectedAttempts + 1 end
+  if now - state.sampleAt >= 0.5 then
     local elapsed = now - state.sampleAt
     D.spamAttemptCps = (S.spamAttempts - state.sampleAttempts) / elapsed
     D.spamMeasuredCps = (S.spamCalls - state.sampleCalls) / elapsed
     state.sampleAt, state.sampleAttempts, state.sampleCalls = now, S.spamAttempts, S.spamCalls
+  end
+end
+
+function Spam.tick(validate)
+  local epoch = spamEpoch
+  local ok, err = pcall(Spam.step, validate)
+  if not ok then
+    Runtime.report(err)
+    if spamEpoch == epoch and Spam.state.ability then Spam.stop("runtime-error") end
   end
 end
 
@@ -2326,13 +2363,7 @@ Runtime.wake = function()
     pending = false
     Runtime.queue()
   end
-  if running then
-    local motorOK, motorError = pcall(Spam.step)
-    if not motorOK then
-      Runtime.report(motorError)
-      Spam.stop("runtime-error")
-    end
-  end
+  if running then Spam.tick(false) end
 end
 
 Runtime.stats = function(includeTrace)
@@ -2428,6 +2459,12 @@ Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Runt
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
+-- A second scheduler phase gives due clicks a chance before the next
+-- Heartbeat evaluator; shared deadlines and the spacing guard prevent duplicates.
+Runtime.track(Run.PreSimulation:Connect(function()
+  Spam.tick(true)
+end))
+
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   -- wake() checks the exit gate before evaluation, including when busy.
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
