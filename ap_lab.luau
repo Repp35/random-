@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 80,
+  spamCps = 50,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
   cooldownGrace = 0.15,
