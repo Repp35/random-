@@ -47,6 +47,7 @@ local CONFIG = {
   clashRecent = 0.7,
   clashTargetAge = 1.75,
   clashActivationMaxDistance = 40,
+  clashActivationRadiusFactor = 1.1,
 }
 
 -- helpers
@@ -409,7 +410,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.3-NativeDeflect", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.4-ActivationGates", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1830,7 +1831,7 @@ function AP.evaluate()
   end
 end
 
--- AS: two independent activation gates; exits only evaluate an active spam.
+-- AS: independent activation proposals; shared validation and binary lifecycle.
 
 function AS:forget()
   self.lastHit, self.entry, self.cooldown = nil, nil, nil
@@ -1869,34 +1870,72 @@ function AS.read(now)
   end
 end
 
-function AS.localClash(a, now)
+function AS.windowLead(a, now)
+  local w = Game.deflectWindow(match.sample.speed, false)
+  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
+  if w <= margin then return end
+  local attempt = AP.attempt
+  local remaining = attempt and attempt.ability == a and not attempt.predicted and min(w, attempt.untilAt - now) or w
+  return min(1, max(0, ping + remaining - margin))
+end
+
+function AS.closeEntry(_, now, target)
+  local close = Game.closeTargetReceipt
+  if target == uid and close and now - close.at <= CONFIG.closeReceiptAge + AP:padding()
+    and close.ball == ball and close.character == player.Character then
+    return { partner = close.previousTarget, reason = "close-target-transition", reach = CONFIG.closeTargetSpamDistance }
+  end
+end
+
+function AS.reciprocalEntry(a, now, target)
   local entry, s = AS.entry, match.sample
-  if not entry or not AS.ownAt or now - entry.at > entry.lifetime
+  if target ~= uid or not entry or not AS.ownAt or now - entry.at > entry.lifetime
     or now - AS.ownAt > CONFIG.clashTargetAge
     or AS.by ~= entry.partner or AS.target ~= uid
     or not finite(AS.stamp) or now - AS.parryClock < -0.02
-    or now - AS.parryClock > CONFIG.clashTargetAge
-    or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then return end
+    or now - AS.parryClock > CONFIG.clashTargetAge then return end
   local who, other = Game.liveOpponent(entry.partner)
   if not who then return end
   local ownRange = Game.range()
-  local reach = min(CONFIG.clashActivationMaxDistance, ownRange + Game.range(who) + H.kill)
+  local reach = min(CONFIG.clashActivationMaxDistance, ownRange + Game.range(who) + H.kill) * CONFIG.clashActivationRadiusFactor
   local delta = root.Position - other.Position
   if delta:Dot(delta) > reach * reach then return end
-  local w = Game.deflectWindow(s.speed, false)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
-  local remaining = w
-  local attempt = AP.attempt
-  if attempt and attempt.ability == a and not attempt.predicted then
-    remaining = min(remaining, attempt.untilAt - now)
-  end
-  local lead = max(0, ping + remaining - margin)
+  local lead = AS.windowLead(a, now)
+  if not lead then return end
   local impact = AP.forecast(match, Game.server() - s.serverTime, root.Position, Game.rootVelocity(), ownRange, min(1, lead), H)
-  D.spamEntryReach, D.spamEntryImpactMs = reach, impact and impact * 1000 or nil
   if impact and impact <= lead then
-    return { partner = entry.partner, reason = "confirmed-reciprocal-contact" }
+    return { partner = entry.partner, reason = "confirmed-reciprocal-contact", reach = reach, impact = impact }
   end
 end
+
+function AS.predictedEntry(a, now, target)
+  local s, hit = match.sample, AS.lastHit
+  if target == uid or AS.by ~= uid or AS.target ~= target
+    or not AS.ownAt or now - AS.ownAt > CONFIG.clashTargetAge
+    or not hit or hit.by ~= uid or now - hit.at > CONFIG.clashRecent
+    or not finite(AS.stamp) or now - AS.parryClock < -0.02
+    or now - AS.parryClock > CONFIG.clashTargetAge then return end
+  local who, other = Game.liveOpponent(target)
+  if not who then return end
+  local ownRange, otherRange = Game.range(), Game.range(who)
+  local reach = ownRange + otherRange + H.kill
+  local distance = (root.Position - other.Position).Magnitude
+  if distance > reach then return end
+  local lead = AS.windowLead(a, now)
+  if not lead then return end
+  local velocity = other.AssemblyLinearVelocity
+  local outward = AP.forecast(match, Game.server() - s.serverTime, other.Position, vector(velocity) and velocity or ZERO,
+    otherRange, min(1, lead), H)
+  if not outward then return end
+  local cycle = max(CONFIG.step, 2 * max(0, distance - ownRange - otherRange) / max(1, s.speed))
+  if finite(AS.ownCycle) then cycle = min(cycle, AS.ownCycle) end
+  local impact = outward + cycle * 0.5
+  if impact <= lead then
+    return { partner = target, reason = "predicted-return", reach = reach, impact = impact }
+  end
+end
+
+AS.activationGates = { AS.closeEntry, AS.reciprocalEntry, AS.predictedEntry }
 
 function AS.cooldownGate(a, now, sample, near)
   local state = AS.cooldown
@@ -2061,20 +2100,21 @@ function AS:admit(a, now)
   end
   if not a or not a:IsOwnerAlive() then return reject("transport-unavailable") end
   if AP:missed(a) then return reject("miss") end
-  if not root or not AP:targetConfirmed(match) then return reject("await-current-incoming-flight") end
+  local target, s = workspace:GetAttribute("GameBallTarget"), match.sample
+  if not root or not finite(target) or target == 0 or not Game.targetConfirmed(match, target) then
+    return reject("await-current-flight")
+  end
+  if (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then return reject("flight-unavailable") end
   AS.read(now)
-  local close = Game.closeTargetReceipt
-  if close and (now - close.at > CONFIG.closeReceiptAge + AP:padding()
-    or close.ball ~= ball or close.character ~= player.Character) then
-    Game.closeTargetReceipt, close = nil, nil
+  for _, gate in ipairs(self.activationGates) do
+    local entry = gate(a, now, target)
+    if entry and finite(entry.partner) and entry.partner ~= uid and entry.partner ~= 0
+      and Game.liveOpponent(entry.partner) then
+      D.spamEntryReach, D.spamEntryImpactMs = entry.reach, entry.impact and entry.impact * 1000 or nil
+      return entry
+    end
   end
-  -- Gate 1: the target returned while the ball was already within five studs.
-  if close and Game.liveOpponent(close.previousTarget) then
-    return { partner = close.previousTarget, reason = "close-target-transition" }
-  end
-  -- Gate 2: a confirmed reciprocal exchange fits the current defense window.
-  local entry = AS.localClash(a, now)
-  return entry or reject("reciprocal-contact-not-ready")
+  return reject("activation-not-ready")
 end
 
 function AS:decide(a, now)
