@@ -25,7 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 15,
-  spamCps = 100,
+  spamCps = 50,
   apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
@@ -411,7 +411,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.19-Spam100", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.0.20-NativeSpam50", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1149,10 +1149,14 @@ function Game.deflect(a, origin, fierce)
       return false
     end
   end
-  local gate = Game.nativePressGate(a, clock())
-  if gate then
-    D.lastPressGateReason = gate
-    return false, gate
+  -- Spam delegates admission and transmission entirely to native Deflect.
+  -- Keep the extra admission checks only for ordinary AP.
+  if origin ~= "spam" then
+    local gate = Game.nativePressGate(a, clock())
+    if gate then
+      D.lastPressGateReason = gate
+      return false, gate
+    end
   end
   local previous = Game.lastClientClick(a)
   if origin == "spam" then
