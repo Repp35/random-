@@ -32,7 +32,7 @@ local CONFIG = {
   cooldownGrace = 0.15,
   cooldownFast = 0.05,
   cooldownSlow = 0.05 * (250 / 150),
-  muteSwordSounds = true,
+  muteSwordSounds = false,
   reduceCosmeticVFX = true,
   trainGap = 0.03,
   serverWindowAllowance = 0.15, -- Server noob allowance; never infer it from cooldown.
@@ -2571,6 +2571,7 @@ end
 
 if type(env.AutoParryLabStop) == "function" then pcall(env.AutoParryLabStop) end
 savedSwordSounds = player:GetAttribute("Setting_SwordSounds")
+if not CONFIG.muteSwordSounds then player:SetAttribute("Setting_SwordSounds", true) end
 if CONFIG.reduceCosmeticVFX then
   savedWeaponVFX = player:GetAttribute("Setting_WeaponVFX")
   Runtime.track(player:GetAttributeChangedSignal("Setting_WeaponVFX"):Connect(Game.muteWeaponVFX))
