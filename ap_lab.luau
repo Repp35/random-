@@ -181,7 +181,7 @@ local function confirm(f, now, stamp)
   local selected
   for i = #f.shots, 1, -1 do
     local shot = f.shots[i]
-    if now - shot.at <= 2 and (stamp and shot.stamp <= stamp + 0.02 or not stamp and not shot.confirmed) then
+    if not shot.confirmed and now - shot.at <= 2 and (stamp and shot.stamp <= stamp + 0.02 or not stamp) then
       selected = shot
       if stamp then
         break
@@ -197,6 +197,10 @@ end
 
 -- cooldown
 local function returnFlight(f, old, s, id)
+  if old and finite(s.flightId) and s.flightId ~= old.flightId then
+    f.epoch, f.spent, f.shot = f.epoch + 1, false, nil
+    return true
+  end
   if
     not old
     or old.targetId ~= id
@@ -236,6 +240,7 @@ local function copyMotion(to, from)
   to.p, to.d, to.speed, to.accel, to.cap = from.p, from.d, from.speed, from.accel, from.cap
   to.curve, to.curveMax, to.axis, to.flight = from.curve, from.curveMax, from.axis, from.flight
   to.bounces, to.grace, to.oldGrace, to.possessed, to.feel = from.bounces, from.grace, from.oldGrace, from.possessed, from.feel
+  to.returning, to.returnTime = from.returning, from.returnTime
 end
 local function step(q, dt, goal, h)
   local old = q.p
@@ -247,6 +252,9 @@ local function step(q, dt, goal, h)
     toward = distance > 0.01 and offset / distance or q.d
   end
   local travel = q.speed * h.feel(distance, h.kill, q.flight, q.speed, q.feel) * dt
+  if q.returning and not free and q.flight < q.returnTime then
+    travel = min(travel, max(0, distance - 2) * dt / max(dt, q.returnTime - q.flight))
+  end
   local p
   if free then
     p = old + q.d * travel
@@ -320,6 +328,7 @@ local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stat
         s.position, s.predictDirection or (s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD), s.speed, s.accel, max(s.maxSpeed, s.speed)
       q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
       q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
+      q.returning, q.returnTime = s.returning == true, s.returnTime or 0
     end
     while index < count do
       local goal = own
@@ -412,7 +421,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.0.46-RestoreActivationRadius", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "9.1.0-WinterUpdate", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -463,7 +472,8 @@ local mutedVisuals = setmetatable({}, { __mode = "k" })
 local specs = {
   { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
   { "client", "ClientAbilities" },
-  { "clientFeel", "BallReplicator/BallFeel", false, "TryPredictParry" },
+  { "clientFeel", "BallReplicator/BallFeel", false, "IsInBlockRange" },
+  { "illusions", "Gameplay/IllusionBalls", false, "Step" },
   { "practice", "Gameplay/PracticeBot", false, "Find" },
   { "game", "Gameplay/GameBall", "GameBall", "GetKillDistance", "GetBaseSpeed", "GetMaxSpeed", "IsInClash", "GetClashMinWindow", "ApplyClashPressure" },
   { "data", "GameData", "GameData", "GetFallback" },
@@ -481,6 +491,22 @@ local budgets = { match = budget(), training = budget() }
 -- RUNTIME: one scheduler, one reentrant evaluator and one cleanup owner.
 
 function Game.server() return workspace:GetServerTimeNow() end
+
+function Game.frozenUntil()
+  local untilAt = player:GetAttribute("IllusionFrozenUntil")
+  return finite(untilAt) and untilAt > Game.server() and untilAt or nil
+end
+
+function Game.windowAllowance()
+  return workspace:GetAttribute("RankedServer") and 0 or CONFIG.serverWindowAllowance
+end
+
+function Game.oldFlight(id)
+  local current = workspace:GetAttribute("GameBallFlight")
+  if not finite(id) or not finite(current) then return false end
+  local behind = (current - id) % 4294967296
+  return behind > 0 and behind < 2147483648
+end
 
 function Runtime.log() end
 
@@ -869,6 +895,8 @@ function Game.acceptMatch(s, source)
     or (s.curveAxis ~= nil and not vector(s.curveAxis))
     or (s.bouncesLeft ~= nil and (not finite(s.bouncesLeft) or s.bouncesLeft < 0 or s.bouncesLeft % 1 ~= 0))
     or (s.flightTime ~= nil and s.flightTime ~= INF and (not finite(s.flightTime) or s.flightTime < 0))
+    or not finite(s.flightId) or s.flightId % 1 ~= 0 or s.flightId < 0 or s.flightId > 4294967295
+    or not finite(s.returnTime) or s.returnTime < 0
   then
     S.rejectedPackets = S.rejectedPackets + 1
     return false
@@ -881,6 +909,7 @@ function Game.acceptMatch(s, source)
     return false
   end
   D.packetAgeMs, D.matchStateSource = (stamp - s.serverTime) * 1000, source
+  D.flightId, D.returning, D.returnTimeMs = s.flightId, s.returning == true, s.returnTime * 1000
   if s.targetId == uid and (not old or old.targetId ~= uid) then
     D.targetPacketAt = clock()
   end
@@ -970,14 +999,16 @@ function Game.trainingEvent(kind, a, owner)
   Runtime.wake()
 end
 
-function Game.matchMiss(nonfatal, lastDeflector)
+function Game.matchMiss(nonfatal, lastDeflector, flightId)
   if running and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
+    if Game.oldFlight(flightId) then return end
     local a = Game.blockAbility()
     AP.missReceipt = {
       ability = a, character = player.Character, at = clock(),
       flightStamp = match.sample and match.sample.serverTime or -INF,
       parryStamp = workspace:GetAttribute("LastParryAt"),
       source = "BallMiss", attempted = false, nonfatal = nonfatal == true,
+      flightId = flightId,
     }
     D.missSource, D.missReceivedAt = "BallMiss", AP.missReceipt.at
     D.missNonfatal, D.missLastDeflector = nonfatal == true, lastDeflector
@@ -1000,6 +1031,71 @@ function Game.bindRemote(key, object, callback)
   Runtime.bind(key, object, object and object.OnClientEvent, callback)
 end
 
+Game.illusionShots = {}
+
+function Game.illusionEvent(kind, value)
+  if kind == "clear" then
+    table.clear(Game.illusionShots)
+  elseif kind == "end" then
+    Game.illusionShots[value] = nil
+  elseif kind == "spawn" and type(value) == "table" then
+    local ownRoot = child(player.Character, "HumanoidRootPart")
+    for _, shot in pairs(value) do
+      if type(shot) == "table" and finite(shot.Id) and shot.Part == ownRoot and ownRoot
+        and vector(shot.Origin) and vector(shot.Dir) and finite(shot.Speed) and shot.Speed > 0 then
+        Game.illusionShots[shot.Id] = {
+          Pos = shot.Origin, Dir = shot.Dir, Speed = shot.Speed, Age = 0,
+          Part = ownRoot, at = clock() - min(ping, 1),
+        }
+      end
+    end
+  end
+  Runtime.queue()
+end
+
+function Game.evaluateIllusions(a, now)
+  if not Game.illusions or not a or not a:IsOwnerAlive() or AP:missed(a) then return false end
+  local earliest, speed
+  local radius = Game.range()
+  for id, shot in pairs(Game.illusionShots) do
+    if shot.Part ~= root or shot.Age >= Game.illusions.MAX_LIFE then
+      Game.illusionShots[id] = nil
+    else
+      local elapsed = min(max(0, now - shot.at), Game.illusions.MAX_LIFE - shot.Age)
+      local distance
+      while elapsed > 0.000001 do
+        local dt = min(CONFIG.step, elapsed)
+        local _, separation = Game.illusions.Step(shot, root.Position, dt)
+        distance = separation
+        elapsed = elapsed - dt
+      end
+      shot.at = now
+      local impact = distance and distance <= radius and 0 or nil
+      local work, future = table.clone(shot), 0
+      local lead = ping + CONFIG.naturalLead + Game.frameBudget()
+      while not impact and future < min(1, lead + Game.frameBudget() * 2) do
+        local dt = CONFIG.step
+        future = future + dt
+        local goal = root.Position + Game.rootVelocity() * min(future, 0.12)
+        local _, separation = Game.illusions.Step(work, goal, dt)
+        if separation <= radius then impact = future end
+      end
+      if impact and (not earliest or impact < earliest) then earliest, speed = impact, shot.Speed end
+    end
+  end
+  D.illusionImpactMs = earliest and earliest * 1000 or nil
+  if not earliest or not a:IsAvailable(true) or now < AP:clickReadyAt(a) then return false end
+  local lead = ping + min(CONFIG.naturalLead + Game.frameBudget(), Game.deflectWindow(speed, false) * CONFIG.apWindowFactorMax)
+  if earliest > lead then return false end
+  local ok, sent = pcall(Game.deflect, a, "illusion")
+  if not ok then Runtime.report(sent); return false end
+  if not sent then return false end
+  lastManual, lastManualClick = a.LastDeflectCallAt, Game.lastClientClick(a)
+  S.calls, S.illusionCalls = S.calls + 1, (S.illusionCalls or 0) + 1
+  D.status = "defesa de ilusao solicitada"
+  return true
+end
+
 function Game.bindTraining()
   local folder = path(RS, "Training/Remotes")
   local state, event = child(folder, "BallState"), child(folder, "Event")
@@ -1012,6 +1108,7 @@ function Game.bindTraining()
   Game.bindRemote("trainState", state, Game.trainingState)
   Game.bindRemote("trainEvent", event, Game.trainingEvent)
   Game.bindRemote("miss", path(RS, "Remotes/BallMiss"), Game.matchMiss)
+  Game.bindRemote("illusions", path(RS, "Remotes/IllusionShot"), Game.illusionEvent)
   D.trainingReady = not not (state and event and remote(block))
 end
 
@@ -1126,6 +1223,13 @@ Game.pressObservers = setmetatable({}, { __mode = "k" })
 
 function Game.bindPressObserver(a)
   if Game.pressObservers[a] or type(a.SendPress) ~= "function" then return end
+  Runtime.hook(a, "Deflect", function(self)
+    -- The winter client no longer publishes PendingPressAt or predicts resets.
+    -- Observe availability before Deflect changes the local cooldown.
+    AP.nativePress = { ability = self, ready = self:IsAvailable(true), click = Game.lastClientClick(self) }
+  end, function(self)
+    if AP.nativePress and AP.nativePress.ability == self then AP.nativePress = nil end
+  end)
   local original, own = a.SendPress, rawget(a, "SendPress")
   local function finish(self, value, ...)
     if running then
@@ -1191,6 +1295,7 @@ function Game.deflect(a, origin, fierce)
     return true
   end
   if not running or not a or Game.blockAbility() ~= a then return false end
+  if Game.frozenUntil() then return false, "illusion-frozen" end
   if origin == "fierce" then
     if not AP:rescueEvidence(a, clock()) or not AP:targetConfirmed(match)
       or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
@@ -1199,8 +1304,10 @@ function Game.deflect(a, origin, fierce)
     return true
   end
   if AP:missed(a) then return false end
-  if origin ~= "spam" and not AP:pressReady(a) then return false end
-  if origin ~= "spam" and AP.attempt and AP.attempt.ability == a and not AP.attempt.predicted
+  if origin == "illusion" then
+    if not a:IsOwnerAlive() or not a:IsAvailable(true) then return false end
+  elseif origin ~= "spam" and not AP:pressReady(a) then return false end
+  if origin ~= "spam" and origin ~= "illusion" and AP.attempt and AP.attempt.ability == a
     and not a:IsAvailable(true) and AP.contactSample == match.sample and AP.contactAt then
     local endAt = AP.attempt.untilAt + ping - Game.uncertainty(false)
     if AP.contactAt > endAt then
@@ -1251,11 +1358,18 @@ end
 function Game.parryConfirm()
   S.serverParryEvents = S.serverParryEvents + 1
   if Spam.state.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
+  local a = Game.blockAbility()
+  if a then
+    if confirm(match, clock()) then S.confirmations = S.confirmations + 1 end
+    AP.attempt, AP.missReceipt, Game.cooldownReceipt = nil, nil, nil
+    D.missLockout = false
+  end
   Runtime.queue()
 end
 
-function Game.clashHit(position, by)
+function Game.clashHit(position, by, speed, flightId)
   if not running then return end
+  if Game.oldFlight(flightId) then return end
   AS:hit(position, by, clock())
   Runtime.queue()
 end
@@ -1309,21 +1423,8 @@ function Game.cooldownState(a)
 end
 
 function Game.readSpamCooldown(a, now)
-  local state = Game.cooldownState(a)
   local direct = finite(a.Cooldown) and max(0, a.Cooldown) or 0
-  local deferred = finite(a.PredictedResetUntil) and now < a.PredictedResetUntil
-  if not deferred and finite(a.HeldServerCooldown) and a.HeldServerCooldown > 0 then
-    if finite(a.HeldServerCooldownAt) then
-      direct = max(direct, a.HeldServerCooldown - max(0, now - a.HeldServerCooldownAt))
-    else
-      if state.heldValue ~= a.HeldServerCooldown then state.heldValue, state.heldAt = a.HeldServerCooldown, now end
-      direct = max(direct, a.HeldServerCooldown - max(0, now - state.heldAt))
-    end
-  else
-    state.heldValue, state.heldAt = nil, nil
-  end
-  -- A confirmed server cooldown is distinct from the speculative held
-  -- cooldown created by local parry prediction.
+  -- Cooldown now changes directly; speculative held cooldowns were removed.
   local receipt = Game.cooldownReceipt
   local replicated = receipt and receipt.ability == a and max(0, receipt.untilAt - now) or 0
   local remaining = max(direct, replicated)
@@ -1421,6 +1522,7 @@ function Game.maintenance()
 end
 
 function Game.resetMatch()
+  table.clear(Game.illusionShots)
   Game.closeTargetReceipt = nil
   Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   Spam.reset()
@@ -1525,14 +1627,12 @@ end
 function AP:observePress(a, now)
   local call = a.LastDeflectCallAt
   if not finite(call) or (self.attempt and self.attempt.call == call) then return end
-  local pending, pressed = a.PendingPredictUntil, a.PendingPressAt
-  local freshWindow = finite(pending) and pending > now and finite(pressed) and pressed >= call
-  local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil > now and a:IsAvailable(true)
-  if not freshWindow and not predicted then return end
+  local press = self.nativePress
+  if not press or press.ability ~= a or not press.ready
+    or Game.lastClientClick(a) == press.click then return end
   self.attempt = {
     ability = a, character = player.Character, call = call,
-    untilAt = freshWindow and pending or call + self:window(),
-    predicted = predicted,
+    untilAt = call + self:window(),
   }
 end
 
@@ -1553,21 +1653,16 @@ function AP:observeWindow(a, now)
     self.attempt = nil
     return
   end
-  local predicted = finite(a.PredictedResetUntil) and a.PredictedResetUntil > now
-  window.predicted = predicted
-  if finite(a.PendingPredictUntil) and a.PendingPredictUntil > now then return end
-  if predicted then return end
   if a:IsAvailable(true) then
     self.attempt = nil
     if match.shot and not match.shot.confirmed then release(match, match.shot) end
     return
   end
   if now < window.untilAt then
-    self.attempt = nil
     return
   end
   -- Allow the press/confirmation round trip to finish before classifying the lost window.
-  if now < window.untilAt + CONFIG.serverWindowAllowance + self:padding() then return end
+  if now < window.untilAt + Game.windowAllowance() + self:padding() then return end
   self.attempt = nil
   if self:missed(a) then return end
   self.missReceipt = {
@@ -1598,7 +1693,7 @@ end
 
 function AP:reserve(at, stamp)
   local shot = reserve(match, at, stamp)
-  shot.expires = at + self:window() + CONFIG.serverWindowAllowance + self:padding()
+  shot.expires = at + self:window() + Game.windowAllowance() + self:padding()
   return shot
 end
 
@@ -1608,6 +1703,9 @@ function Game.targetConfirmed(f, id)
     or workspace:GetAttribute("GameBallTarget") ~= id
     or not s or s.targetId ~= id or s.locked
     or not Game.fresh(s, clock(), Game.server()) then return false end
+  local flightId = workspace:GetAttribute("GameBallFlight")
+  if finite(flightId) and s.flightId ~= flightId then return false end
+  if Game.frozenUntil() then return false end
   local lastParryAt = workspace:GetAttribute("LastParryAt")
   if (finite(lastParryAt) and s.serverTime < lastParryAt)
     or (id == uid and s.serverTime <= (f.departureFloor or -INF)) then return false end
@@ -1697,6 +1795,8 @@ function AP:pressReady(a)
     reason = "owner-unavailable"
   elseif self:missed(a) then
     reason = "miss"
+  elseif Game.frozenUntil() then
+    reason = "illusion-frozen"
   elseif not self:targetConfirmed(match) then
     reason = "target-unconfirmed"
   end
@@ -1808,6 +1908,12 @@ function AP.evaluate()
     red = Game.readMatch()
     Game.observeParry()
     f, a = match, Game.blockAbility()
+    local frozenUntil = Game.frozenUntil()
+    if frozenUntil then
+      if Spam.state.ability then Spam.stop("illusion-frozen") end
+      AP.pause("congelado por ilusao", now + max(0, frozenUntil - Game.server()))
+      return
+    end
     if red and D.evaluatedTargetSignal ~= D.targetSignalId then
       D.evaluatedTargetSignal = D.targetSignalId
       D.signalToEvaluationMs = D.targetObservedAt and (clock() - D.targetObservedAt) * 1000 or nil
@@ -1833,6 +1939,7 @@ function AP.evaluate()
     local recoveryAt
     if a then
       AP:observeWindow(a, now)
+      if Game.evaluateIllusions(a, now) then return end
       if AP:missed(a) then
         if Spam.state.ability then Spam.stop("miss") end
         local receipt = AP.missReceipt
@@ -2000,7 +2107,7 @@ function AS.windowLead(a, now)
   local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
   if w <= margin then return end
   local attempt = AP.attempt
-  local remaining = attempt and attempt.ability == a and not attempt.predicted and min(w, attempt.untilAt - now) or w
+  local remaining = attempt and attempt.ability == a and min(w, attempt.untilAt - now) or w
   return min(1, max(0, ping + remaining - margin))
 end
 
@@ -2070,6 +2177,8 @@ function AS.flightExit(_, now, context)
   local uncertain
   if not Game.fresh(s, now, stamp) then
     uncertain = "flight-stale"
+  elseif finite(workspace:GetAttribute("GameBallFlight")) and s.flightId ~= workspace:GetAttribute("GameBallFlight") then
+    uncertain = "flight-id-transition"
   elseif finite(lastParryAt) and s.serverTime < lastParryAt then
     uncertain = "flight-before-latest-parry"
   elseif s.targetId ~= target then
@@ -2116,7 +2225,7 @@ function AS.windowExit(a, now, context)
       return "incoming-outside-window"
     end
     local attempt = AP.attempt
-    if attempt and attempt.ability == a and not attempt.predicted then
+    if attempt and attempt.ability == a then
       local remaining = attempt.untilAt - now + ping
       if impact > max(0, remaining - margin) then return "window-will-expire" end
     end
@@ -2134,7 +2243,7 @@ function AS.windowExit(a, now, context)
     local earliestReturn = separation / speedCap + outwardTime
     D.spamGateReturnMs = earliestReturn * 1000
     local attempt = AP.attempt
-    if attempt and attempt.ability == a and not attempt.predicted
+    if attempt and attempt.ability == a
       and earliestReturn > max(0, attempt.untilAt - now + ping - margin) then
       return "window-will-expire"
     end
@@ -2170,6 +2279,7 @@ function AS.exitReason(a, now)
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
   if AP:missed(a) then return "confirmed-miss" end
+  if Game.frozenUntil() then return "illusion-frozen" end
   local target = workspace:GetAttribute("GameBallTarget")
   if target ~= uid and target ~= Spam.state.partnerId then
     return "exchange-changed"
@@ -2505,7 +2615,7 @@ Runtime.track(workspace:GetAttributeChangedSignal("MatchStatus"):Connect(functio
   Runtime.queue()
   task.defer(Runtime.applyUpdate)
 end))
-for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget" }) do
+for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallFlight", "RankedServer" }) do
   Runtime.track(workspace:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
 -- Sample once at the target transition, never when the ball approaches later.
@@ -2556,7 +2666,7 @@ Runtime.track(workspace.ChildRemoved:Connect(function(object)
   if object.Name == "BallData" then Game.bindSpamExitSignals(); Game.invalidateClash()
   elseif object.Name == "GameBall" then Game.invalidateClash() end
 end))
-for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry" }) do
+for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUntil" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
 -- One motor opportunity per frame, after the native render-phase update.

@@ -1,3 +1,30 @@
+# AP Lab: compatibilidade com o evento de inverno (9.1.0)
+
+Base: `8f3b4a427608179126c457d6e84b7c7858add693`, branch `main` de `Repp35/random-`.
+Referência atual: `SrcDump__EVENTO_Bola_Fantasma_1.zip` fornecido pelo usuário.
+A comparação foi feita por leitura dos scripts; diferenças de nomes gerados pelo decompilador foram separadas das mudanças de comportamento.
+
+| Mudança observada no jogo | Adaptação no AP Lab |
+| --- | --- |
+| `BallFeel.TryPredictParry`, `BallReplicator.PredictDeflect` e `CancelPredictedDeflect` removidos | O carregamento valida `IsInBlockRange`, que existe no novo módulo, e deixa de exigir a API removida. |
+| `PendingPressAt`, `PendingPredictUntil`, `PredictedResetUntil` e cooldown retido removidos do Deflect | A janela é estimada somente quando uma chamada nativa disponível admite um clique e chama `SendPress(1)`. Chamadas na fila não renovam o prazo. O cooldown é lido diretamente e pelas confirmações nativas. |
+| Snapshot agora inclui `flightId`, `returning`, `returnTime` e `clashBend` | O `Decode` atual do jogo continua sendo usado. O identificador e o tempo de retorno são validados; mudanças de voo liberam a reserva anterior, mesmo sem troca de alvo. |
+| `GameBallFlight` publicado pelo servidor e IDs nos eventos de hit/miss | Cliques exigem snapshot coerente com o voo atual; eventos comprovadamente antigos são ignorados com comparação modular de 32 bits. Eventos novos podem chegar antes do atributo. |
+| Retorno mínimo do clash e limitação de deslocamento antes de `returnTime` | A reconstrução física, a simulação futura e seus caches levam a limitação de deslocamento em conta, seguindo `SimulateFrom`. A direção recebida já contém a curva física; a curva visual `clashBend` não substitui a trajetória do servidor. |
+| Confirmação de parry sem reset previsto no cliente | O evento nativo confirma tentativas e limpa janela, miss e cooldown confirmado pendentes. |
+| `IllusionShot` cria projéteis fora do alvo da bola principal | O remote `IllusionShot` acompanha spawn/end/clear apenas dos projéteis destinados ao personagem local. A previsão usa `IllusionBalls.Step`; a defesa continua chamando `Deflect` nativo e respeitando disponibilidade, CPS e intervalo do AP. |
+| `IllusionFrozenUntil` impede Deflect no cliente e servidor | AP e AS respeitam o prazo do servidor, interrompem o spam e reavaliam na alteração do atributo ou ao vencer o prazo. |
+| Rebotes de `GlacierWalls` mudam alvo, direção e voo | Alterações do voo invalidam a passagem anterior; as previsões usam a direção e o retorno dos novos snapshots. Nenhuma função de colisão que altera o estado do servidor é chamada pelo AP. |
+| Ranked remove bônus de janela para iniciantes | A margem adicional de 150 ms não é considerada no ranked. |
+
+Treino, transporte nativo, limites de clique, alcance e gates de ativação/desativação do AS foram preservados, com a integração dos novos estados de voo e congelamento. Hypothermia altera o movimento do personagem; a previsão já lê velocidade e WalkSpeed reais. CooldownPassive modifica cooldowns no servidor; o AP lê os valores recebidos. Scripts de inventário, loja, animação, UI e recompensas alterados no dump não são dependências do AP.
+
+Validação desta atualização: somente comparação de código e revisão do diff. Não foram executados testes, compiladores, simulações ou sessão de Roblox, conforme solicitado. A integração das ilusões estima a idade inicial pelo ping, pois o evento de spawn não contém timestamp; sua trajetória futura ainda depende do movimento do alvo e dos próximos passos do servidor. Rebotes futuros em paredes são reconciliados pelos snapshots, sem garantia de previsão antecipada da colisão.
+
+## Histórico da revisão anterior (9.0.x)
+
+A descrição abaixo registra o fluxo anterior. Referências à previsão local nativa e seus campos foram substituídas pelo acompanhamento descrito acima na versão 9.1.0.
+
 # AP Lab: revisão do fluxo de alvo e parry
 
 Referência original: `75ee99fd8f7bb10f705b17112606e704f890b63e`.
