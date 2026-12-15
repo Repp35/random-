@@ -83,7 +83,7 @@ local function reset(f, reason)
   f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache, f.forecast = nil, nil, nil, nil, false, nil, nil, nil
   table.clear(f.shots)
   f.incomingAt, f.blockedFlight, f.redirectFlight = nil, nil, nil
-  f.fierceFlight, f.fierceUsedFlight, f.queuedFlight = nil, nil, nil
+  f.fierceFlight, f.fierceUsedFlight = nil, nil
   f.epoch, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, nil, nil, nil, reason
 end
 local function color(f, red, now)
@@ -1483,7 +1483,6 @@ function AS.route(who, other, now)
   local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
     and spatial.HitCounter >= spatial.HitsRequired - 1
   local roster = AS.roster()
-  AS.state.multipleTargets = #roster > 2
   local mine = AS.cameraTarget(player, root, ownCamera, roster, teams, nearest)
   local theirs = AS.cameraTarget(who, other, theirCamera, roster, teams, false)
   D.spamCameraPartner, D.spamLocalCameraTarget, D.spamRemoteCameraTarget = who.UserId, mine, theirs
@@ -1742,7 +1741,6 @@ function AP:rearm(flight, at)
   if flight then
     if match.blockedFlight == flight then match.blockedFlight = nil end
     if match.fierceFlight == flight then match.fierceFlight = nil end
-    if match.queuedFlight == flight then match.queuedFlight = nil end
   end
   match.forecast, lastEval = nil, -INF
   D.rearmedFlight = flight
@@ -2607,19 +2605,12 @@ function AS.tick(checked)
       state.lastBlocked = "queue-reserved"
       return
     end
-    interval = max(interval, 1 / max(1, limit - 1))
+    interval = max(interval, 1 / max(1, limit))
   end
   if checked then
     local reason, action = AS.route(state.targetPlayer, state.targetRoot, clock())
     if action == "stop" then AS.stop(reason); return end
     if action == "wait" then D.spamming, D.spamGate, D.spamGateReason = false, action, reason; return end
-  end
-  -- A queued press survives a camera turn on the server. With other
-  -- targets present, do not renew the queue on a covered flight.
-  if not opening and state.multipleTargets and (match.blockedFlight == flight
-    or match.queuedFlight == flight or (AP.attempt and AP.attempt.flightId == flight)) then
-    state.lastBlocked = "redirect-queue-guard"
-    return
   end
   if epoch ~= spamEpoch then return end
   state.busy = true
@@ -2631,7 +2622,7 @@ function AS.tick(checked)
     state.lastSpamCall, state.lastRequestFlight = a.LastDeflectCallAt, flight
     state.lastRequestKind = opening and "open" or "queue"
     state.lastBlocked = nil
-    if opening then match.blockedFlight = flight else match.queuedFlight = flight end
+    if opening then match.blockedFlight = flight end
   else
     state.lastBlocked = blocked or "input-declined"
     if blocked == "native-spacing" and finite(a.LastDeflectCallAt) then
@@ -2900,7 +2891,7 @@ env.AutoParryLabStats = function()
     active = AS.state.ability ~= nil, spamming = D.spamming,
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
-    requests = S.spamCalls, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
+    nativeCpsLimit = Game.clickLimit(), requests = S.spamCalls, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
     lastFierceReason = D.lastFierceReason, lastFierceFlight = D.lastFierceFlight,
     fierceWindowMs = D.fierceWindowMs,
   }
