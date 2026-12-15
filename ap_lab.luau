@@ -45,7 +45,7 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
-  closeSpamExitTolerance = 0.040, -- Extra tolerance for borderline exit forecasts only.
+  closeSpamExitTolerance = 0.040, -- Persistence of uncertain close-clash forecasts only.
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
@@ -2395,14 +2395,16 @@ function AS.missExit(a, now, context)
     D.projectedBlockCooldownMs = 1450
     return risk
   end
-  -- Proximity only relaxes the soft prediction threshold; it never vetoes an exit.
-  -- Native clash, reciprocal pair, route and arrival checks have already passed.
+  -- Only stable mutual proximity can tolerate an uncertain trajectory sample.
+  -- All hard clash, route, arrival and window checks remain immediate.
   local delta = own - other.Position
   local mutualRadius = min(Game.rawRange(), Game.rawRange(context.who))
-  local exitMargin = margin
-  if delta:Dot(delta) <= mutualRadius ^ 2 then
-    exitMargin = max(uncertainty, margin - CONFIG.closeSpamExitTolerance)
-  end
+  local closeHorizon = ping + uncertainty + CONFIG.closeSpamExitTolerance
+  local projected = delta + plan.velocity * min(plan.duration, closeHorizon)
+    - remoteVelocity * min(remoteTime, closeHorizon)
+  local close = not dash and not remoteDash and delta:Dot(delta) <= mutualRadius ^ 2
+    and projected:Dot(projected) <= mutualRadius ^ 2
+  local exitMargin = close and uncertainty or margin
   local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
   local window = Game.deflectWindow(speedAtReceipt, false)
   local gameBall = Game.game
@@ -2426,7 +2428,7 @@ function AS.missExit(a, now, context)
   if context.target == uid then
     -- Evaluate the moving hitbox from packet arrival through window expiry.
     impact = predict(match, age, own, velocity, radius, deadline, H, nil, false, plan)
-    if not impact then return dash and "dash-outside-window" or "incoming-outside-window" end
+    if not impact then return dash and "dash-outside-window" or "incoming-outside-window", close end
   else
     -- An opponent can buffer a block, but the return cannot start until
     -- the current flight is released. Estimate the next flight separately.
@@ -2438,7 +2440,7 @@ function AS.missExit(a, now, context)
     remote.release = AS.returnLeft(s, age)
     if remote.release > deadline then return "return-outside-window" end
     local travel = predict(match, age, other.Position, remoteVelocity, opponentRange, deadline, H, nil, false, remote)
-    if not travel then return remoteDash and "opponent-dash-outside-window" or "opponent-outside-window" end
+    if not travel then return remoteDash and "opponent-dash-outside-window" or "opponent-outside-window", close end
     local turn = travel
     local turnPosition = other.Position + remoteVelocity * min(turn, remoteTime)
     -- The native return caps travel to (distance - 2) over ReturnTime.
@@ -2514,8 +2516,8 @@ function AS.exitReason(a, now)
   context.sample, context.stamp, context.target = match.sample, Game.server(), target
   context.who, context.other = who, other
   for _, gate in ipairs(AS.deactivationGates) do
-    local reason = gate(a, now, context)
-    if reason then return reason end
+    local reason, softClose = gate(a, now, context)
+    if reason then return reason, softClose end
   end
 end
 
@@ -2533,7 +2535,20 @@ function AS.checkStop(now)
 end
 
 function AS.preflight(a, now)
-  local reason = AS.exitReason(a, now)
+  local reason, softClose = AS.exitReason(a, now)
+  local state = Spam.state
+  -- A missing trajectory solution must persist for 40 ms in a previously
+  -- verified, stable close exchange. No other exit is delayed.
+  if softClose and state.closeForecastReady then
+    state.closeForecastSince = state.closeForecastSince or now
+    if now - state.closeForecastSince < CONFIG.closeSpamExitTolerance then
+      D.spamGate, D.spamGateReason = "run", "close-forecast-grace"
+      return "run"
+    end
+  else
+    state.closeForecastSince = nil
+    state.closeForecastReady = not reason
+  end
   -- Replicated attributes may arrive before the matching snapshot.
   -- Never click during a mismatch. A stale snapshot still ends the exchange.
   if reason == "flight-id-transition" or reason == "flight-before-latest-parry"
@@ -2645,13 +2660,27 @@ function Spam.tick()
   -- Third players can move across either camera without rotating it.
   AS.routeCache = nil
   if AS.checkStop(now) then return end
-  -- Fixed cadence, including rejected attempts; never replay a stalled frame.
-  if now - due >= interval then due = now end
-  state.clickAt = due + interval
+  -- Preserve one overdue slot across frame boundaries, never a backlog.
+  -- All opportunities share this clock and native spacing/capacity gates.
+  state.clickAt = max(due + interval, now)
   state.busy = true
-  Game.deflect(a, "spam")
+  local _, blocked = Game.deflect(a, "spam")
   if spamEpoch ~= epoch then return end
   state.busy = false
+  if blocked == "native-spacing" or blocked == "native-capacity" then
+    state.clickAt = max(due, now - interval)
+  end
+end
+
+function Spam.pump()
+  local state = Spam.state
+  if not running or not state.ability or state.busy or clock() + 1e-6 < state.clickAt then return end
+  local epoch = spamEpoch
+  local ok, err = pcall(Spam.tick)
+  if not ok then
+    if spamEpoch == epoch then Spam.stop("runtime-error") end
+    Runtime.report(err)
+  end
 end
 
 function Spam.update(a, now)
@@ -2850,8 +2879,11 @@ end))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUntil" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
--- One motor opportunity per frame, after the native render-phase update.
--- Event-driven evaluation can admit or stop spam but never sends its clicks.
+-- Multiple scheduler phases share the same bounded 50 CPS cadence.
+-- Event-driven evaluation can still admit or stop spam independently.
+Runtime.track(Run.PreRender:Connect(Spam.pump))
+Runtime.track(Run.PreSimulation:Connect(Spam.pump))
+Runtime.track(Run.PostSimulation:Connect(Spam.pump))
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   AS.routeCache = nil
   AS.trackDash(clock())
@@ -2869,14 +2901,7 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     end
   end
   Runtime.wake()
-  if running and Spam.state.ability then
-    local epoch = spamEpoch
-    local ok, err = pcall(Spam.tick)
-    if not ok then
-      if spamEpoch == epoch then Spam.stop("runtime-error") end
-      Runtime.report(err)
-    end
-  end
+  Spam.pump()
 end))
 
 Runtime.track(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
