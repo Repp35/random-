@@ -489,6 +489,7 @@ local savedSwordSounds, savedWeaponVFX, savedShowAuras
 local mutedVisuals = setmetatable({}, { __mode = "k" })
 
 local specs = {
+  { "aim", "Utils", "Utils", "FindClosestPlayerToCameraFromArray" },
   { "roster", "Gameplay/BGameMatch", "BGameMatch", "CGetAlivePlayers" },
   { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
   { "client", "ClientAbilities" },
@@ -938,6 +939,11 @@ function Game.acceptMatch(s, source)
     S.rejectedPackets = S.rejectedPackets + 1
     D.lastPacketRejection = why
     return false
+  end
+  -- A decoded flight may reach the client before the target attribute changes.
+  if AS.state.ability and s.targetId ~= 0 and s.targetId ~= uid
+    and s.targetId ~= AS.state.partnerId and not Game.oldFlight(s.flightId) then
+    AS.stop("packet-redirect")
   end
   D.packetAgeMs, D.matchStateSource = (stamp - s.serverTime) * 1000, source
   D.flightId, D.returning, D.returnTimeMs = s.flightId, s.returning == true, s.returnTime * 1000
@@ -1445,6 +1451,12 @@ function AS.cameraTarget(actor, part, camera, roster, teams, nearest)
     origin, look = camera.Position, camera.LookVector.Unit
     if (origin - part.Position).Magnitude > 64 then origin = part.Position end
   end
+  if look and Game.aim then
+    local ok, selected = pcall(Game.aim.FindClosestPlayerToCameraFromArray,
+      Game.aim, actor, origin, look, roster, teams)
+    if ok and selected then return selected.UserId end
+  end
+  -- Missing remote camera, spatial targeting or unavailable native selector.
   local best, score, count, only = nil, -INF, 0, nil
   for _, candidate in ipairs(roster) do
     if candidate.UserId ~= actor.UserId and (nearest or candidate:GetAttribute("IsCloaked") ~= true)
@@ -1498,14 +1510,23 @@ function AS.route(who, other, now)
   end
 end
 
+function AS.checkRoute()
+  local state = AS.state
+  if not state.ability or not state.targetPlayer or not state.targetRoot or not root then return false end
+  local reason, action = AS.route(state.targetPlayer, state.targetRoot, clock())
+  if action == "stop" then
+    AS.stop(reason)
+  elseif action == "wait" then
+    D.spamming, D.spamGate, D.spamGateReason = false, action, reason
+  else
+    return true
+  end
+  return false
+end
+
 function AS.routeChanged()
   if not running or not AS.state.ability then return end
-  local state = AS.state
-  if state.targetPlayer and state.targetRoot and root then
-    local reason, action = AS.route(state.targetPlayer, state.targetRoot, clock())
-    if action == "stop" then AS.stop(reason)
-    elseif action == "wait" then D.spamming, D.spamGate, D.spamGateReason = false, action, reason end
-  end
+  AS.checkRoute()
   Runtime.queue()
 end
 
@@ -2593,7 +2614,10 @@ function AS.tick(checked)
   if not running or not a or state.busy then return end
   local flight = match.sample and match.sample.flightId
   local opening = a:IsAvailable(true)
-  if not opening and state.lastRequestFlight == flight and now + 1e-6 < state.clickAt then return end
+  if not opening and state.lastRequestFlight == flight and now + 1e-6 < state.clickAt then
+    if not checked then AS.checkRoute() end
+    return
+  end
   if not checked then
     if AS.checkStop(now) then return end
   end
@@ -2607,12 +2631,9 @@ function AS.tick(checked)
     end
     interval = max(interval, 1 / max(1, limit))
   end
-  if checked then
-    local reason, action = AS.route(state.targetPlayer, state.targetRoot, clock())
-    if action == "stop" then AS.stop(reason); return end
-    if action == "wait" then D.spamming, D.spamGate, D.spamGateReason = false, action, reason; return end
-  end
-  if epoch ~= spamEpoch then return end
+  if checked and not AS.checkRoute() then return end
+  if epoch ~= spamEpoch or match.sample == nil or match.sample.flightId ~= flight
+    or match.sample.targetId ~= uid or workspace:GetAttribute("GameBallTarget") ~= uid then return end
   state.busy = true
   local admitted, blocked = Spam.click(a)
   if spamEpoch ~= epoch then return end
