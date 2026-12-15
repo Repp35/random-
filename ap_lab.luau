@@ -2037,8 +2037,77 @@ function AS.returnLeft(s, age)
   return max(0, s.returnTime - s.flightTime - max(0, age))
 end
 
--- Ball-only spam. Use the current incoming flight and the actual native
--- deflect window, never an opponent's position, dash, camera or predicted turn.
+-- Determine the exchange partner from the confirmed incoming ball flight.
+function AS.cameraPartner(s)
+  if not s then return nil end
+  local by = workspace:GetAttribute("LastParryBy")
+  local target = workspace:GetAttribute("LastParryTarget")
+  local stamp = workspace:GetAttribute("LastParryAt")
+  if not finite(by) or by == 0 or by == uid or target ~= uid
+    or not finite(stamp) or s.serverTime < stamp or s.targetId ~= uid then return nil end
+  return Game.opponent(by)
+end
+
+-- StandardBall.Deflect: sanitized camera, native aim selection, then nearest
+-- target fallback. Missing camera or roster data is not a positive redirect.
+function AS.cameraTarget(actor, camera, roster, teams, nearest)
+  local part = child(actor.Character, "HumanoidRootPart")
+  if not part or typeof(camera) ~= "CFrame" or not Game.aim then return nil end
+  local origin, look = camera.Position, camera.LookVector
+  if not vector(origin) or not vector(look) or look.Magnitude < 0.5 then
+    origin, look = part.Position, part.CFrame.LookVector
+  elseif (origin - part.Position).Magnitude > 64 then
+    origin = part.Position
+  end
+  if not nearest then
+    local ok, selected = pcall(Game.aim.FindClosestPlayerToCameraFromArray, Game.aim, actor, origin, look.Unit, roster, teams)
+    if not ok then return nil end
+    if selected then
+      return child(selected.Character, "HumanoidRootPart") and selected.UserId or nil
+    end
+  end
+  local best, distance = nil, INF
+  for _, candidate in ipairs(roster) do
+    if candidate ~= actor and (not teams or candidate:GetAttribute("PlayerTeam") ~= actor:GetAttribute("PlayerTeam")) then
+      local other = child(candidate.Character, "HumanoidRootPart")
+      if other then
+        if not teams and candidate:GetAttribute("DarkSealed") == true then return candidate.UserId end
+        local d = (part.Position - other.Position).Magnitude
+        if d < distance then best, distance = candidate.UserId, d end
+      end
+    end
+  end
+  return best
+end
+
+function AS.cameraRedirect(s)
+  local partner = AS.cameraPartner(s)
+  D.spamCameraPartner, D.spamLocalCameraTarget, D.spamRemoteCameraTarget = partner and partner.UserId or nil, nil, nil
+  if not partner or not Game.roster or not Game.aim then return nil, partner end
+  local ok, roster = pcall(Game.roster.CGetAlivePlayers, Game.roster)
+  if not ok or type(roster) ~= "table" then return nil, partner end
+  local gamemode = workspace:GetAttribute("CurGamemode")
+  local teams = gamemode == 1 or gamemode == 2
+  local spatial = Game.client and Game.client.Abilities and Game.client.Abilities[28]
+  local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
+    and spatial.HitCounter >= spatial.HitsRequired - 1
+  local camera = workspace.CurrentCamera
+  local mine = AS.cameraTarget(player, camera and camera.CFrame, roster, teams, nearest)
+  local theirs = AS.cameraTarget(partner, partner:GetAttribute("CamCFrame"), roster, teams, false)
+  D.spamLocalCameraTarget, D.spamRemoteCameraTarget = mine, theirs
+  if mine and mine ~= partner.UserId then return "local-camera-redirect", partner end
+  if theirs and theirs ~= uid then return "opponent-camera-redirect", partner end
+  return nil, partner
+end
+
+function AS.watchCamera(partner)
+  local camera = partner and workspace.CurrentCamera
+  Runtime.bind("spam-camera", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Game.invalidateClash)
+  local remote = typeof(partner) == "Instance" and partner or nil
+  Runtime.bind("spam-remote-camera", remote, remote and remote:GetAttributeChangedSignal("CamCFrame"), Game.invalidateClash)
+end
+
+-- Ball-flight motor with only the native camera route check restored.
 function AS.preflight(a, now)
   local s = match.sample
   local reason
@@ -2051,8 +2120,13 @@ function AS.preflight(a, now)
   elseif not s or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then
     reason = "ball-unavailable"
   else
-    -- The native ball counter distinguishes reciprocal clash flights from
-    -- ordinary AP. No separate player or proximity rules are consulted.
+    local redirect, partner = AS.cameraRedirect(s)
+    if Spam.state.ability then AS.watchCamera(partner) end
+    if redirect then
+      D.spamGate, D.spamGateReason = "stop", redirect
+      return "stop", redirect
+    end
+    -- No opponent-distance or movement gates.
     local hits = workspace:GetAttribute("ClashHits")
     if not finite(hits) or hits < 2 then
       reason = "not-clash-flight"
@@ -2102,6 +2176,7 @@ end
 -- SPAM: lifecycle and paced clicks; all sends go through Game.deflect.
 
 function Spam.reset()
+  AS.watchCamera(nil)
   Runtime.cancel()
   spamEpoch = spamEpoch + 1
   table.clear(Spam.state)
@@ -2177,6 +2252,7 @@ function Spam.update(a, now)
   if not Spam.state.ability then
     Spam.reset()
     Spam.state.ability, Spam.state.clickAt = a, now
+    AS.watchCamera(AS.cameraPartner(match.sample))
     D.clashDetector, D.spamAdmissionReason = "ball-flight", "admitted"
   end
   D.inClash, D.spamming = true, true
@@ -2362,6 +2438,12 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
   Spam.pump()
 end))
 
+Runtime.track(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+  if Spam.state.ability then
+    AS.watchCamera(AS.cameraPartner(match.sample))
+    Game.invalidateClash()
+  end
+end))
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
 Runtime.track(Players.PlayerRemoving:Connect(function(who)
   local state = deathWatches[who]
