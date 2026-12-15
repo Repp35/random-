@@ -487,6 +487,8 @@ local savedSwordSounds, savedWeaponVFX, savedShowAuras
 local mutedVisuals = setmetatable({}, { __mode = "k" })
 
 local specs = {
+  { "aim", "Utils", "Utils", "FindClosestPlayerToCameraFromArray" },
+  { "roster", "Gameplay/BGameMatch", "BGameMatch", "CGetAlivePlayers" },
   { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
   { "client", "ClientAbilities" },
   { "clientFeel", "BallReplicator/BallFeel", false, "IsInBlockRange" },
@@ -1385,7 +1387,136 @@ function Game.clashHit(position, by, speed, flightId)
   Runtime.queue()
 end
 
+-- The camera is a forecast. Replicated targets always take precedence.
+function AS.roster()
+  if Game.roster then
+    local ok, list = pcall(Game.roster.CGetAlivePlayers, Game.roster)
+    if ok and type(list) == "table" then return list end
+  end
+  local list = {}
+  for _, who in ipairs(Players:GetPlayers()) do
+    if Game.getData(who, "Lives", 0) > 0 and who:GetAttribute("Playing") ~= false then
+      list[#list + 1] = who
+    end
+  end
+  return list
+end
+
+function AS.manifest(caster)
+  if not running or mode ~= "match" then return end
+  -- The effect carries a CFrame, not an ID. Do not guess between stacked players.
+  local id, best, nextBest = nil, INF, INF
+  if typeof(caster) == "CFrame" then
+    for _, who in ipairs(AS.roster()) do
+      local part = child(who.Character, "HumanoidRootPart")
+      if part then
+        local d = (part.Position - caster.Position).Magnitude
+        if d < best then
+          nextBest, best, id = best, d, who.UserId
+        elseif d < nextBest then nextBest = d end
+      end
+    end
+  end
+  if best > 6 or nextBest - best < 2 then id = nil end
+  local now = clock()
+  AS.pull = { id = id, sample = match.sample, untilAt = now + clamp(ping + 2 * jitter + 2 * Game.frameBudget(), 0.05, 0.18) }
+  Game.invalidateClash()
+end
+
+function AS.pendingPull(now)
+  local p = AS.pull
+  if not p then return false end
+  local s = match.sample
+  if now >= p.untilAt or (s and s ~= p.sample and s.targetId == workspace:GetAttribute("GameBallTarget")
+    and (not p.id or s.targetId == p.id or s.flightId ~= (p.sample and p.sample.flightId))) then
+    AS.pull = nil
+    return false
+  end
+  return true
+end
+
+function AS.pick(actor, part, camera, roster, teams, nearest)
+  local origin, look
+  if typeof(camera) == "CFrame" and vector(camera.Position) and vector(camera.LookVector)
+    and camera.LookVector.Magnitude >= 0.5 then
+    origin, look = camera.Position, camera.LookVector.Unit
+    if (origin - part.Position).Magnitude > 64 then origin = part.Position end
+  end
+  if look and Game.aim and not nearest then
+    local ok, chosen = pcall(Game.aim.FindClosestPlayerToCameraFromArray, Game.aim, actor, origin, look, roster, teams)
+    if ok and chosen then return chosen.UserId end
+  end
+  local best, score = nil, -INF
+  for _, who in ipairs(roster) do
+    if who ~= actor and who:GetAttribute("IsCloaked") ~= true
+      and (not teams or actor:GetAttribute("PlayerTeam") ~= who:GetAttribute("PlayerTeam")) then
+      local other = child(who.Character, "HumanoidRootPart")
+      if other then
+        if who:GetAttribute("DarkSealed") == true then return who.UserId end
+        local value
+        if nearest then value = -(other.Position - part.Position).Magnitude
+        elseif look then
+          local delta = other.Position - origin
+          if delta.Magnitude > 0.001 then value = look:Dot(delta.Unit) end
+        end
+        if value and value > score then best, score = who.UserId, value end
+      end
+    end
+  end
+  return best
+end
+
+function AS.route(who, other, now)
+  if AS.pendingPull(now) then
+    local caster = AS.pull.id
+    if not caster or (caster ~= uid and caster ~= who.UserId) then return "manifest-redirect" end
+    if workspace:GetAttribute("GameBallTarget") ~= caster then return "manifest-retarget" end
+  end
+  local cam = workspace.CurrentCamera
+  local ownCamera = cam and cam.CFrame
+  local theirCamera = who:GetAttribute("CamCFrame")
+  local r = AS.routeCache
+  if r and r.who == who and r.own == ownCamera and r.remote == theirCamera then
+    return r.reason
+  end
+  local roster = AS.roster()
+  local gamemode = workspace:GetAttribute("CurGamemode")
+  local teams = gamemode == 1 or gamemode == 2
+  local spatial = Game.client and Game.client.Abilities and Game.client.Abilities[28]
+  local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
+    and spatial.HitCounter >= spatial.HitsRequired - 1
+  local mine = AS.pick(player, root, ownCamera, roster, teams, nearest)
+  local theirs = AS.pick(who, other, theirCamera, roster, teams, false)
+  local reason
+  if mine and mine ~= who.UserId then reason = "local-redirect"
+  elseif theirs and theirs ~= uid then reason = "opponent-redirect" end
+  AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason }
+  return reason
+end
+
+function AS.routeChanged()
+  AS.routeCache = nil
+  if running and Spam.state.ability then
+    local state = Spam.state
+    if state.targetPlayer and state.targetRoot and root and root.Parent then
+      local reason = AS.route(state.targetPlayer, state.targetRoot, clock())
+      if reason then
+        Spam.stop(reason)
+        Runtime.queue()
+      end
+    end
+  end
+end
+
+function AS.watchRoute(who)
+  local camera = who and workspace.CurrentCamera
+  Runtime.bind("spam-camera", camera, camera and camera:GetPropertyChangedSignal("CFrame"), AS.routeChanged)
+  local remotePlayer = typeof(who) == "Instance" and who or nil
+  Runtime.bind("spam-remote-camera", remotePlayer, remotePlayer and remotePlayer:GetAttributeChangedSignal("CamCFrame"), AS.routeChanged)
+end
+
 local gameEvents = {
+  { "manifest", 9.318024238496386e76, AS.manifest },
   { "parry", 9.611859444202098e76, Game.parryConfirm },
   { "hit", 1.1338355046430509e76, Game.clashHit },
 }
@@ -1470,6 +1601,7 @@ function Game.maintenance()
 end
 
 function Game.resetMatch()
+  AS.routeCache, AS.pull = nil, nil
   AS.remoteMotion = nil
   AS.dash, AS.dashEnd = nil, nil
   table.clear(Game.illusionShots)
@@ -1506,6 +1638,9 @@ function Game.watchDeaths(who)
   local prefix = "death:" .. tostring(who.UserId) .. ":"
   local state = { lives = who:GetAttribute("Lives"), prefix = prefix }
   deathWatches[who] = state
+  for _, key in ipairs({ "DarkSealed", "IsCloaked", "PlayerTeam" }) do
+    Runtime.bind(prefix .. key, who, who:GetAttributeChangedSignal(key), AS.routeChanged)
+  end
   local function watchHumanoid(char)
     if who.Character ~= char then
       return
@@ -1714,9 +1849,27 @@ end
 
 function AP:flightWindowFactor(f, w)
   if w <= 0 then return 0 end
-  -- Normal match AP: the native window shrinks as the ball accelerates.
-  -- Keep the natural lead without adding an advance for high speed.
-  return min(CONFIG.apWindowFactorMax, CONFIG.naturalLead / w)
+  local base = CONFIG.naturalLead
+  local s = f.sample
+  if not s or not root or s.locked or s.grace or s.possessed or AS.pendingPull(clock()) then
+    return min(CONFIG.apWindowFactorMax, base / w)
+  end
+  local delta = root.Position - s.position
+  local distance = delta.Magnitude
+  local direction = s.predictDirection or s.direction
+  if distance <= 0.01 or not vector(direction) or direction.Magnitude < 0.01 then
+    return min(CONFIG.apWindowFactorMax, base / w)
+  end
+  -- Only the component approaching the player can justify an earlier block.
+  local alignment = clamp(direction.Unit:Dot(delta.Unit), 0, 1)
+  local closing = s.speed * alignment
+  if s.returning and finite(s.flightTime) and s.returnTime > s.flightTime then
+    closing = min(closing, max(0, distance - 2) / (s.returnTime - s.flightTime))
+  end
+  local urgency = clamp((closing - 150) / 300, 0, 1) * alignment
+  local extra = min(0.025, Game.frameBudget() + 2 * jitter, 12 / max(1, s.speed))
+  local early = base + urgency * min(extra, max(0, w - base - Game.uncertainty(false)))
+  return min(CONFIG.apWindowFactorMax, early / w)
 end
 
 function AP:rescueEvidence(a, now)
@@ -1762,6 +1915,8 @@ function AP:pressReady(a)
     reason = "block-active-or-unavailable"
   elseif Game.frozenUntil() then
     reason = "illusion-frozen"
+  elseif AS.pendingPull(clock()) and AS.pull.id ~= uid then
+    reason = "manifest-redirect"
   elseif not self:targetConfirmed(match) then
     reason = "target-unconfirmed"
   end
@@ -2321,6 +2476,8 @@ function AS.exitReason(a, now)
   if not who then return unavailable end
   if Spam.state.targetCharacter and Spam.state.targetCharacter ~= who.Character then return "player-unavailable" end
   Spam.state.targetId, Spam.state.targetPlayer, Spam.state.targetCharacter, Spam.state.targetRoot = Spam.state.partnerId, who, who.Character, other
+  local redirect = AS.route(who, other, now)
+  if redirect then return redirect end
   local context = AS.exitContext
   context.sample, context.stamp, context.target = match.sample, Game.server(), target
   context.who, context.other = who, other
@@ -2411,6 +2568,7 @@ end
 -- SPAM: lifecycle and paced clicks; all sends go through Game.deflect.
 
 function Spam.reset(clearHistory)
+  AS.watchRoute(nil)
   Runtime.cancel()
   spamEpoch = spamEpoch + 1
   if clearHistory ~= false then
@@ -2480,7 +2638,10 @@ function Spam.update(a, now)
     return false
   end
   if action == "start" then
+    local who, other = Game.liveOpponent(entry.partner)
+    if not who or AS.route(who, other, now) then return false end
     Spam.reset(false)
+    AS.watchRoute(who)
     Spam.state.ability, Spam.state.partnerId, Spam.state.clickAt = a, entry.partner, now
     D.clashDetector = entry.reason
     D.spamAdmissionReason = "admitted"
@@ -2677,6 +2838,7 @@ end
 -- One motor opportunity per frame, after the native render-phase update.
 -- Event-driven evaluation can admit or stop spam but never sends its clicks.
 Runtime.track(Run.Heartbeat:Connect(function(dt)
+  AS.routeCache = nil
   AS.trackDash(clock())
   local opponent = Game.opponentInfo and Game.opponentInfo.root
   if opponent and opponent.Parent then AS.opponentMotion(opponent, clock()) end
@@ -2702,6 +2864,10 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
   end
 end))
 
+Runtime.track(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+  AS.watchRoute(Spam.state.targetPlayer)
+  AS.routeChanged()
+end))
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
 Runtime.track(Players.PlayerRemoving:Connect(function(who)
   if Spam.state.ability and Spam.state.partnerId == who.UserId then
@@ -2712,7 +2878,7 @@ Runtime.track(Players.PlayerRemoving:Connect(function(who)
   if not state then
     return
   end
-  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives", "cosmetic-vfx" }) do
+  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives", "cosmetic-vfx", "DarkSealed", "IsCloaked", "PlayerTeam" }) do
     Runtime.bind(state.prefix .. suffix, nil)
   end
   deathWatches[who] = nil
