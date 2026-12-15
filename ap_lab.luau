@@ -27,6 +27,7 @@ local CONFIG = {
   autoSpamEnabled = true,
   autoUpdateInterval = 10,
   defaultCps = 50,
+  spamCps = 50,
   nativeClickGap = 0.008,
   muteSwordSounds = false,
   reduceCosmeticVFX = true,
@@ -1292,7 +1293,7 @@ function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect", Game.clickLimit()
+  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.spamCps
   return D.transportReady
 end
 
@@ -2637,29 +2638,20 @@ function Spam.tick()
   local state, now = Spam.state, clock()
   local a, epoch = state.ability, spamEpoch
   if not running or not a or state.busy then return end
-  local cps = min(Game.clickLimit(), 1 / CONFIG.nativeClickGap)
-  D.requestedCps = cps
-  if cps <= 0 then return end
-  local interval = 1 / cps
-  if state.cps ~= cps then
-    state.cps = cps
-    state.clickAt = state.lastSent and state.lastSent + interval or now
-  end
+  local interval = 1 / CONFIG.spamCps
+  D.requestedCps = CONFIG.spamCps
   local due = state.clickAt
   if now + 1e-6 < due then return end
   -- Third players can move across either camera without rotating it.
   AS.routeCache = nil
   if AS.checkStop(now) then return end
-  state.busy = true
-  local sent = Game.deflect(a, "spam")
-  if spamEpoch ~= epoch then return end
-  state.busy = false
-  if not sent then return end
-  local stamp = a.LastDeflectCallAt
-  state.lastSent = finite(stamp) and stamp or now
-  -- Keep frame rounding from accumulating, but never replay a stalled frame.
+  -- Fixed cadence, including rejected attempts; never replay a stalled frame.
   if now - due >= interval then due = now end
   state.clickAt = due + interval
+  state.busy = true
+  Game.deflect(a, "spam")
+  if spamEpoch ~= epoch then return end
+  state.busy = false
 end
 
 function Spam.update(a, now)
