@@ -479,7 +479,7 @@ local ping, jitter, frame, lastPing, lastMaintenance, nextLoad = 0, 0, 1 / 60, -
 local loading, lockout, trainPending, timer, timerAt = false, 0, 0, nil, INF
 local lastHistory, lastManual, lastAbility, lastParry, lastManualClick, lastSample, lastEpoch, lastTarget
 local lastEval = -INF
-local Spam, AS, AP = { state = {} }, { dirty = true, parryClock = -INF }, {}
+local Spam, AS, AP = {}, { state = {}, dirty = true, parryClock = -INF }, {}
 local spamEpoch = 0
 
 local deathWatches = {}
@@ -638,7 +638,7 @@ Runtime.stop = function()
   if Game.restoreCosmeticVFX then Game.restoreCosmeticVFX() end
   D.ready, D.phase = false, "stopped"
   if env.AutoParryLabStop == Runtime.stop then
-    env.AutoParryLabStop = nil
+    env.AutoParryLabStop, env.AutoParryLabStats = nil, nil
   end
 end
 
@@ -1047,7 +1047,7 @@ function Game.matchMiss(nonfatal, lastDeflector, flightId)
     AP.attempt = nil
     match.departureFloor = max(match.departureFloor or -INF, match.sample and match.sample.serverTime or -INF)
     D.missLockout = true
-    if Spam.state.ability then Spam.stop("confirmed-miss") end
+    if AS.state.ability then AS.stop("confirmed-miss") end
     lastEval = -INF
     Runtime.queue()
   end
@@ -1260,9 +1260,9 @@ function Game.bindPressObserver(a)
     if AP.nativePress and AP.nativePress.ability == self then AP.nativePress = nil end
   end)
   -- Re-evaluate after the native transition, outside the ability callback.
-  -- This is only a wake-up for ordinary AP, never a spam exit condition.
+  -- A queued request can still be waiting for the local cooldown to end.
   local function ready(self)
-    if mode == "match" and not D.spamming and self == Game.observedAbility
+    if mode == "match" and self == Game.observedAbility
       and self:IsAvailable(true) then
       Runtime.queue()
     end
@@ -1273,9 +1273,9 @@ function Game.bindPressObserver(a)
   local function finish(self, value, ...)
     if running then
       if value == 1 then AP:observePress(self, clock()) end
-      if value == 1 and Spam.state.ability == self and Spam.state.busy then
+      if value == 1 and AS.state.ability == self and AS.state.busy then
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
-        local now, state = clock(), Spam.state
+        local now, state = clock(), AS.state
         D.spamLastNativeGapMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000 or nil
         D.spamMaxNativeGapMs = max(D.spamMaxNativeGapMs or 0, D.spamLastNativeGapMs or 0)
         state.lastNativeAt, D.lastSpamLocalRequestAt = now, now
@@ -1373,7 +1373,7 @@ end
 
 function Game.parryConfirm()
   S.serverParryEvents = S.serverParryEvents + 1
-  if Spam.state.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
+  if AS.state.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
   local a = Game.blockAbility()
   if a then
     if confirm(match, clock()) then S.confirmations = S.confirmations + 1 end
@@ -1511,7 +1511,7 @@ end
 
 function AS.routeChanged()
   AS.routeCache = nil
-  if running and Spam.state.ability then
+  if running and AS.state.ability then
     Game.invalidateClash()
   end
 end
@@ -1546,7 +1546,7 @@ for _, name in ipairs({ "BallSyncData", "BallSnapshot" }) do
     if not ok then
       Runtime.report(s)
     elseif Game.acceptMatch(s, name) then
-      if Spam.state.ability then Game.invalidateClash() else Runtime.queue() end
+      if AS.state.ability then Game.invalidateClash() else Runtime.queue() end
     end
   end
 end
@@ -1613,7 +1613,7 @@ function Game.resetMatch()
   AS.dash, AS.dashEnd = nil, nil
   table.clear(Game.illusionShots)
   Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
-  Spam.reset()
+  AS.reset()
   AP.lastClickAt = nil
   AP.attempt, AP.missReceipt = nil, nil
   D.missLockout = false
@@ -1627,11 +1627,11 @@ end
 
 function Game.invalidateClash()
   AS.dirty = true
-  if Spam.state.ability then
+  if AS.state.ability then
     local ok, e = pcall(AS.checkStop)
     if not ok then
       Runtime.report(e)
-      if Spam.state.ability then Spam.stop("runtime-error") end
+      if AS.state.ability then AS.stop("runtime-error") end
     end
   end
   Runtime.queue()
@@ -1652,10 +1652,10 @@ function Game.watchDeaths(who)
       return
     end
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    Runtime.bind(prefix .. "died", hum, hum and hum.Died, function() Spam.playerDied(who) end)
+    Runtime.bind(prefix .. "died", hum, hum and hum.Died, function() AS.playerDied(who) end)
   end
   local function watchCharacter(char)
-    if Spam.state.ability and Spam.state.partnerId == who.UserId then Spam.stop("player-unavailable") end
+    if AS.state.ability and AS.state.partnerId == who.UserId then AS.stop("player-unavailable") end
     Runtime.bind(prefix .. "died", nil)
     Runtime.bind(prefix .. "child", char, char and char.ChildAdded, function() watchHumanoid(char) end)
     watchHumanoid(char)
@@ -1664,16 +1664,16 @@ function Game.watchDeaths(who)
   Runtime.bind(prefix .. "character", who, who.CharacterAdded, watchCharacter)
   local removing = who.CharacterRemoving
   Runtime.bind(prefix .. "removed", who, removing, function()
-    if not Spam.state.ability then return end
-    if who == player then Spam.stop("owner-dead")
-    elseif Spam.state.partnerId == who.UserId then Spam.stop("player-unavailable") end
+    if not AS.state.ability then return end
+    if who == player then AS.stop("owner-dead")
+    elseif AS.state.partnerId == who.UserId then AS.stop("player-unavailable") end
   end)
   Runtime.bind(prefix .. "lives", who, who:GetAttributeChangedSignal("Lives"), function()
     local lives, old = who:GetAttribute("Lives"), state.lives
     state.lives = lives
     AS.routeCache = nil
     if finite(lives) and finite(old) and old > 0 and lives < old then
-      Spam.playerDied(who)
+      AS.playerDied(who)
     end
   end)
   watchCharacter(who.Character)
@@ -1729,6 +1729,7 @@ function AP:observePress(a, now)
   self.lastClickAt = call
   self.attempt = {
     ability = a, character = player.Character, call = call,
+    flightId = match.sample and match.sample.flightId,
     untilAt = call + self:window(),
   }
 end
@@ -1772,7 +1773,7 @@ function AP:observeWindow(a, now)
     attempted = false, nonfatal = true,
   }
   match.spent, D.missLockout, D.missSource = true, true, "window-expired"
-  if Spam.state.ability then Spam.stop("miss") end
+  if AS.state.ability then AS.stop("miss") end
 end
 
 function AP:padding() return ping * 2 + jitter * 2 + max(Game.frameBudget() * 2, 0.035) end
@@ -1974,7 +1975,7 @@ function AP.evaluate()
   if chosen ~= mode or zone ~= area then
     mode, area, active, lastEval = chosen, zone, nil, -INF
     AP.attempt, AP.missReceipt = nil, nil
-    Spam.reset()
+    AS.reset()
     Runtime.cancel()
     Runtime.log("mode", chosen or "idle")
   end
@@ -1995,7 +1996,7 @@ function AP.evaluate()
     f, a = match, Game.blockAbility()
     local frozenUntil = Game.frozenUntil()
     if frozenUntil then
-      if Spam.state.ability then Spam.stop("illusion-frozen") end
+      if AS.state.ability then AS.stop("illusion-frozen") end
       AP.pause("congelado por ilusao", now + max(0, frozenUntil - Game.server()))
       return
     end
@@ -2011,7 +2012,7 @@ function AP.evaluate()
       local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
-        local fromSpam = Spam.state.ability == a and Spam.state.lastSpamCall == t
+        local fromSpam = AS.state.ability == a and AS.state.lastSpamCall == t
         if not fromSpam then
           S.manualCalls = S.manualCalls + 1
         end
@@ -2026,7 +2027,7 @@ function AP.evaluate()
       AP:observeWindow(a, now)
       if Game.evaluateIllusions(a, now) then return end
       if AP:missed(a) then
-        if Spam.state.ability then Spam.stop("miss") end
+        if AS.state.ability then AS.stop("miss") end
         local receipt = AP.missReceipt
         local fierce = Game.client.Abilities[19]
         local deadline
@@ -2046,7 +2047,7 @@ function AP.evaluate()
       end
     end
     active = f
-    if Spam.update(a, now) then return end
+    if AS.update(a, now) then return end
     if f.spent or (f.sample and f.blockedFlight == f.sample.flightId) then
       AP.pause("aguardando nova trajetoria")
       return
@@ -2190,7 +2191,7 @@ function AS.flightExit(_, now, context)
   elseif finite(lastParryAt) and s.serverTime < lastParryAt then
     uncertain = "flight-before-latest-parry"
   elseif s.targetId ~= target then
-    uncertain = (s.targetId == uid or s.targetId == Spam.state.partnerId)
+    uncertain = (s.targetId == uid or s.targetId == AS.state.partnerId)
       and "flight-target-transition" or "exchange-changed"
   elseif target == uid and s.serverTime <= (match.departureFloor or -INF) then
     uncertain = "flight-before-departure"
@@ -2202,7 +2203,7 @@ function AS.flightExit(_, now, context)
       uncertain = "flight-unavailable"
     elseif sync and finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= target then
       local id = sync.TargetPlayerID
-      uncertain = (id == uid or id == Spam.state.partnerId) and "flight-target-transition" or "exchange-changed"
+      uncertain = (id == uid or id == AS.state.partnerId) and "flight-target-transition" or "exchange-changed"
     end
   end
   if uncertain then
@@ -2241,7 +2242,7 @@ function AS.clashExit(_, now, context)
   if not finite(by) or not finite(target) or by == 0 or target == 0 or by == target
     or not finite(hits) or not finite(stamp) then return "clash-data-unconfirmed", "wait" end
   local partner = by == uid and target or (target == uid and by or nil)
-  local state, sample = Spam.state, context.sample
+  local state, sample = AS.state, context.sample
   local flight = workspace:GetAttribute("GameBallFlight")
   local coherent = Game.fresh(sample, now, context.stamp) and finite(flight)
     and sample.flightId == flight and sample.targetId == context.target and sample.serverTime >= stamp
@@ -2299,19 +2300,26 @@ end
 function AS.ballWindowExit(a, now, context)
   if context.target ~= uid then return "await-incoming-ball", "wait" end
   local s, plan = context.sample, context.plan
+  -- Only the last opponent in this exchange can authorize an incoming return.
+  if workspace:GetAttribute("LastParryBy") ~= AS.state.partnerId
+    or workspace:GetAttribute("LastParryTarget") ~= uid
+    or workspace:GetAttribute("GameBallFlight") ~= s.flightId then
+    return "await-confirmed-return", "wait"
+  end
   local age = max(0, context.stamp - s.serverTime)
   local speed = min(max(s.speed, s.maxSpeed), s.speed + max(0, s.accel) * (age + ping))
   local window = min(Game.deflectWindow(speed, false, true), Game.deflectWindow(s.speed, false, true))
   local opening = a:IsAvailable(true)
-  if not opening then
-    local attempt = AP.attempt
-    window = attempt and attempt.ability == a and min(window, attempt.untilAt - now) or 0
-  elseif match.blockedFlight == s.flightId then
-    return "flight-already-blocked", "wait"
+  local attempt = AP.attempt
+  local sameAttempt = attempt and attempt.ability == a and attempt.flightId == s.flightId
+  local opened = match.blockedFlight == s.flightId or sameAttempt
+  if opened then
+    if opening or not sameAttempt then return "flight-already-blocked", "wait" end
+    window = min(window, attempt.untilAt - now)
   end
   -- Use the window at packet receipt, leaving room for sampling and jitter.
   local usable = max(0, window - min(window * 0.5, Game.uncertainty(false)))
-  if opening then usable = min(usable, window * CONFIG.apWindowFactorMax) end
+  if not opened then usable = min(usable, window * CONFIG.apWindowFactorMax) end
   D.spamWindowMs = usable * 1000
   if usable <= 0 then return "no-native-window", "wait" end
   local velocity = Game.rootVelocity()
@@ -2327,7 +2335,7 @@ function AS.ballWindowExit(a, now, context)
   local radius = Game.range()
   local impact = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
   -- A player moving into range may stop before contact.
-  if opening and impact and plan.velocity:Dot(s.position - root.Position) > 0 then
+  if not opened and impact and plan.velocity:Dot(s.position - root.Position) > 0 then
     plan.velocity = ZERO
     local stationary = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
     if not stationary then return "approach-unconfirmed", "wait" end
@@ -2342,7 +2350,7 @@ AS.exitContext = { plan = {} }
 
 function AS.exitReason(a, now)
   now = now or clock()
-  local state = Spam.state
+  local state = AS.state
   local status = workspace:GetAttribute("MatchStatus")
   local target = workspace:GetAttribute("GameBallTarget")
   local lives = Game.getData(player, "Lives", nil)
@@ -2383,11 +2391,11 @@ function AS.exitReason(a, now)
 end
 
 function AS.checkStop(now)
-  local a = Spam.state.ability
+  local a = AS.state.ability
   if not a then return false end
   local action, reason = AS.preflight(a, now or clock())
   if action == "stop" then
-    Spam.stop(reason)
+    AS.stop(reason)
     Runtime.queue()
     return true
   end
@@ -2399,6 +2407,9 @@ function AS.preflight(a, now)
   local reason, disposition = AS.exitReason(a, now)
   -- No timeout converts absent evidence into a terminal exit.
   local action = disposition == "stop" and "stop" or (disposition == "wait" and "wait" or "run")
+  if action == "wait" and D.spamGateReason ~= reason then
+    AS.state.lastWait, AS.state.waitAt = reason, now
+  end
   D.spamGate, D.spamGateReason = action, reason
   D.spamExitEvidence = disposition or "verified"
   return action, reason
@@ -2435,25 +2446,38 @@ function AS:admit(a, now)
 end
 
 function AS:decide(a, now)
-  if Spam.state.ability then return AS.preflight(Spam.state.ability, now) end
+  if AS.state.ability then return AS.preflight(AS.state.ability, now) end
   if not a then return "idle", "transport-unavailable" end
   local entry = self:admit(a, now)
   return entry and "start" or "idle", nil, entry
 end
 
--- SPAM: lifecycle and paced clicks; all sends go through Game.deflect.
+-- Auto Spam owns the exchange, scheduling and the decision to send.
 
-function Spam.reset()
+function AS.snapshot(reason)
+  local state, now = AS.state, clock()
+  return {
+    at = now, stop = reason, gate = D.spamGate, reason = D.spamGateReason,
+    lastWait = state.lastWait, waitAt = state.waitAt,
+    flight = match.sample and match.sample.flightId,
+    lastRequestFlight = state.lastRequestFlight, request = state.lastRequestKind,
+    sinceRequestMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000,
+    blocked = state.lastBlocked, pingMs = ping * 1000,
+  }
+end
+
+function AS.reset(reason)
+  if AS.state.ability then AS.lastExchange = AS.snapshot(reason or "reset") end
   AS.watchRoute(nil)
   Runtime.cancel()
   spamEpoch = spamEpoch + 1
-  table.clear(Spam.state)
+  table.clear(AS.state)
   D.spamming, D.inClash, D.spamStopReason = false, false, nil
 end
 
-function Spam.stop(reason)
-  if not Spam.state.ability then return false end
-  Spam.reset()
+function AS.stop(reason)
+  if not AS.state.ability then return false end
+  AS.reset(reason)
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
   D.spamGate, D.spamGateReason = "stop", reason
@@ -2462,88 +2486,98 @@ function Spam.stop(reason)
   return true
 end
 
-function Spam.playerDied(who)
-  if mode ~= "match" or not Spam.state.ability or not who then return end
+function AS.playerDied(who)
+  if mode ~= "match" or not AS.state.ability or not who then return end
   if who == player then
-    Spam.stop("owner-dead")
+    AS.stop("owner-dead")
     return
   end
-  if who.UserId ~= Spam.state.partnerId then return end
+  if who.UserId ~= AS.state.partnerId then return end
   AS.read(clock())
-  Spam.stop("player-death")
+  AS.stop("player-death")
   D.spamDeathUserId = who.UserId
 end
 
--- The native queue covers all inputs for one second. Only it can free slots.
-function Spam.tick()
-  local state, now = Spam.state, clock()
+-- The click sender has no exchange state or targeting logic.
+function Spam.click(a)
+  return Game.deflect(a, "spam")
+end
+
+function AS.tick(checked)
+  local state, now = AS.state, clock()
   local a, epoch = state.ability, spamEpoch
   if not running or not a or state.busy then return end
-  local interval = max(CONFIG.nativeClickGap, 1 / CONFIG.spamCps)
-  D.requestedCps = CONFIG.spamCps
-  local due = state.clickAt
+  local flight = match.sample and match.sample.flightId
   local opening = a:IsAvailable(true)
-  if not opening and now + 1e-6 < due then return end
-  -- Third players can move across either camera without rotating it.
-  AS.routeCache = nil
-  if AS.checkStop(now) then return end
-  -- All opportunities share this clock and native spacing/capacity gates.
-  -- Keep room for a new flight when queued inputs approach capacity.
+  if not opening and state.lastRequestFlight == flight and now + 1e-6 < state.clickAt then return end
+  if not checked then
+    AS.routeCache = nil
+    if AS.checkStop(now) then return end
+  end
+  local interval = max(CONFIG.nativeClickGap, 1 / CONFIG.spamCps)
   if not opening then
+    -- Reserve capacity for the next opening. A new flight gets its own first try.
     local limit = Game.clickLimit()
-    if type(a.ClickInstances) ~= "table" or #a.ClickInstances >= limit - 1 then return end
+    if type(a.ClickInstances) ~= "table" or #a.ClickInstances >= limit - 1 then
+      state.lastBlocked = "queue-reserved"
+      return
+    end
     interval = max(interval, 1 / max(1, limit - 1))
   end
-  state.clickAt = now + interval
   state.busy = true
-  local flight = match.sample and match.sample.flightId
-  local admitted, blocked = Game.deflect(a, "spam")
+  local admitted, blocked = Spam.click(a)
   if spamEpoch ~= epoch then return end
   state.busy = false
-  if admitted then state.lastSpamCall = a.LastDeflectCallAt end
-  if admitted and opening and finite(flight) then
-    match.blockedFlight = flight
-  end
-  if blocked == "native-spacing" or blocked == "native-capacity" then
-    state.clickAt = max(due, now - interval)
+  if admitted then
+    state.clickAt = now + interval
+    state.lastSpamCall, state.lastRequestFlight = a.LastDeflectCallAt, flight
+    state.lastRequestKind = opening and "open" or "queue"
+    state.lastBlocked = nil
+    if opening then match.blockedFlight = flight end
+  else
+    state.lastBlocked = blocked or "input-declined"
+    if blocked == "native-spacing" and finite(a.LastDeflectCallAt) then
+      Runtime.schedule(a.LastDeflectCallAt + CONFIG.nativeClickGap)
+    end
   end
 end
 
-function Spam.pump()
-  local state = Spam.state
+function AS.pump(checked)
+  local state = AS.state
   if not running or not state.ability or state.busy then return end
   local epoch = spamEpoch
-  local ok, err = pcall(Spam.tick)
+  local ok, err = pcall(AS.tick, checked == true)
   if not ok then
-    if spamEpoch == epoch then Spam.stop("runtime-error") end
+    if spamEpoch == epoch then AS.stop("runtime-error") end
     Runtime.report(err)
   end
 end
 
-function Spam.update(a, now)
+function AS.update(a, now)
   if not CONFIG.autoSpamEnabled then
-    if Spam.state.ability then Spam.stop("disabled") end
+    if AS.state.ability then AS.stop("disabled") end
     return false
   end
-  if Spam.state.ability and a and Spam.state.ability ~= a then Spam.stop("transport-replaced") end
+  if AS.state.ability and a and AS.state.ability ~= a then AS.stop("transport-replaced") end
+  AS.routeCache = nil
   local action, reason, entry = AS:decide(a, now)
   if action == "idle" then return false end
   if action == "stop" then
-    if Spam.state.ability then Spam.stop(reason) end
+    if AS.state.ability then AS.stop(reason) end
     return false
   end
   if action == "start" then
     local who = Game.liveOpponent(entry.partner)
     if not who then return false end
-    Spam.reset()
+    AS.reset()
     AS.watchRoute(who)
-    Spam.state.ability, Spam.state.partnerId, Spam.state.clickAt = a, entry.partner, now
-    Spam.state.clashStartedAt = workspace:GetAttribute("ClashStartedAt")
+    AS.state.ability, AS.state.partnerId, AS.state.clickAt = a, entry.partner, now
+    AS.state.clashStartedAt = workspace:GetAttribute("ClashStartedAt")
     D.clashDetector = entry.reason
     D.spamAdmissionReason = "admitted"
     action, reason = AS.preflight(a, now)
     if action == "stop" then
-      Spam.stop(reason)
+      AS.stop(reason)
       return false
     end
   end
@@ -2551,10 +2585,10 @@ function Spam.update(a, now)
   if action == "wait" then return false end
   if not D.transportReady and not Game.resolveTransport() then
     D.spamming, D.spamGate, D.spamGateReason = false, "wait", "transport-unavailable"
-    return true
+    return false
   end
   D.status = "spam de clash local"
-  Spam.pump()
+  AS.pump(true)
   return D.spamming == true
 end
 
@@ -2598,10 +2632,10 @@ Runtime.wake = function()
   end
   -- Check exit gates on every wake, independently of click cadence and
   -- before an evaluator can yield. A stop does not skip ordinary AP.
-  if Spam.state.ability then
+  if AS.state.ability then
     local ok, e = xpcall(AS.checkStop, debug.traceback)
     if not ok then
-      if Spam.state.ability then Spam.stop("runtime-error") else Runtime.cancel() end
+      if AS.state.ability then AS.stop("runtime-error") else Runtime.cancel() end
       Runtime.report(e)
     end
   end
@@ -2622,7 +2656,7 @@ Runtime.wake = function()
   D.lastEvaluationMs = elapsed
   D.maxEvaluationMs = max(D.maxEvaluationMs or 0, elapsed)
   if not ok then
-    if Spam.state.ability then Spam.stop("runtime-error") else Runtime.cancel() end
+    if AS.state.ability then AS.stop("runtime-error") else Runtime.cancel() end
     Runtime.report(e)
   end
   if pending then
@@ -2688,8 +2722,8 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
   Game.closeTargetPrevious = target
   if target ~= previous then
     AS.routeCache = nil
-    if Spam.state.ability and finite(target) and target ~= 0 and target ~= uid and target ~= Spam.state.partnerId then
-      Spam.stop("exchange-changed")
+    if AS.state.ability and finite(target) and target ~= 0 and target ~= uid and target ~= AS.state.partnerId then
+      AS.stop("exchange-changed")
     end
   end
   -- Record each target transition even when several signals arrive before
@@ -2720,9 +2754,9 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUnti
 end
 -- Multiple scheduler phases share the same bounded 125 CPS cadence.
 -- Event-driven evaluation can still admit or stop spam independently.
-Runtime.track(Run.PreRender:Connect(Spam.pump))
-Runtime.track(Run.PreSimulation:Connect(Spam.pump))
-Runtime.track(Run.PostSimulation:Connect(Spam.pump))
+Runtime.track(Run.PreRender:Connect(AS.pump))
+Runtime.track(Run.PreSimulation:Connect(AS.pump))
+Runtime.track(Run.PostSimulation:Connect(AS.pump))
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   AS.routeCache = nil
   AS.trackDash(clock())
@@ -2738,17 +2772,17 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     end
   end
   Runtime.wake()
-  Spam.pump()
+  AS.pump()
 end))
 
 Runtime.track(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-  AS.watchRoute(Spam.state.targetPlayer)
+  AS.watchRoute(AS.state.targetPlayer)
   AS.routeChanged()
 end))
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
 Runtime.track(Players.PlayerRemoving:Connect(function(who)
-  if Spam.state.ability and Spam.state.partnerId == who.UserId then
-    Spam.stop("player-left")
+  if AS.state.ability and AS.state.partnerId == who.UserId then
+    AS.stop("player-left")
     Runtime.queue()
   end
   local state = deathWatches[who]
@@ -2765,7 +2799,15 @@ for _, who in ipairs(Players:GetPlayers()) do
 end
 
 -- startup
-env.AutoParryLabDiagnostics, env.AutoParryLabStats = nil, nil
+env.AutoParryLabDiagnostics = nil
+env.AutoParryLabStats = function()
+  return {
+    active = AS.state.ability ~= nil, spamming = D.spamming,
+    current = AS.state.ability and AS.snapshot() or nil,
+    lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
+    requests = S.spamCalls, lastError = D.lastError,
+  }
+end
 env.AutoParryLabStop = Runtime.stop
 D.ready, D.phase, lastParry = true, "running", workspace:GetAttribute("LastParryAt")
 Game.bindTraining()
