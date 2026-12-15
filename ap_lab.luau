@@ -24,7 +24,7 @@ end
 
 -- configuration
 local CONFIG = {
-  autoSpamEnabled = false,
+  autoSpamEnabled = true,
   autoUpdateInterval = 10,
   defaultCps = 50,
   nativeClickGap = 0.008,
