@@ -1341,9 +1341,7 @@ function Game.deflect(a, origin, fierce)
   if origin == "fierce" then
     if not AP:rescueEvidence(a, clock()) or not AP:targetConfirmed(match)
       or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
-    AP.missReceipt.attempted = true
-    fierce:ActivateAndBlock()
-    return true
+    return AP:useFierce(match, a, fierce, "miss")
   end
   if AP:missed(a) then return false end
   if origin == "illusion" then
@@ -1369,7 +1367,8 @@ function Game.deflect(a, origin, fierce)
   local current = Game.lastClientClick(a)
   local admitted = current ~= nil and current ~= previous
   if admitted and origin ~= "spam" then AP.lastClickAt = a.LastDeflectCallAt or clock() end
-  return admitted
+  if not admitted then return false, "input-declined" end
+  return true
 end
 
 function Game.parryConfirm()
@@ -1845,6 +1844,26 @@ end
 
 -- A normal miss is not required once pressure has closed both windows.
 -- Keep the latch on the match feed so a temporary Auto Spam stop cannot rearm it.
+function AP:useFierce(f, a, fierce, reason)
+  local s = f.sample
+  if not running or mode ~= "match" or f ~= match or not s or not f.red
+    or f.fierceFlight == s.flightId or Game.blockAbility() ~= a or not a:IsOwnerAlive()
+    or not self:targetConfirmed(f) or AS.pendingPull(clock())
+    or type(fierce) ~= "table" or type(fierce.ActivateAndBlock) ~= "function"
+    or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
+  f.fierceFlight = s.flightId
+  if self.missReceipt then self.missReceipt.attempted = true end
+  local ok, err = pcall(fierce.ActivateAndBlock, fierce)
+  if not ok then
+    f.fierceFlight = nil
+    Runtime.report(err)
+    return false
+  end
+  lastManual, lastManualClick = a.LastDeflectCallAt, Game.lastClientClick(a)
+  D.lastFierceReason, D.lastFierceFlight = reason, s.flightId
+  return true
+end
+
 function AP:clashFierce(a, f)
   local started = workspace:GetAttribute("ClashStartedAt")
   local s = f.sample
@@ -1880,14 +1899,9 @@ function AP:clashFierce(a, f)
 
   if not running or Game.blockAbility() ~= a or f.sample ~= s or not self:targetConfirmed(f)
     or workspace:GetAttribute("ClashStartedAt") ~= started then return false end
+  if not self:useFierce(f, a, fierce, "clash-end") then return false end
   f.fierceStarted = started
-  local ok, err = pcall(fierce.ActivateAndBlock, fierce)
-  if not ok then
-    Runtime.report(err)
-    return false
-  end
   D.clashFierceAt, D.clashFierceFlight = stamp, s.flightId
-  lastManual, lastManualClick = a.LastDeflectCallAt, Game.lastClientClick(a)
   return true
 end
 
@@ -1917,6 +1931,7 @@ function AP:rescueDue(f, now)
   local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
   local lead = ping + early
   local impact = AP.forecast(f, age, root.Position, Game.rootVelocity(), radius, max(0.06, lead + max(Game.frameBudget() * 2, 0.035)), H)
+  if impact then impact = max(impact, AS.returnLeft(s, age)) end
   D.rescueImpactMs, D.rescueLeadMs = impact and impact * 1000 or nil, lead * 1000
   if not impact then return false, nil end
   local deadline = predictionAt + impact - lead
@@ -1942,7 +1957,7 @@ function AP:pressReady(a)
   return reason == nil
 end
 
-function AP.dispatch(f, a)
+function AP.dispatch(f, a, impactAt)
   if f.red ~= true or not running then return end
   local now, training = clock(), mode == "training"
   if f.spent or (not training and f.sample and f.blockedFlight == f.sample.flightId) then return end
@@ -1993,6 +2008,16 @@ function AP.dispatch(f, a)
   if result == false then
     release(f, shot)
     D.status = "defesa nao admitida"
+    -- Only a rejected real AP input with no time for a retry warrants Fierce.
+    if not training and reason == "input-declined" and impactAt
+      and f.sample and f.sample.flightId == shot.flightId and not shot.confirmed
+      and not f.spent and f.blockedFlight ~= shot.flightId and not AP.attempt
+      and impactAt <= clock() + ping + max(Game.frameBudget(), CONFIG.nativeClickGap) + Game.uncertainty(false)
+      and AP:useFierce(f, a, Game.client.Abilities[19], "ap-declined") then
+      f.blockedFlight = shot.flightId
+      AP.pause("deflexo feroz apos entrada recusada")
+      return
+    end
     if reason == "ap-click-gap" or reason == "native-spacing" then
       Runtime.schedule(AP:clickReadyAt(training and nil or a))
     end
@@ -2074,9 +2099,9 @@ function AP.evaluate()
     end
     if a then
       AP:observeWindow(a, now)
-      if red and AP:clashFierce(a, f) then
-        if AS.state.ability then AS.stop("clash-fierce") end
-        AP.pause("deflexo feroz de fim de clash solicitado")
+      if red and ((f.sample and f.fierceFlight == f.sample.flightId) or AP:clashFierce(a, f)) then
+        if AS.state.ability then AS.stop("fierce") end
+        AP.pause("deflexo feroz solicitado")
         return
       end
       if Game.evaluateIllusions(a, now) then return end
@@ -2085,8 +2110,7 @@ function AP.evaluate()
         local receipt = AP.missReceipt
         local fierce = Game.client.Abilities[19]
         local deadline
-        if not (AS.confirmedPair() and Game.game:IsInClash(player))
-          and AP:rescueEvidence(a, now) and type(fierce) == "table"
+        if AP:rescueEvidence(a, now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function" and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
           local due
           due, deadline = AP:rescueDue(f, now)
@@ -2190,7 +2214,7 @@ function AP.evaluate()
   local deadline = predictionAt + impact - lead
   if deadline <= clock() + 0.000001 then
     D.decisionReadyAt = clock()
-    AP.dispatch(f, a)
+    AP.dispatch(f, a, predictionAt + impact)
   else
     D.status = "defesa agendada"
     Runtime.schedule(deadline)
@@ -2354,6 +2378,7 @@ end
 -- press can cover the incoming flight; waiting keeps ordinary AP available.
 function AS.ballWindowExit(a, now, context)
   if context.target ~= uid then return "await-incoming-ball", "wait" end
+  if match.fierceFlight == context.sample.flightId then return "fierce", "stop" end
   local s, plan = context.sample, context.plan
   -- Only the last opponent in this exchange can authorize an incoming return.
   if workspace:GetAttribute("LastParryBy") ~= AS.state.partnerId
@@ -2861,6 +2886,7 @@ env.AutoParryLabStats = function()
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
     requests = S.spamCalls, lastError = D.lastError,
+    lastFierceReason = D.lastFierceReason, lastFierceFlight = D.lastFierceFlight,
     clashFierceAt = D.clashFierceAt, clashFierceFlight = D.clashFierceFlight,
   }
 end
