@@ -45,7 +45,7 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
-  closeSpamExitTolerance = 0.025, -- Extra tolerance for borderline exit forecasts only.
+  closeSpamExitTolerance = 0.040, -- Extra tolerance for borderline exit forecasts only.
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
