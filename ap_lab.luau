@@ -24,6 +24,7 @@ end
 
 -- configuration
 local CONFIG = {
+  autoSpamEnabled = false,
   autoUpdateInterval = 10,
   defaultCps = 50,
   nativeClickGap = 0.008,
@@ -2786,6 +2787,10 @@ function Spam.tick()
 end
 
 function Spam.update(a, now)
+  if not CONFIG.autoSpamEnabled then
+    if Spam.state.ability then Spam.stop("disabled") end
+    return false
+  end
   if Spam.state.ability and Spam.state.ability ~= a then Spam.stop("transport-unavailable") end
   local action, reason, entry = AS:decide(a, now)
   if action == "idle" then return false end
