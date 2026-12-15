@@ -41,8 +41,7 @@ local CONFIG = {
   maxRadius = 16,
   rallyAge = 2,
   naturalLead = 0.035,
-  speedLead = 0.1,
-  apWindowFactorMax = 0.8,
+  apWindowFactorMax = 0.45,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
   spamMinHits = 3,
@@ -1804,12 +1803,9 @@ function AP:targetConfirmed(f)
 end
 
 function AP:matchEarly(speed, radius, w, usable)
-  local base = mode == "training" and T.BaseSpeed or Game.baseSpeed
-  local cap = mode == "training" and T.MaxSpeed or Game.maxSpeed
-  local ratio = clamp((speed - base) / max(1, cap - base), 0, 1)
-  local wanted = CONFIG.naturalLead + CONFIG.speedLead * ratio
-  local early = min(usable, w * CONFIG.apWindowFactorMax, wanted)
-  return early, max(0, early - min(usable, w * CONFIG.apWindowFactorMax, CONFIG.naturalLead))
+  -- The native window already shrinks with speed. Use a fixed fraction,
+  -- with no additive speed or rally bonus; preserve the uncertainty cap.
+  return max(0, min(usable, w * CONFIG.apWindowFactorMax)), 0
 end
 
 function AP:apMovement(s, own, velocity)
