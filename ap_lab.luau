@@ -2396,7 +2396,8 @@ function AS.missExit(a, now, context)
   -- Close, established exchanges need no extra frame-based exit padding.
   -- Preserve the simulation step, network uncertainty and every hard exit.
   local delta = own - other.Position
-  local fullRadius = min(Game.rawRange(), plan.exitReach)
+  -- Both players must remain inside each other's full radius.
+  local fullRadius = min(Game.rawRange(), Game.rawRange(context.who), plan.exitReach)
   local closeHorizon = ping + uncertainty + max(CONFIG.step, Game.frameBudget())
   if not dash and not remoteDash and delta:Dot(delta) <= fullRadius ^ 2
     and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, closeHorizon, fullRadius)
