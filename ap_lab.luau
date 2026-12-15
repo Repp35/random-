@@ -2231,9 +2231,9 @@ function AS.windowLead(a, now)
   local remaining = attempt and attempt.ability == a and min(w, attempt.untilAt - now) or w
   local cps = Game.clickLimit()
   if cps <= 0 then return end
-  local lead = ping + jitter * 2 + Game.frameBudget() * 2 + max(1 / cps, CONFIG.nativeClickGap)
+  local lead = ping + jitter * 2 + Game.frameBudget() + max(1 / cps, CONFIG.nativeClickGap)
   local limit = max(0, ping + remaining - margin)
-  return min(lead, limit), limit
+  return min(lead, limit)
 end
 
 function AS.closeEntry(_, now, target)
@@ -2338,13 +2338,12 @@ function AS.opponentMotion(other, now)
   local speed = base and base.DashSpeed or 120
   local duration = base and base.DashTime or 0.2
   if velocity.Magnitude >= speed * 0.5 then
-    if velocity.Magnitude > speed * 1.08 then tracker.nonstandard = true end
     tracker.untilAt = tracker.untilAt or now + duration
     local left = tracker.untilAt - now
     -- A sustained high speed beyond a standard dash is still motion.
     return velocity, left > 0 and left or min(0.12, Game.frameBudget() * 2), true
   end
-  tracker.untilAt, tracker.nonstandard = nil, nil
+  tracker.untilAt = nil
   return velocity, AS.walkHorizon(), false
 end
 
@@ -2413,7 +2412,7 @@ end
 
 -- Forecast IsInClash at receipt, independently of the click interval.
 function AS.arrivalRisk(stamp, target, other, plan, velocity, duration)
-  local horizon = ping + min(0.05, 2 * jitter)
+  local horizon = ping + min(0.05, 2 * jitter) + min(0.010, Game.frameBudget())
   local last = workspace:GetAttribute("LastParryAt")
   if finite(last) then
     local limit = target == workspace:GetAttribute("LastParryTarget") and 2.5 or 1
@@ -2430,7 +2429,7 @@ end
 function AS.missExit(a, now, context)
   local s, other = context.sample, context.other
   local age = max(0, context.stamp - s.serverTime)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
+  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(0.010, Game.frameBudget()) + min(jitter * 2, 0.05)
   local own, velocity = root.Position, Game.rootVelocity()
   local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
   local plan = context.plan
@@ -2586,33 +2585,6 @@ function AS.preflight(a, now)
   return reason and "stop" or "run", reason
 end
 
--- Only the standard dash may advance admission. Remote dash identity is
--- inferred from its replicated speed, direction and remaining burst time.
-function AS.dashLead(delta, reach, plan, dash, velocity, duration, fast, now)
-  local abilities = Game.client and Game.client.Abilities
-  local base = abilities and abilities[2]
-  if dash and dash ~= base then return end
-  local speed = base and base.DashSpeed or 120
-  local tracker = AS.remoteMotion
-  if fast and (not tracker or tracker.nonstandard or not tracker.untilAt or tracker.untilAt <= now
-    or velocity.Magnitude < speed * 0.85 or velocity.Magnitude > speed * 1.08) then return end
-  if not dash and not fast then return end
-  local distance = delta.Magnitude
-  if distance <= 0.01 or distance > CONFIG.clashActivationMaxDistance then return end
-  local toward = delta.Unit
-  local ownIn = dash and plan.duration > 0 and -plan.velocity:Dot(toward) or 0
-  local otherIn = fast and velocity:Dot(toward) or 0
-  local closing = (velocity - plan.velocity):Dot(toward)
-  if max(ownIn, otherIn) < speed * 0.7 or closing < speed * 0.5 then return end
-  local frame = min(0.02, Game.frameBudget())
-  local extra = frame * min(1, closing / speed)
-  local t = ping + extra
-  local projected = delta + plan.velocity * min(plan.duration, t) - velocity * min(duration, t)
-  -- No fixed radius bonus. Reject glancing trajectories and overshoots.
-  if projected.Magnitude >= distance or projected.Magnitude > reach or projected:Dot(delta) <= 0 then return end
-  return extra
-end
-
 function AS:admit(a, now)
   local function reject(reason)
     D.spamAdmissionReason = reason
@@ -2645,32 +2617,19 @@ function AS:admit(a, now)
   local radius = Game.range()
   local reach = AS.activationReach(radius, Game.range(who))
   local delta = root.Position - other.Position
-  local outside = delta.Magnitude > reach
-  local lead, limit = AS.windowLead(a, now)
+  if delta.Magnitude > reach then return reject("activation-outside-radius") end
+  local lead = AS.windowLead(a, now)
   local age = max(0, Game.server() - s.serverTime)
   -- A block can be buffered while the ball is still returning.
   -- Time admission by contact, not by the later release of the return.
   if not lead or lead <= 0 then return reject("await-return-window") end
   local velocity, plan = Game.rootVelocity(), AS.exitContext.plan
-  local dash = AS.localPlan(plan, velocity, now)
-  local remoteVelocity, remoteTime, fast = AS.opponentMotion(other, now)
-  local extra = AS.dashLead(delta, reach, plan, dash, remoteVelocity, remoteTime, fast, now)
-  if outside and not extra then return reject("activation-outside-radius") end
+  AS.localPlan(plan, velocity, now)
+  local remoteVelocity, remoteTime = AS.opponentMotion(other, now)
   local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime)
   if risk then return reject(risk) end
-  local horizon = extra and min(limit, lead + extra) or lead
-  local impact = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
-  if not impact or impact > horizon then return reject("await-contact") end
-  if outside or impact > lead then
-    local release = max(impact, AS.returnLeft(s, age))
-    for _, t in ipairs({ impact, release }) do
-      local gap = delta + plan.velocity * min(plan.duration, t) - remoteVelocity * min(remoteTime, t)
-      if gap.Magnitude > reach or gap:Dot(delta) <= 0 then return reject("dash-not-converging") end
-    end
-    D.spamDashAdvanceMs = max(0, impact - lead) * 1000
-  else
-    D.spamDashAdvanceMs = nil
-  end
+  local impact = predict(match, age, root.Position, velocity, radius, lead, H, nil, false, plan)
+  if not impact or impact > lead then return reject("await-contact") end
   D.spamEntryGate, D.spamEntryImpactMs, D.spamEntryReach = entry.reason, impact * 1000, reach
   return entry
 end
