@@ -46,6 +46,7 @@ local CONFIG = {
   auxWindowFactor = 0.45,
   clashTargetAge = 1.75,
   spamMinHits = 2,
+  clashPressureEnd = 22,
   clashActivationMaxDistance = 35,
 }
 
@@ -883,7 +884,7 @@ function Game.receiptWindow(baseWindow, current)
   if ping <= 0 or not finite(started) or not finite(hits) or hits < 2 then return current end
   local elapsed = max(0, Game.server() + ping - started)
   local compressed = baseWindow - max(0, baseWindow - 0.08) * clamp((elapsed - 2) / 13, 0, 1)
-  return min(current, compressed * clamp((22 - elapsed) / 7, 0, 1))
+  return min(current, compressed * clamp((CONFIG.clashPressureEnd - elapsed) / 7, 0, 1))
 end
 
 function Game.deflectWindow(speed, training, atReceipt)
@@ -1842,6 +1843,54 @@ function AP:apMovement(s, own, velocity)
   return horizontal, retreat > 0.5
 end
 
+-- A normal miss is not required once pressure has closed both windows.
+-- Keep the latch on the match feed so a temporary Auto Spam stop cannot rearm it.
+function AP:clashFierce(a, f)
+  local started = workspace:GetAttribute("ClashStartedAt")
+  local s = f.sample
+  if not finite(started) or not s or not f.red or not H or not root then return false end
+  local stamp = Game.server()
+  if stamp - started < CONFIG.clashPressureEnd or not AS.confirmedPair()
+    or not self:targetConfirmed(f) or workspace:GetAttribute("GameBallFlight") ~= s.flightId
+    or workspace:GetAttribute("LastParryTarget") ~= uid or not a:IsOwnerAlive()
+    or (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace)
+    or AS.pendingPull(clock()) then return false end
+  local partner = AS.nativePartner()
+  if not finite(partner) or partner == 0 or partner == uid
+    or workspace:GetAttribute("LastParryBy") ~= partner then return false end
+  local who = Game.liveOpponent(partner)
+  if not who or Game.deflectWindow(s.speed, false) > 0
+    or Game.game:ApplyClashPressure(0.85, who) > 0 then return false end
+  if f.fierceStarted == started then return true end
+  local fierce = Game.client.Abilities[19]
+  if type(fierce) ~= "table" or type(fierce.ActivateAndBlock) ~= "function"
+    or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
+
+  local age = max(0, stamp - s.serverTime)
+  local lead = min(1, ping + Game.frameBudget() + Game.uncertainty(false))
+  local release = AS.returnLeft(s, age)
+  if release > lead then return false end
+  local velocity = Game.rootVelocity()
+  local motion = self:apMovement(s, root.Position, velocity)
+  local impact = AP.forecast(f, age, root.Position, velocity, Game.range(), lead, H, motion)
+  if not impact or max(impact, release) > lead then return false end
+  local attempt = self.attempt
+  if attempt and attempt.ability == a and attempt.flightId == s.flightId
+    and attempt.untilAt >= clock() + max(impact, release) then return false end
+
+  if not running or Game.blockAbility() ~= a or f.sample ~= s or not self:targetConfirmed(f)
+    or workspace:GetAttribute("ClashStartedAt") ~= started then return false end
+  f.fierceStarted = started
+  local ok, err = pcall(fierce.ActivateAndBlock, fierce)
+  if not ok then
+    Runtime.report(err)
+    return false
+  end
+  D.clashFierceAt, D.clashFierceFlight = stamp, s.flightId
+  lastManual, lastManualClick = a.LastDeflectCallAt, Game.lastClientClick(a)
+  return true
+end
+
 function AP:rescueEvidence(a, now)
   local receipt = self.missReceipt
   return self:missed(a) and not receipt.attempted and a:IsOwnerAlive()
@@ -2025,13 +2074,19 @@ function AP.evaluate()
     end
     if a then
       AP:observeWindow(a, now)
+      if red and AP:clashFierce(a, f) then
+        if AS.state.ability then AS.stop("clash-fierce") end
+        AP.pause("deflexo feroz de fim de clash solicitado")
+        return
+      end
       if Game.evaluateIllusions(a, now) then return end
       if AP:missed(a) then
         if AS.state.ability then AS.stop("miss") end
         local receipt = AP.missReceipt
         local fierce = Game.client.Abilities[19]
         local deadline
-        if AP:rescueEvidence(a, now) and type(fierce) == "table"
+        if not (AS.confirmedPair() and Game.game:IsInClash(player))
+          and AP:rescueEvidence(a, now) and type(fierce) == "table"
           and type(fierce.ActivateAndBlock) == "function" and fierce:IsOwnerAlive() and fierce:IsAvailable(false) then
           local due
           due, deadline = AP:rescueDue(f, now)
@@ -2806,6 +2861,7 @@ env.AutoParryLabStats = function()
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
     requests = S.spamCalls, lastError = D.lastError,
+    clashFierceAt = D.clashFierceAt, clashFierceFlight = D.clashFierceFlight,
   }
 end
 env.AutoParryLabStop = Runtime.stop
