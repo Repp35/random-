@@ -28,8 +28,6 @@ local CONFIG = {
   autoUpdateInterval = 10,
   defaultCps = 50,
   nativeClickGap = 0.008,
-  closeTargetSpamDistance = 5,
-  closeReceiptAge = 0.15,
   muteSwordSounds = false,
   reduceCosmeticVFX = true,
   trainGap = 0.03,
@@ -44,8 +42,9 @@ local CONFIG = {
   naturalLead = 0.035,
   speedLead = 0.1,
   apWindowFactorMax = 0.85,
-  clashRecent = 0.7,
   clashTargetAge = 1.75,
+  spamExitLead = 0.060,
+  spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
 
@@ -1035,7 +1034,6 @@ function Game.matchMiss(nonfatal, lastDeflector, flightId)
     AP.attempt = nil
     match.departureFloor = max(match.departureFloor or -INF, match.sample and match.sample.serverTime or -INF)
     D.missLockout = true
-    Game.closeTargetReceipt = nil
     if Spam.state.ability then Spam.stop("confirmed-miss") end
     lastEval = -INF
     Runtime.queue()
@@ -1376,7 +1374,6 @@ end
 function Game.clashHit(position, by, speed, flightId)
   if not running then return end
   if Game.oldFlight(flightId) then return end
-  AS:hit(position, by, clock())
   Runtime.queue()
 end
 
@@ -1608,7 +1605,6 @@ function Game.resetMatch()
   AS.remoteMotion = nil
   AS.dash, AS.dashEnd = nil, nil
   table.clear(Game.illusionShots)
-  Game.closeTargetReceipt = nil
   Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   Spam.reset()
   AP.lastClickAt = nil
@@ -1769,7 +1765,6 @@ function AP:observeWindow(a, now)
     attempted = false, nonfatal = true,
   }
   match.spent, D.missLockout, D.missSource = true, true, "window-expired"
-  Game.closeTargetReceipt = nil
   if Spam.state.ability then Spam.stop("miss") end
 end
 
@@ -2171,31 +2166,7 @@ function AP.evaluate()
   end
 end
 
--- AS: independent activation proposals; shared validation and binary lifecycle.
-
-function AS:forget()
-  self.lastHit, self.entry = nil, nil
-  self.ownAt = nil
-end
-
-function AS:hit(position, by, now)
-  if not finite(by) or not vector(position) then
-    return
-  end
-  if by == uid then
-    self.ownAt = now
-  end
-  local previous = self.lastHit
-  local lifetime = min(CONFIG.clashRecent, max(0.2, ping * 2 + Game.frameBudget() * 2 + jitter * 2))
-  if previous and previous.by ~= by and (previous.by == uid or by == uid) and now - previous.at <= lifetime then
-    local partner = by == uid and previous.by or by
-    self.entry = partner ~= 0 and { partner = partner, at = now, lifetime = lifetime } or nil
-  else
-    self.entry = nil
-  end
-  self.lastHit = { by = by, at = now, lifetime = lifetime }
-end
-
+-- Auto Spam uses the native consecutive parry counter.
 function AS.read(now)
   if not AS.dirty then
     return
@@ -2229,40 +2200,20 @@ function AS.windowLead(a, now)
   if w <= margin then return end
   local attempt = AP.attempt
   local remaining = attempt and attempt.ability == a and min(w, attempt.untilAt - now) or w
-  local cps = Game.clickLimit()
-  if cps <= 0 then return end
-  local lead = ping + jitter * 2 + Game.frameBudget() + max(1 / cps, CONFIG.nativeClickGap)
+  if Game.clickLimit() <= 0 then return end
+  local lead = ping + min(0.008, jitter + CONFIG.step)
   local limit = max(0, ping + remaining - margin)
   return min(lead, limit)
 end
 
-function AS.closeEntry(_, now, target)
-  local close = Game.closeTargetReceipt
-  if target == uid and close and now - close.at <= CONFIG.closeReceiptAge + AP:padding()
-    and close.ball == ball and close.character == player.Character then
-    return { partner = close.previousTarget, reason = "close-target-transition", reach = CONFIG.closeTargetSpamDistance }
-  end
-end
-
 function AS.activationReach(ownRange, otherRange)
-  local fullRadius = ownRange + otherRange + H.kill
-  return min(CONFIG.clashActivationMaxDistance, fullRadius), fullRadius
+  return min(CONFIG.clashActivationMaxDistance, ownRange + otherRange)
 end
 
-function AS.reciprocalEntry(_, now, target, partner)
-  if target ~= uid or AS.by ~= partner or AS.target ~= uid then return end
-  local entry = AS.entry
-  local paired = entry and entry.partner == partner and AS.ownAt
-    and now - entry.at <= entry.lifetime and now - AS.ownAt <= CONFIG.clashTargetAge
-  -- MarkParry increments the counter only for a return by the same pair.
+function AS.confirmedPair()
   local hits = workspace:GetAttribute("ClashHits")
-  if not paired and not (finite(hits) and hits >= 2) then return end
-  if not finite(AS.stamp) or now - AS.parryClock < -0.02
-    or now - AS.parryClock > CONFIG.clashTargetAge then return end
-  return { partner = partner, reason = "confirmed-reciprocal-contact" }
+  return finite(hits) and hits >= CONFIG.spamMinHits
 end
-
-AS.activationGates = { AS.closeEntry, AS.reciprocalEntry }
 
 function AS.flightExit(_, now, context)
   local s, stamp, target = context.sample, context.stamp, context.target
@@ -2394,6 +2345,7 @@ function AS.clashExit()
   local partner = AS.nativePartner()
   if not partner then return "native-clash-ended" end
   if partner ~= Spam.state.partnerId then return "exchange-changed" end
+  if not AS.confirmedPair() then return "exchange-reset" end
 end
 
 -- Both entry and exit use the same projected hitbox and packet arrival.
@@ -2407,19 +2359,19 @@ end
 
 function AS.outsideClash(delta, plan, velocity, duration, t)
   local offset = delta + plan.velocity * min(plan.duration, t) - velocity * min(duration, t)
-  return offset:Dot(offset) > CONFIG.clashActivationMaxDistance ^ 2
+  return offset:Dot(offset) > plan.exitReach ^ 2
 end
 
 -- Forecast IsInClash at receipt, independently of the click interval.
 function AS.arrivalRisk(stamp, target, other, plan, velocity, duration)
-  local horizon = ping + min(0.05, 2 * jitter) + min(0.010, Game.frameBudget())
+  local horizon = ping + min(0.05, 2 * jitter) + CONFIG.spamExitLead
   local last = workspace:GetAttribute("LastParryAt")
   if finite(last) then
     local limit = target == workspace:GetAttribute("LastParryTarget") and 2.5 or 1
     if stamp + horizon - last > limit then return "clash-expiring" end
   end
   local delta = root.Position - other.Position
-  if AS.outsideClash(delta, plan, velocity, duration, horizon)
+  if delta:Dot(delta) > plan.exitReach ^ 2 or AS.outsideClash(delta, plan, velocity, duration, horizon)
     or (plan.duration < horizon and AS.outsideClash(delta, plan, velocity, duration, plan.duration))
     or (duration < horizon and AS.outsideClash(delta, plan, velocity, duration, duration)) then
     return "leaving-clash-before-arrival"
@@ -2429,11 +2381,12 @@ end
 function AS.missExit(a, now, context)
   local s, other = context.sample, context.other
   local age = max(0, context.stamp - s.serverTime)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(0.010, Game.frameBudget()) + min(jitter * 2, 0.05)
+  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + CONFIG.spamExitLead + min(jitter * 2, 0.05)
   local own, velocity = root.Position, Game.rootVelocity()
   local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
   local plan = context.plan
   local dash = AS.localPlan(plan, velocity, now)
+  plan.exitReach = min(CONFIG.clashActivationMaxDistance, Game.range() + Game.range(context.who) + H.kill)
   local risk = AS.arrivalRisk(context.stamp, context.target, other, plan, remoteVelocity, remoteTime)
   if risk then
     D.projectedBlockCooldownMs = 1450
@@ -2602,15 +2555,11 @@ function AS:admit(a, now)
   if not finite(partner) or partner == uid or partner == 0 then return reject("no-native-clash") end
   AS.read(now)
   if AS.by ~= partner or AS.target ~= uid then return reject("await-return") end
-  local entry
-  for _, gate in ipairs(self.activationGates) do
-    local candidate = gate(a, now, target, partner)
-    if candidate and candidate.partner == partner then entry = candidate break end
-  end
-  if not entry then return reject("activation-not-ready") end
+  if not AS.confirmedPair() then return reject("await-established-clash") end
+  if not finite(AS.stamp) or now - AS.parryClock < -0.02
+    or now - AS.parryClock > CONFIG.clashTargetAge then return reject("await-recent-parry") end
   local who, other = Game.liveOpponent(partner)
   if not who then return reject("player-unavailable") end
-  -- Shared by closeEntry and reciprocalEntry, regardless of distance.
   AS.routeCache = nil
   local redirect = AS.route(who, other, now)
   if redirect then return reject(redirect) end
@@ -2620,18 +2569,17 @@ function AS:admit(a, now)
   if delta.Magnitude > reach then return reject("activation-outside-radius") end
   local lead = AS.windowLead(a, now)
   local age = max(0, Game.server() - s.serverTime)
-  -- A block can be buffered while the ball is still returning.
-  -- Time admission by contact, not by the later release of the return.
-  if not lead or lead <= 0 then return reject("await-return-window") end
+  if not lead or lead <= 0 or AS.returnLeft(s, age) > lead then return reject("await-return-window") end
   local velocity, plan = Game.rootVelocity(), AS.exitContext.plan
   AS.localPlan(plan, velocity, now)
   local remoteVelocity, remoteTime = AS.opponentMotion(other, now)
+  plan.exitReach = reach
   local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime)
   if risk then return reject(risk) end
   local impact = predict(match, age, root.Position, velocity, radius, lead, H, nil, false, plan)
   if not impact or impact > lead then return reject("await-contact") end
-  D.spamEntryGate, D.spamEntryImpactMs, D.spamEntryReach = entry.reason, impact * 1000, reach
-  return entry
+  D.spamEntryGate, D.spamEntryImpactMs, D.spamEntryReach = "established-clash", impact * 1000, reach
+  return { partner = partner, reason = D.spamEntryGate }
 end
 
 function AS:decide(a, now)
@@ -2643,21 +2591,17 @@ end
 
 -- SPAM: lifecycle and paced clicks; all sends go through Game.deflect.
 
-function Spam.reset(clearHistory)
+function Spam.reset()
   AS.watchRoute(nil)
   Runtime.cancel()
   spamEpoch = spamEpoch + 1
-  if clearHistory ~= false then
-    AS:forget()
-    Game.closeTargetReceipt = nil
-  end
   table.clear(Spam.state)
   D.spamming, D.inClash, D.spamStopReason = false, false, nil
 end
 
 function Spam.stop(reason)
   if not Spam.state.ability then return false end
-  Spam.reset(false)
+  Spam.reset()
   S.spamStops = S.spamStops + 1
   D.spamming, D.inClash, D.spamStopReason = false, false, reason
   D.spamGate, D.spamGateReason = "stop", reason
@@ -2723,7 +2667,7 @@ function Spam.update(a, now)
   if action == "start" then
     local who = Game.liveOpponent(entry.partner)
     if not who then return false end
-    Spam.reset(false)
+    Spam.reset()
     AS.watchRoute(who)
     Spam.state.ability, Spam.state.partnerId, Spam.state.clickAt = a, entry.partner, now
     D.clashDetector = entry.reason
@@ -2876,24 +2820,6 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
     AS.routeCache = nil
     if Spam.state.ability and target ~= uid and target ~= Spam.state.partnerId then
       Spam.stop("exchange-changed")
-    end
-    Game.closeTargetReceipt = nil
-    if running and target == uid and finite(previous)
-      and previous ~= uid and previous ~= 0
-      and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
-      local b = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
-      local char = player.Character
-      local ownRoot = child(char, "HumanoidRootPart")
-      local ballData = child(workspace, "BallData")
-      if b and b:IsA("BasePart") and ownRoot and ownRoot:IsA("BasePart")
-        and not (ballData and ballData:GetAttribute("Frozen") == true) then
-        local distance = (b.Position - ownRoot.Position).Magnitude
-        D.closeTargetObservedDistance = distance
-        if distance <= CONFIG.closeTargetSpamDistance then
-          Game.closeTargetReceipt = { at = clock(), stamp = Game.server(), ball = b,
-            character = char, previousTarget = previous, distance = distance }
-        end
-      end
     end
   end
   -- Record each target transition even when several signals arrive before
