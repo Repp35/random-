@@ -83,6 +83,7 @@ local function reset(f, reason)
   f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache, f.forecast = nil, nil, nil, nil, false, nil, nil, nil
   table.clear(f.shots)
   f.incomingAt, f.blockedFlight, f.redirectFlight = nil, nil, nil
+  f.fierceFlight, f.fierceUsedFlight, f.queuedFlight = nil, nil, nil
   f.epoch, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, nil, nil, nil, reason
 end
 local function color(f, red, now)
@@ -1038,7 +1039,7 @@ function Game.matchMiss(nonfatal, lastDeflector, flightId)
       flightStamp = match.sample and match.sample.serverTime or -INF,
       parryStamp = workspace:GetAttribute("LastParryAt"),
       source = "BallMiss", attempted = false, nonfatal = nonfatal == true,
-      flightId = flightId,
+      flightId = finite(flightId) and flightId or (match.sample and match.sample.flightId),
     }
     D.missSource, D.missReceivedAt = "BallMiss", AP.missReceipt.at
     D.missNonfatal, D.missLastDeflector = nonfatal == true, lastDeflector
@@ -1482,6 +1483,7 @@ function AS.route(who, other, now)
   local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
     and spatial.HitCounter >= spatial.HitsRequired - 1
   local roster = AS.roster()
+  AS.state.multipleTargets = #roster > 2
   local mine = AS.cameraTarget(player, root, ownCamera, roster, teams, nearest)
   local theirs = AS.cameraTarget(who, other, theirCamera, roster, teams, false)
   D.spamCameraPartner, D.spamLocalCameraTarget, D.spamRemoteCameraTarget = who.UserId, mine, theirs
@@ -1731,11 +1733,25 @@ function AP:missed(a)
   return receipt ~= nil and receipt.ability == a and receipt.character == player.Character
 end
 
+-- Release only the failed input. Keep the packet floor and a later defense intact.
+function AP:rearm(flight, at)
+  local shot = match.shot
+  if shot and (shot.confirmed or shot.at > at or (flight and shot.flightId ~= flight)) then return end
+  if shot then release(match, shot) end
+  match.spent = false
+  if flight then
+    if match.blockedFlight == flight then match.blockedFlight = nil end
+    if match.fierceFlight == flight then match.fierceFlight = nil end
+    if match.queuedFlight == flight then match.queuedFlight = nil end
+  end
+  match.forecast, lastEval = nil, -INF
+  D.rearmedFlight = flight
+end
+
 function AP:recover()
+  local receipt = self.missReceipt
   self.missReceipt, D.missLockout = nil, false
-  if match.shot and not match.shot.confirmed then release(match, match.shot) end
-  if not match.shot then match.spent = false end
-  lastEval = -INF
+  if receipt then self:rearm(receipt.flightId, receipt.at) end
 end
 
 function AP:observeWindow(a, now)
@@ -1750,6 +1766,12 @@ function AP:observeWindow(a, now)
   end
   if a:IsAvailable(true) then
     self.attempt = nil
+    -- Cooldown can finish before the deferred miss check. Never reopen
+    -- on an early cooldown reset or an already confirmed parry.
+    if now >= window.untilAt and window.flightId and match.sample
+      and match.sample.flightId == window.flightId and self:targetConfirmed(match) then
+      self:rearm(window.flightId, now)
+    end
     return
   end
   if now < window.untilAt then
@@ -1760,7 +1782,7 @@ function AP:observeWindow(a, now)
   self.attempt = nil
   if self:missed(a) then return end
   self.missReceipt = {
-    source = "window-expired", ability = a, character = player.Character,
+    source = "window-expired", ability = a, character = player.Character, flightId = window.flightId,
     at = now, flightStamp = match.sample and match.sample.serverTime or -INF,
     attempted = false, nonfatal = true,
   }
@@ -1837,11 +1859,11 @@ end
 function AP:useFierce(f, a, fierce, reason)
   local s = f.sample
   if not running or mode ~= "match" or f ~= match or not s or not f.red
-    or f.fierceFlight == s.flightId or Game.blockAbility() ~= a or not a:IsOwnerAlive()
+    or f.fierceUsedFlight == s.flightId or Game.blockAbility() ~= a or not a:IsOwnerAlive()
     or not self:targetConfirmed(f) or AS.pendingPull(clock())
     or type(fierce) ~= "table" or type(fierce.ActivateAndBlock) ~= "function"
     or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
-  f.fierceFlight = s.flightId
+  f.fierceFlight, f.fierceUsedFlight = s.flightId, s.flightId
   if self.missReceipt then self.missReceipt.attempted = true end
   local ok, err = pcall(fierce.ActivateAndBlock, fierce)
   if not ok then
@@ -2592,6 +2614,13 @@ function AS.tick(checked)
     if action == "stop" then AS.stop(reason); return end
     if action == "wait" then D.spamming, D.spamGate, D.spamGateReason = false, action, reason; return end
   end
+  -- A queued press survives a camera turn on the server. With other
+  -- targets present, do not renew the queue on a covered flight.
+  if not opening and state.multipleTargets and (match.blockedFlight == flight
+    or match.queuedFlight == flight or (AP.attempt and AP.attempt.flightId == flight)) then
+    state.lastBlocked = "redirect-queue-guard"
+    return
+  end
   if epoch ~= spamEpoch then return end
   state.busy = true
   local admitted, blocked = Spam.click(a)
@@ -2602,7 +2631,7 @@ function AS.tick(checked)
     state.lastSpamCall, state.lastRequestFlight = a.LastDeflectCallAt, flight
     state.lastRequestKind = opening and "open" or "queue"
     state.lastBlocked = nil
-    if opening then match.blockedFlight = flight end
+    if opening then match.blockedFlight = flight else match.queuedFlight = flight end
   else
     state.lastBlocked = blocked or "input-declined"
     if blocked == "native-spacing" and finite(a.LastDeflectCallAt) then
@@ -2871,7 +2900,7 @@ env.AutoParryLabStats = function()
     active = AS.state.ability ~= nil, spamming = D.spamming,
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
-    requests = S.spamCalls, lastError = D.lastError,
+    requests = S.spamCalls, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
     lastFierceReason = D.lastFierceReason, lastFierceFlight = D.lastFierceFlight,
     fierceWindowMs = D.fierceWindowMs,
   }
