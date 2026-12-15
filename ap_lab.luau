@@ -2339,15 +2339,29 @@ function AS.consumeQueue(stamp, target, flight)
   end
 end
 
-function AS.clashExit()
+function AS.clashExit(_, now, context)
   local by, target = workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget")
   local hits, stamp = workspace:GetAttribute("ClashHits"), workspace:GetAttribute("LastParryAt")
   if not finite(by) or not finite(target) or by == 0 or target == 0 or by == target
     or not finite(hits) or not finite(stamp) then return "clash-data-unconfirmed", "wait" end
   local partner = by == uid and target or (target == uid and by or nil)
-  if partner ~= Spam.state.partnerId then return "exchange-changed", "wait" end
-  if hits < CONFIG.spamMinHits then return "exchange-reset", "wait" end
-  if not Game.game:IsInClash(player) then return "native-clash-ended", "wait" end
+  local state, sample = Spam.state, context.sample
+  local flight = workspace:GetAttribute("GameBallFlight")
+  local coherent = Game.fresh(sample, now, context.stamp) and finite(flight)
+    and sample.flightId == flight and sample.targetId == context.target and sample.serverTime >= stamp
+  local started = workspace:GetAttribute("ClashStartedAt")
+  local reset = finite(started) and finite(state.clashStartedAt) and started ~= state.clashStartedAt
+  if partner ~= state.partnerId or reset then
+    return partner ~= state.partnerId and "exchange-changed" or "exchange-reset", coherent and "stop" or "wait"
+  end
+  if not Game.game:IsInClash(player) then
+    -- Native false also covers missing data. Require a coherent snapshot plus
+    -- an explicit native distance or elapsed-time violation before ending.
+    local elapsed = context.stamp - stamp
+    local expired = elapsed > 1 and (elapsed > 2.5 or context.target ~= target)
+    local outside = (root.Position - context.other.Position).Magnitude > CONFIG.clashActivationMaxDistance
+    return "native-clash-ended", coherent and (expired or outside) and "stop" or "wait"
+  end
 end
 
 -- Both entry and exit use the same projected hitbox and packet arrival.
@@ -2693,6 +2707,7 @@ function Spam.update(a, now)
     Spam.reset()
     AS.watchRoute(who)
     Spam.state.ability, Spam.state.partnerId, Spam.state.clickAt = a, entry.partner, now
+    Spam.state.clashStartedAt = workspace:GetAttribute("ClashStartedAt")
     D.clashDetector = entry.reason
     D.spamAdmissionReason = "admitted"
     action, reason = AS.preflight(a, now)
