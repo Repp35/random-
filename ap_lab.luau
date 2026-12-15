@@ -25,7 +25,8 @@ end
 -- configuration
 local CONFIG = {
   autoUpdateInterval = 10,
-  spamCps = 50,
+  defaultCps = 50,
+  nativeClickGap = 0.008,
   apClickGap = 0.05,
   muteSwordSounds = false,
   reduceCosmeticVFX = true,
@@ -590,7 +591,6 @@ Runtime.stop = function()
     pcall(task.cancel, Runtime.updater)
   end
   Runtime.updater = nil
-  if Spam.stopMotor then Spam.stopMotor() end
   Runtime.cancel()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
@@ -1244,11 +1244,16 @@ function Game.bindPressObserver(a)
   Game.pressObservers[a] = true
 end
 
+function Game.clickLimit()
+  local limit = workspace:GetAttribute("CPS_LIMIT")
+  return finite(limit) and max(0, floor(limit)) or CONFIG.defaultCps
+end
+
 function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = "native Deflect", Game.clickLimit()
   return D.transportReady
 end
 
@@ -1260,12 +1265,10 @@ end
 -- Respect native admission without changing its state, limits or transport.
 function Game.nativePressGate(a, now)
   local last = a.LastDeflectCallAt
-  if finite(last) and now - last < 0.008 then return "native-spacing" end
+  if finite(last) and now - last < CONFIG.nativeClickGap then return "native-spacing" end
   local clicks = a.ClickInstances
   if type(clicks) ~= "table" then return "native-queue-unavailable" end
-  local limit = workspace:GetAttribute("CPS_LIMIT")
-  if type(limit) ~= "number" then limit = 50 end
-  if #clicks >= limit then return "native-capacity" end
+  if #clicks >= Game.clickLimit() then return "native-capacity" end
 end
 
 function AP:clickReadyAt(a)
@@ -1304,14 +1307,10 @@ function Game.deflect(a, origin, fierce)
       return false
     end
   end
-  -- Spam delegates admission and transmission entirely to native Deflect.
-  -- Keep the extra admission checks only for ordinary AP.
-  if origin ~= "spam" then
-    local gate = Game.nativePressGate(a, clock())
-    if gate then
-      D.lastPressGateReason = gate
-      return false, gate
-    end
+  local gate = Game.nativePressGate(a, clock())
+  if gate then
+    D.lastPressGateReason = gate
+    return false, gate
   end
   local previous = Game.lastClientClick(a)
   if origin == "spam" then
@@ -2055,7 +2054,6 @@ end
 function Spam.reset()
   Runtime.cancel()
   spamEpoch = spamEpoch + 1
-  if Spam.stopMotor then Spam.stopMotor() end
   table.clear(Spam.state)
   D.spamming, D.inClash, D.spamStopReason = false, false, nil
 end
@@ -2082,42 +2080,31 @@ function Spam.playerDied(who)
   D.spamDeathUserId = who.UserId
 end
 
-function Spam.stopMotor()
-  local timer = Spam.state.motorTimer
-  Spam.state.motorTimer, Spam.state.motorEpoch = nil, nil
-  if timer then pcall(task.cancel, timer) end
-end
-
-function Spam.scheduleMotor(epoch, at)
-  local state = Spam.state
-  if not running or state.motorEpoch ~= epoch or not state.ability then return end
-  state.motorTimer = task.delay(max(0, at - clock()), function()
-    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch or not state.ability then return end
-    state.motorTimer = nil
-    local ok, err = pcall(function()
-      if AS.checkStop(clock()) then return end
-      if not running or state.motorEpoch ~= epoch or not state.ability then return end
-      state.ability:Deflect()
-    end)
-    if not ok then
-      Runtime.report(err)
-      if state.motorEpoch == epoch then Spam.stop("runtime-error") end
-      return
-    end
-    if not running or state.motorEpoch ~= epoch or spamEpoch ~= epoch or not state.ability then return end
-    local interval = 1 / CONFIG.spamCps
-    local nextAt = at + interval
-    local now = clock()
-    if nextAt <= now then
-      nextAt = nextAt + (floor((now - nextAt) / interval) + 1) * interval
-    end
-    Spam.scheduleMotor(epoch, nextAt)
-  end)
-end
-
-function Spam.startMotor(a)
-  Spam.state.motorEpoch = spamEpoch
-  Spam.scheduleMotor(spamEpoch, clock())
+-- The native queue covers all inputs for one second. Only it can free slots.
+function Spam.tick()
+  local state, now = Spam.state, clock()
+  local a, epoch = state.ability, spamEpoch
+  if not running or not a or state.busy or AS.checkStop(now) then return end
+  local cps = min(Game.clickLimit(), 1 / CONFIG.nativeClickGap)
+  D.requestedCps = cps
+  if cps <= 0 then return end
+  local interval = 1 / cps
+  if state.cps ~= cps then
+    state.cps = cps
+    state.clickAt = state.lastSent and state.lastSent + interval or now
+  end
+  local due = state.clickAt
+  if now + 1e-6 < due then return end
+  state.busy = true
+  local sent = Game.deflect(a, "spam")
+  if spamEpoch ~= epoch then return end
+  state.busy = false
+  if not sent then return end
+  local stamp = a.LastDeflectCallAt
+  state.lastSent = finite(stamp) and stamp or now
+  -- Keep frame rounding from accumulating, but never replay a stalled frame.
+  if now - due >= interval then due = now end
+  state.clickAt = due + interval
 end
 
 function Spam.update(a, now)
@@ -2144,7 +2131,6 @@ function Spam.update(a, now)
     Spam.stop("transport-unavailable")
     return false
   end
-  if Spam.state.motorEpoch ~= spamEpoch then Spam.startMotor(a) end
   D.status = "spam de clash local"
   return action == "run"
 end
@@ -2314,6 +2300,14 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     end
   end
   Runtime.wake()
+  if running and Spam.state.ability then
+    local epoch = spamEpoch
+    local ok, err = pcall(Spam.tick)
+    if not ok then
+      if spamEpoch == epoch then Spam.stop("runtime-error") end
+      Runtime.report(err)
+    end
+  end
 end))
 
 Runtime.track(Players.PlayerAdded:Connect(Game.watchDeaths))
