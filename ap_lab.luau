@@ -876,7 +876,17 @@ function Game.range(who, knownRadius)
   return radius > CONFIG.radius and Game.deflectModule and Game.deflectModule.IsCloseRally(who, radius) and CONFIG.radius or radius
 end
 
-function Game.deflectWindow(speed, training)
+-- Forecast the remaining native window at server receipt for this exchange.
+function Game.receiptWindow(baseWindow, current)
+  local started = workspace:GetAttribute("ClashStartedAt")
+  local hits = workspace:GetAttribute("ClashHits")
+  if ping <= 0 or not finite(started) or not finite(hits) or hits < 2 then return current end
+  local elapsed = max(0, Game.server() + ping - started)
+  local compressed = baseWindow - max(0, baseWindow - 0.08) * clamp((elapsed - 2) / 13, 0, 1)
+  return min(current, compressed * clamp((22 - elapsed) / 7, 0, 1))
+end
+
+function Game.deflectWindow(speed, training, atReceipt)
   if training then
     if type(T.GetBlockWindow) == "function" then
       return T.GetBlockWindow(speed)
@@ -887,7 +897,9 @@ function Game.deflectWindow(speed, training)
   local base, cap = Game.baseSpeed or g:GetBaseSpeed(), Game.maxSpeed or g:GetMaxSpeed()
   local w = 0.85 - 0.65 * clamp((speed - base) / max(cap - base, 1), 0, 1)
   if g:IsInClash(player) then
-    w = g:ApplyClashPressure(max(w, g:GetClashMinWindow(speed)), player)
+    local baseWindow = max(w, g:GetClashMinWindow(speed))
+    w = g:ApplyClashPressure(baseWindow, player)
+    if atReceipt then w = Game.receiptWindow(baseWindow, w) end
   end
   return max(0, w)
 end
@@ -2065,8 +2077,9 @@ function AP.evaluate()
     return
   end
   lastEval, lastSample, lastEpoch = now, s, f.epoch
-  local radius, w = s.training and T.DeflectDistance or Game.range(), Game.deflectWindow(s.speed, s.training)
+  local radius, w = s.training and T.DeflectDistance or Game.range(), Game.deflectWindow(s.speed, s.training, true)
   local uncertainty = Game.uncertainty(s.training)
+  if not s.training then uncertainty = min(uncertainty, w * 0.5) end
   local usable = max(0, w - uncertainty)
   local early, speedLead = AP:matchEarly(s.speed, radius, w, usable)
   D.apWindowFactor, D.apWindowFactorEpoch = w > 0 and early / w or 0, f.epoch
@@ -2288,7 +2301,7 @@ function AS.ballWindowExit(a, now, context)
   local s, plan = context.sample, context.plan
   local age = max(0, context.stamp - s.serverTime)
   local speed = min(max(s.speed, s.maxSpeed), s.speed + max(0, s.accel) * (age + ping))
-  local window = min(Game.deflectWindow(speed, false), Game.deflectWindow(s.speed, false))
+  local window = min(Game.deflectWindow(speed, false, true), Game.deflectWindow(s.speed, false, true))
   local opening = a:IsAvailable(true)
   if not opening then
     local attempt = AP.attempt
