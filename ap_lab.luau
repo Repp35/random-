@@ -44,6 +44,7 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
+  closeSpamExitTolerance = 0.025, -- Extra tolerance for borderline exit forecasts only.
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
@@ -2357,9 +2358,9 @@ function AS.localPlan(plan, velocity, now)
   return dash
 end
 
-function AS.outsideClash(delta, plan, velocity, duration, t, reach)
+function AS.outsideClash(delta, plan, velocity, duration, t)
   local offset = delta + plan.velocity * min(plan.duration, t) - velocity * min(duration, t)
-  return offset:Dot(offset) > (reach or plan.exitReach) ^ 2
+  return offset:Dot(offset) > plan.exitReach ^ 2
 end
 
 -- Forecast IsInClash at receipt, independently of the click interval.
@@ -2393,17 +2394,13 @@ function AS.missExit(a, now, context)
     D.projectedBlockCooldownMs = 1450
     return risk
   end
-  -- Close, established exchanges need no extra frame-based exit padding.
-  -- Preserve the simulation step, network uncertainty and every hard exit.
+  -- Proximity only relaxes the soft prediction threshold; it never vetoes an exit.
+  -- Native clash, reciprocal pair, route and arrival checks have already passed.
   local delta = own - other.Position
-  -- Both players must remain inside each other's full radius.
-  local fullRadius = min(Game.rawRange(), Game.rawRange(context.who), plan.exitReach)
-  local closeHorizon = ping + uncertainty + max(CONFIG.step, Game.frameBudget())
-  if not dash and not remoteDash and delta:Dot(delta) <= fullRadius ^ 2
-    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, closeHorizon, fullRadius)
-    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, min(plan.duration, closeHorizon), fullRadius)
-    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, min(remoteTime, closeHorizon), fullRadius) then
-    margin = CONFIG.step + uncertainty
+  local mutualRadius = min(Game.rawRange(), Game.rawRange(context.who))
+  local exitMargin = margin
+  if delta:Dot(delta) <= mutualRadius ^ 2 then
+    exitMargin = max(uncertainty, margin - CONFIG.closeSpamExitTolerance)
   end
   local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
   local window = Game.deflectWindow(speedAtReceipt, false)
@@ -2414,8 +2411,8 @@ function AS.missExit(a, now, context)
   if attempt and attempt.ability == a then
     window = min(window, attempt.untilAt - now)
   end
-  if window <= margin then return "window-will-expire" end
-  local deadline = min(1, ping + window - margin)
+  if window <= exitMargin then return "window-will-expire" end
+  local deadline = min(1, ping + window - exitMargin)
   -- An estimated carry-over may cover contact before the next press arrives.
   -- Never extend a window, ignore a redirect, or bridge a gap in coverage.
   local state = Spam.state
