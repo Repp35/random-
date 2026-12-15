@@ -27,7 +27,7 @@ local CONFIG = {
   autoSpamEnabled = true,
   autoUpdateInterval = 10,
   defaultCps = 50,
-  spamCps = 50,
+  spamCps = 25,
   nativeClickGap = 0.008,
   muteSwordSounds = false,
   reduceCosmeticVFX = true,
@@ -2886,7 +2886,7 @@ end))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUntil" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
--- Multiple scheduler phases share the same bounded 50 CPS cadence.
+-- Multiple scheduler phases share the same bounded 25 CPS cadence.
 -- Event-driven evaluation can still admit or stop spam independently.
 Runtime.track(Run.PreRender:Connect(Spam.pump))
 Runtime.track(Run.PreSimulation:Connect(Spam.pump))
