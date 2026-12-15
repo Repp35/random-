@@ -45,7 +45,6 @@ local CONFIG = {
   apWindowFactorMax = 0.85,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
-  closeSpamExitTolerance = 0.040, -- Persistence of uncertain close-clash forecasts only.
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
@@ -1434,9 +1433,11 @@ function AS.pick(actor, part, camera, roster, teams, nearest)
     origin, look = camera.Position, camera.LookVector.Unit
     if (origin - part.Position).Magnitude > 64 then origin = part.Position end
   end
-  if look and Game.aim and not nearest then
+  if not nearest then
+    if not look or not Game.aim then return nil end
     local ok, chosen = pcall(Game.aim.FindClosestPlayerToCameraFromArray, Game.aim, actor, origin, look, roster, teams)
-    if ok and chosen then return chosen.UserId end
+    -- A missing native choice is not proof of a redirect.
+    return ok and chosen and chosen.UserId or nil
   end
   local best, score = nil, -INF
   for _, who in ipairs(roster) do
@@ -1461,7 +1462,8 @@ end
 function AS.route(who, other, now)
   if AS.pendingPull(now) then
     local caster = AS.pull.id
-    if not caster or (caster ~= uid and caster ~= who.UserId) then return "manifest-redirect" end
+    if not caster then return "manifest-unconfirmed" end
+    if caster ~= uid and caster ~= who.UserId then return "manifest-redirect" end
     if workspace:GetAttribute("GameBallTarget") ~= caster then return "manifest-retarget" end
   end
   local cam = workspace.CurrentCamera
@@ -1483,12 +1485,13 @@ function AS.route(who, other, now)
   local mine = AS.pick(player, root, ownCamera, roster, teams, false)
   local theirs = AS.pick(who, other, theirCamera, roster, teams, false)
   local reason
-  if not mine then reason = "local-aim-unconfirmed"
-  elseif mine ~= who.UserId then reason = "local-redirect"
+  local spatialTarget = nearest and AS.pick(player, root, nil, roster, teams, true) or nil
+  if mine and mine ~= who.UserId then reason = "local-redirect"
+  elseif theirs and theirs ~= uid then reason = "opponent-redirect"
+  elseif spatialTarget and spatialTarget ~= who.UserId then reason = "spatial-redirect"
+  elseif not mine then reason = "local-aim-unconfirmed"
   elseif not theirs then reason = "opponent-aim-unconfirmed"
-  elseif theirs ~= uid then reason = "opponent-redirect"
-  elseif nearest and AS.pick(player, root, nil, roster, teams, true) ~= who.UserId then
-    reason = "spatial-redirect"
+  elseif nearest and not spatialTarget then reason = "spatial-aim-unconfirmed"
   end
   AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason,
     origin = root.Position, partner = other.Position, mode = gamemode, nearest = nearest }
@@ -1498,14 +1501,7 @@ end
 function AS.routeChanged()
   AS.routeCache = nil
   if running and Spam.state.ability then
-    local state = Spam.state
-    if state.targetPlayer and state.targetRoot and root and root.Parent then
-      local reason = AS.route(state.targetPlayer, state.targetRoot, clock())
-      if reason then
-        Spam.stop(reason)
-        Runtime.queue()
-      end
-    end
+    Game.invalidateClash()
   end
 end
 
@@ -2244,7 +2240,7 @@ function AS.flightExit(_, now, context)
   end
   if uncertain then
     D.spamExitUncertain = uncertain
-    return uncertain
+    return uncertain, "wait"
   end
 end
 
@@ -2344,10 +2340,14 @@ function AS.consumeQueue(stamp, target, flight)
 end
 
 function AS.clashExit()
-  local partner = AS.nativePartner()
-  if not partner then return "native-clash-ended" end
-  if partner ~= Spam.state.partnerId then return "exchange-changed" end
-  if not AS.confirmedPair() then return "exchange-reset" end
+  local by, target = workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget")
+  local hits, stamp = workspace:GetAttribute("ClashHits"), workspace:GetAttribute("LastParryAt")
+  if not finite(by) or not finite(target) or by == 0 or target == 0 or by == target
+    or not finite(hits) or not finite(stamp) then return "clash-data-unconfirmed", "wait" end
+  local partner = by == uid and target or (target == uid and by or nil)
+  if partner ~= Spam.state.partnerId then return "exchange-changed", "wait" end
+  if hits < CONFIG.spamMinHits then return "exchange-reset", "wait" end
+  if not Game.game:IsInClash(player) then return "native-clash-ended", "wait" end
 end
 
 -- Both entry and exit use the same projected hitbox and packet arrival.
@@ -2393,18 +2393,17 @@ function AS.missExit(a, now, context)
   local risk = AS.arrivalRisk(context.stamp, context.target, other, plan, remoteVelocity, remoteTime)
   if risk then
     D.projectedBlockCooldownMs = 1450
-    return risk
+    return risk, "wait"
   end
-  -- Only stable mutual proximity can tolerate an uncertain trajectory sample.
-  -- All hard clash, route, arrival and window checks remain immediate.
+  -- Stable mutual proximity is geometric evidence, not a timed grace period.
   local delta = own - other.Position
   local mutualRadius = min(Game.rawRange(), Game.rawRange(context.who))
-  local closeHorizon = ping + uncertainty + CONFIG.closeSpamExitTolerance
+  local closeHorizon = ping + uncertainty
   local projected = delta + plan.velocity * min(plan.duration, closeHorizon)
     - remoteVelocity * min(remoteTime, closeHorizon)
   local close = not dash and not remoteDash and delta:Dot(delta) <= mutualRadius ^ 2
     and projected:Dot(projected) <= mutualRadius ^ 2
-  local exitMargin = close and uncertainty or margin
+  local exitMargin = close and 0 or margin
   local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
   local window = Game.deflectWindow(speedAtReceipt, false)
   local gameBall = Game.game
@@ -2414,7 +2413,8 @@ function AS.missExit(a, now, context)
   if attempt and attempt.ability == a then
     window = min(window, attempt.untilAt - now)
   end
-  if window <= exitMargin then return "window-will-expire" end
+  if window <= 0 then return "window-will-expire", "wait" end
+  if window <= exitMargin then return "window-margin-uncertain", "wait" end
   local deadline = min(1, ping + window - exitMargin)
   -- An estimated carry-over may cover contact before the next press arrives.
   -- Never extend a window, ignore a redirect, or bridge a gap in coverage.
@@ -2428,7 +2428,7 @@ function AS.missExit(a, now, context)
   if context.target == uid then
     -- Evaluate the moving hitbox from packet arrival through window expiry.
     impact = predict(match, age, own, velocity, radius, deadline, H, nil, false, plan)
-    if not impact then return dash and "dash-outside-window" or "incoming-outside-window", close end
+    if not impact then return dash and "dash-outside-window" or "incoming-outside-window", close and "observe" or "wait" end
   else
     -- An opponent can buffer a block, but the return cannot start until
     -- the current flight is released. Estimate the next flight separately.
@@ -2438,9 +2438,9 @@ function AS.missExit(a, now, context)
     local remote = context.remote
     remote.velocity, remote.duration, remote.earliest = remoteVelocity, remoteTime, 0
     remote.release = AS.returnLeft(s, age)
-    if remote.release > deadline then return "return-outside-window" end
+    if remote.release > deadline then return "return-outside-window", "wait" end
     local travel = predict(match, age, other.Position, remoteVelocity, opponentRange, deadline, H, nil, false, remote)
-    if not travel then return remoteDash and "opponent-dash-outside-window" or "opponent-outside-window", close end
+    if not travel then return remoteDash and "opponent-dash-outside-window" or "opponent-outside-window", close and "observe" or "wait" end
     local turn = travel
     local turnPosition = other.Position + remoteVelocity * min(turn, remoteTime)
     -- The native return caps travel to (distance - 2) over ReturnTime.
@@ -2464,7 +2464,7 @@ function AS.missExit(a, now, context)
       local fraction = gap / max(0.01, gap + radius - 2)
       impact = turn + max(gap / speed, returnTime * fraction)
     end
-    if impact > deadline then return dash and "dash-outside-window" or "return-outside-window" end
+    if impact > deadline then return dash and "dash-outside-window" or "return-outside-window", "wait" end
   end
   if dash or remoteDash then
     local at = max(ping, impact, AS.returnLeft(s, age))
@@ -2473,7 +2473,7 @@ function AS.missExit(a, now, context)
     if AS.outsideClash(delta, plan, remoteVelocity, remoteTime, at)
       or (plan.duration < at and AS.outsideClash(delta, plan, remoteVelocity, remoteTime, plan.duration))
       or (remoteTime < at and AS.outsideClash(delta, plan, remoteVelocity, remoteTime, remoteTime)) then
-      return "dash-leaving-clash"
+      return "dash-leaving-clash", "wait"
     end
   end
 end
@@ -2483,42 +2483,55 @@ AS.exitContext = { plan = {}, remote = {} }
 
 function AS.exitReason(a, now)
   now = now or clock()
-  -- Common validation and one shared snapshot, just as for activation.
-  if mode ~= "match" then return "match-ended" end
-  if not root or not root.Parent or root.Parent ~= player.Character
-    or not humanoid or humanoid.Parent ~= player.Character or humanoid.Health <= 0 or not a:IsOwnerAlive() then
-    return "owner-dead"
-  end
-  local lives = Game.getData(player, "Lives", nil)
-  if finite(lives) and lives <= 0 then return "owner-dead" end
-  if Game.blockAbility() ~= a or not H or not Game.game then return "transport-unavailable" end
-  if workspace:GetAttribute("MatchStatus") ~= (Game.enum and Game.enum.InGame or 6) then
-    return "match-ended"
-  end
-  if not ball or not ball.Parent or not ball:IsA("BasePart") then return "ball-unavailable" end
-  local currentBall = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
-  if currentBall ~= ball then return "ball-unavailable" end
-  local ballData = child(workspace, "BallData")
-  if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen" end
-  if AP:missed(a) then return "confirmed-miss" end
-  if Game.frozenUntil() then return "illusion-frozen" end
+  local state = Spam.state
+  local status = workspace:GetAttribute("MatchStatus")
   local target = workspace:GetAttribute("GameBallTarget")
-  if target ~= uid and target ~= Spam.state.partnerId then
-    return "exchange-changed"
-  end
-  local who, other, unavailable = Game.liveOpponent(Spam.state.partnerId, Spam.state.targetId == Spam.state.partnerId and Spam.state.targetPlayer or nil)
-  if not who then return unavailable end
-  if Spam.state.targetCharacter and Spam.state.targetCharacter ~= who.Character then return "player-unavailable" end
-  Spam.state.targetId, Spam.state.targetPlayer, Spam.state.targetCharacter, Spam.state.targetRoot = Spam.state.partnerId, who, who.Character, other
+  local lives = Game.getData(player, "Lives", nil)
+  -- Stop only for affirmative terminal evidence. Missing dependencies wait.
+  if finite(status) and status ~= (Game.enum and Game.enum.InGame or 6) then return "match-ended", "stop" end
+  if (humanoid and humanoid.Health <= 0) or (finite(lives) and lives <= 0) then return "owner-dead", "stop" end
+  if AP:missed(a) then return "confirmed-miss", "stop" end
+  if Game.frozenUntil() then return "illusion-frozen", "stop" end
+  if finite(target) and target ~= 0 and target ~= uid and target ~= state.partnerId then return "exchange-changed", "stop" end
+  local ballData = child(workspace, "BallData")
+  if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen", "stop" end
+  local who, other, unavailable = Game.liveOpponent(state.partnerId, state.targetId == state.partnerId and state.targetPlayer or nil)
+  if not who and unavailable == "player-death" then return unavailable, "stop" end
+  if who and state.targetCharacter and state.targetCharacter ~= who.Character then return "character-replaced", "stop" end
+  if mode ~= "match" or not finite(status) then return "match-data-unconfirmed", "wait" end
+  if not root or not root.Parent or root.Parent ~= player.Character
+    or not humanoid or humanoid.Parent ~= player.Character then return "owner-data-unconfirmed", "wait" end
+  if not a:IsOwnerAlive() then return "owner-state-unconfirmed", "wait" end
+  local currentAbility = Game.blockAbility()
+  if currentAbility and currentAbility ~= a then return "transport-replaced", "stop" end
+  if not currentAbility or not H or not Game.game then return "transport-unavailable", "wait" end
+  if not ball or not ball.Parent or not ball:IsA("BasePart") then return "ball-unavailable", "wait" end
+  local currentBall = child(workspace, "GameBall") or child(workspace.CurrentCamera, "GameBall")
+  if currentBall ~= ball then return "ball-unavailable", "wait" end
+  if not finite(target) or target == 0 then return "target-unconfirmed", "wait" end
+  if not who then return unavailable or "player-unavailable", "wait" end
+  state.targetId, state.targetPlayer, state.targetCharacter, state.targetRoot = state.partnerId, who, who.Character, other
   local redirect = AS.route(who, other, now)
-  if redirect then return redirect end
+  local routeWait, advisory
+  if redirect then
+    if redirect == "local-aim-unconfirmed" or redirect == "opponent-aim-unconfirmed" or redirect == "spatial-aim-unconfirmed" then
+      advisory = redirect
+    else
+      routeWait = redirect
+    end
+  end
   local context = AS.exitContext
   context.sample, context.stamp, context.target = match.sample, Game.server(), target
   context.who, context.other = who, other
   for _, gate in ipairs(AS.deactivationGates) do
-    local reason, softClose = gate(a, now, context)
-    if reason then return reason, softClose end
+    local reason, action = gate(a, now, context)
+    if reason then
+      if action == "observe" then advisory = reason
+      else return reason, action or "wait" end
+    end
   end
+  if routeWait then return routeWait, "wait" end
+  if advisory then return advisory, "observe" end
 end
 
 function AS.checkStop(now)
@@ -2535,33 +2548,12 @@ function AS.checkStop(now)
 end
 
 function AS.preflight(a, now)
-  local reason, softClose = AS.exitReason(a, now)
-  local state = Spam.state
-  -- A missing trajectory solution must persist for 40 ms in a previously
-  -- verified, stable close exchange. No other exit is delayed.
-  if softClose and state.closeForecastReady then
-    state.closeForecastSince = state.closeForecastSince or now
-    if now - state.closeForecastSince < CONFIG.closeSpamExitTolerance then
-      D.spamGate, D.spamGateReason = "run", "close-forecast-grace"
-      return "run"
-    end
-  else
-    state.closeForecastSince = nil
-    state.closeForecastReady = not reason
-  end
-  -- Replicated attributes may arrive before the matching snapshot.
-  -- Never click during a mismatch. A stale snapshot still ends the exchange.
-  if reason == "flight-id-transition" or reason == "flight-before-latest-parry"
-    or reason == "flight-target-transition" then
-    Spam.state.waitSince = Spam.state.waitSince or now
-    if now - Spam.state.waitSince < max(0.12, Game.frameBudget() * 3) then
-      D.spamGate, D.spamGateReason = "wait", reason
-      return "wait", reason
-    end
-  end
-  Spam.state.waitSince = nil
-  D.spamGate, D.spamGateReason = reason and "stop" or "run", reason
-  return reason and "stop" or "run", reason
+  local reason, disposition = AS.exitReason(a, now)
+  -- No timeout converts absent evidence into a terminal exit.
+  local action = disposition == "stop" and "stop" or (disposition == "wait" and "wait" or "run")
+  D.spamGate, D.spamGateReason = action, reason
+  D.spamExitEvidence = disposition or "verified"
+  return action, reason
 end
 
 function AS:admit(a, now)
@@ -2609,8 +2601,8 @@ function AS:admit(a, now)
 end
 
 function AS:decide(a, now)
-  if not a then return "stop", "transport-unavailable" end
-  if Spam.state.ability then return AS.preflight(a, now) end
+  if Spam.state.ability then return AS.preflight(Spam.state.ability, now) end
+  if not a then return "idle", "transport-unavailable" end
   local entry = self:admit(a, now)
   return entry and "start" or "idle", nil, entry
 end
@@ -2688,7 +2680,7 @@ function Spam.update(a, now)
     if Spam.state.ability then Spam.stop("disabled") end
     return false
   end
-  if Spam.state.ability and Spam.state.ability ~= a then Spam.stop("transport-unavailable") end
+  if Spam.state.ability and a and Spam.state.ability ~= a then Spam.stop("transport-replaced") end
   local action, reason, entry = AS:decide(a, now)
   if action == "idle" then return false end
   if action == "stop" then
@@ -2712,8 +2704,8 @@ function Spam.update(a, now)
   D.inClash, D.spamming = true, action == "run"
   if action == "wait" then return true end
   if not D.transportReady and not Game.resolveTransport() then
-    Spam.stop("transport-unavailable")
-    return false
+    D.spamming, D.spamGate, D.spamGateReason = false, "wait", "transport-unavailable"
+    return true
   end
   D.status = "spam de clash local"
   return action == "run"
@@ -2849,7 +2841,7 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
   Game.closeTargetPrevious = target
   if target ~= previous then
     AS.routeCache = nil
-    if Spam.state.ability and target ~= uid and target ~= Spam.state.partnerId then
+    if Spam.state.ability and finite(target) and target ~= 0 and target ~= uid and target ~= Spam.state.partnerId then
       Spam.stop("exchange-changed")
     end
   end
