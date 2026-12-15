@@ -42,7 +42,7 @@ local CONFIG = {
   rallyAge = 2,
   naturalLead = 0.035,
   speedLead = 0.1,
-  apWindowFactorMax = 0.85,
+  apWindowFactorMax = 0.8,
   clashTargetAge = 1.75,
   spamAdmissionRiskLead = 0.060,
   spamMinHits = 3,
@@ -1558,6 +1558,19 @@ function Game.observeParry()
   if not sample or not finite(stamp) or stamp == AS.observedStamp or not finite(by) or not finite(target)
     or by == target or sample.serverTime < stamp or sample.targetId ~= target
     or workspace:GetAttribute("GameBallTarget") ~= target then return end
+  -- Only consecutive reciprocal parries on confirmed flights measure rally cadence.
+  if not AS.observedStamp or stamp > AS.observedStamp then
+    local elapsed = AS.observedStamp and stamp - AS.observedStamp
+    local reciprocal = AS.observedBy == target and AS.observedTarget == by
+      and (by == uid or target == uid)
+    local consecutive = finite(AS.observedFlight)
+      and (AS.observedFlight + 1) % 4294967296 == sample.flightId
+    AS.rallyInterval = reciprocal and consecutive and elapsed and elapsed > 0
+      and elapsed <= CONFIG.rallyAge and elapsed or nil
+    AS.observedBy, AS.observedTarget, AS.observedFlight = by, target, sample.flightId
+  else
+    AS.rallyInterval = nil
+  end
   AS.observedStamp = stamp
   if by == uid then
     AS.consumeQueue(stamp, target, sample.flightId)
@@ -1610,6 +1623,7 @@ function Game.resetMatch()
   D.missLockout = false
   AS.dirty, AS.stamp, AS.parryClock = true, nil, -INF
   AS.by, AS.target, AS.observedStamp = nil, nil, nil
+  AS.observedBy, AS.observedTarget, AS.observedFlight, AS.rallyInterval = nil, nil, nil, nil
   D.spamAdmissionReason = nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
   lastEval = -INF
@@ -1832,28 +1846,25 @@ function AP:apMovement(s, own, velocity)
 end
 
 function AP:flightWindowFactor(f, w)
-  if w <= 0 then return 0 end
+  if not finite(w) or w <= 0 then return 0 end
   local base = CONFIG.naturalLead
   local s = f.sample
-  if not s or not root or s.locked or s.grace or s.possessed or AS.pendingPull(clock()) then
-    return min(CONFIG.apWindowFactorMax, base / w)
+  local usable = max(0, w - Game.uncertainty(false))
+  local early = min(base, usable, w * CONFIG.apWindowFactorMax)
+  local interval = AS.rallyInterval
+  D.apRallyIntervalMs, D.apRallyBonusMs = nil, 0
+  if not s or not root or s.locked or s.grace or s.possessed or AS.pendingPull(clock())
+    or not finite(interval) or interval <= 0 or not finite(AS.observedStamp)
+    or AS.observedTarget ~= uid or AS.observedFlight ~= s.flightId
+    or s.targetId ~= uid or Game.server() - AS.observedStamp > CONFIG.rallyAge then
+    return early / w
   end
-  local delta = root.Position - s.position
-  local distance = delta.Magnitude
-  local direction = s.predictDirection or s.direction
-  if distance <= 0.01 or not vector(direction) or direction.Magnitude < 0.01 then
-    return min(CONFIG.apWindowFactorMax, base / w)
-  end
-  -- Only the component approaching the player can justify an earlier block.
-  local alignment = clamp(direction.Unit:Dot(delta.Unit), 0, 1)
-  local closing = s.speed * alignment
-  if s.returning and finite(s.flightTime) and s.returnTime > s.flightTime then
-    closing = min(closing, max(0, distance - 2) / (s.returnTime - s.flightTime))
-  end
-  local urgency = clamp((closing - 150) / 300, 0, 1) * alignment
-  local extra = min(0.025, Game.frameBudget() + 2 * jitter, 12 / max(1, s.speed))
-  local early = base + urgency * min(extra, max(0, w - base - Game.uncertainty(false)))
-  return min(CONFIG.apWindowFactorMax, early / w)
+  -- Fast exchanges, not high physical ball speed, justify a bounded bonus.
+  local urgency = clamp((0.4 - interval) / 0.3, 0, 1)
+  local extra = min(0.025, Game.frameBudget() + 2 * jitter) * urgency
+  local adjusted = min(usable, w * CONFIG.apWindowFactorMax, early + extra)
+  D.apRallyIntervalMs, D.apRallyBonusMs = interval * 1000, max(0, adjusted - early) * 1000
+  return adjusted / w
 end
 
 function AP:rescueEvidence(a, now)
@@ -1879,8 +1890,7 @@ function AP:rescueDue(f, now)
   if age < -0.02 or age > limit or now - s.receivedAt > limit then return false, nil end
   local radius, w = Game.range(), Game.deflectWindow(s.speed, false)
   local uncertainty = Game.uncertainty(false)
-  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
-  early = min(max(0, w - uncertainty), w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
+  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty), self:flightWindowFactor(f, w))
   local lead = ping + early
   local impact = AP.forecast(f, age, root.Position, Game.rootVelocity(), radius, max(0.06, lead + max(Game.frameBudget() * 2, 0.035)), H)
   D.rescueImpactMs, D.rescueLeadMs = impact and impact * 1000 or nil, lead * 1000
