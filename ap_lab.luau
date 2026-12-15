@@ -1263,6 +1263,7 @@ function Game.bindPressObserver(a)
     if running then
       if value == 1 then AP:observePress(self, clock()) end
       if value == 1 and Spam.state.ability == self then
+        AS.notePress(self)
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
         local now, state = clock(), Spam.state
         D.spamLastNativeGapMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000 or nil
@@ -1563,6 +1564,7 @@ function Game.observeParry()
     or workspace:GetAttribute("GameBallTarget") ~= target then return end
   AS.observedStamp = stamp
   if by == uid then
+    AS.consumeQueue(stamp, target, sample.flightId)
     lastParry = stamp
     if confirm(match, clock(), stamp) then S.confirmations = S.confirmations + 1 end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
@@ -2332,6 +2334,10 @@ end
 
 -- Remote players expose replicated physics, not their local dash timer.
 -- Record the first fast sample per character; never restart it on each click.
+function AS.walkHorizon()
+  return clamp(ping + min(0.05, 2 * jitter), 0.12, 0.25)
+end
+
 function AS.opponentMotion(other, now)
   local velocity = other.AssemblyLinearVelocity
   if not vector(velocity) then velocity = ZERO end
@@ -2351,7 +2357,50 @@ function AS.opponentMotion(other, now)
     return velocity, left > 0 and left or min(0.12, Game.frameBudget() * 2), true
   end
   tracker.untilAt = nil
-  return velocity, 0.12, false
+  return velocity, AS.walkHorizon(), false
+end
+
+-- Only a real native input during an open block can be queued. The server
+-- keeps the last press, but more recent local inputs may still be in transit.
+function AS.notePress(a)
+  local state, press, attempt = Spam.state, AP.nativePress, AP.attempt
+  if not press or press.ability ~= a then return end
+  if press.ready then
+    state.queue, state.coverUntil = nil, nil
+    return
+  end
+  local s = match.sample
+  if not attempt or attempt.ability ~= a or not s or s.targetId ~= uid
+    or not finite(a.LastDeflectCallAt) or a.LastDeflectCallAt >= attempt.untilAt then return end
+  local q = state.queue
+  if not q or q.flight ~= s.flightId then
+    q = { flight = s.flightId }
+    state.queue = q
+  end
+  local arrival = Game.server() + ping
+  if #q >= 128 then table.remove(q, 1) end
+  q[#q + 1] = arrival
+end
+
+function AS.consumeQueue(stamp, target, flight)
+  local state = Spam.state
+  local q = state.queue
+  state.coverUntil = nil
+  if not q or not finite(q.flight) or q.flight == flight then return end
+  state.queue = nil
+  if not state.ability or target ~= state.partnerId or (q.flight + 1) % 4294967296 ~= flight then return end
+  local uncertainty = min(0.05, jitter * 2)
+  for i = #q, 1, -1 do
+    if q[i] + uncertainty <= stamp then
+      -- OnParried subtracts the age of the press, not the time since parry.
+      local expiry = q[i] - uncertainty + Game.deflectWindow(match.sample.speed, false)
+      if expiry > stamp then
+        state.coverUntil = expiry
+        state.coverFlight = (flight + 1) % 4294967296
+      end
+      break
+    end
+  end
 end
 
 function AS.clashExit()
@@ -2364,7 +2413,7 @@ end
 function AS.localPlan(plan, velocity, now)
   local dash, left, controlled = AS.trackDash(now)
   plan.velocity = controlled or (dash and dash.MoveDir * dash.DashSpeed or velocity)
-  plan.duration = dash and left or 0.12
+  plan.duration = dash and left or AS.walkHorizon()
   plan.earliest = ping
   return dash
 end
@@ -2374,21 +2423,53 @@ function AS.outsideClash(delta, plan, velocity, duration, t)
   return offset:Dot(offset) > CONFIG.clashActivationMaxDistance ^ 2
 end
 
+-- Forecast IsInClash at receipt, independently of the click interval.
+function AS.arrivalRisk(stamp, target, other, plan, velocity, duration)
+  local horizon = ping + min(0.05, 2 * jitter)
+  local last = workspace:GetAttribute("LastParryAt")
+  if finite(last) then
+    local limit = target == workspace:GetAttribute("LastParryTarget") and 2.5 or 1
+    if stamp + horizon - last > limit then return "clash-expiring" end
+  end
+  local delta = root.Position - other.Position
+  if AS.outsideClash(delta, plan, velocity, duration, horizon)
+    or (plan.duration < horizon and AS.outsideClash(delta, plan, velocity, duration, plan.duration))
+    or (duration < horizon and AS.outsideClash(delta, plan, velocity, duration, duration)) then
+    return "leaving-clash-before-arrival"
+  end
+end
+
 function AS.missExit(a, now, context)
   local s, other = context.sample, context.other
   local age = max(0, context.stamp - s.serverTime)
   local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
-  local window = Game.deflectWindow(s.speed, false)
+  local own, velocity = root.Position, Game.rootVelocity()
+  local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
+  local plan = context.plan
+  local dash = AS.localPlan(plan, velocity, now)
+  local risk = AS.arrivalRisk(context.stamp, context.target, other, plan, remoteVelocity, remoteTime)
+  if risk then
+    D.projectedBlockCooldownMs = 1450
+    return risk
+  end
+  local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
+  local window = Game.deflectWindow(speedAtReceipt, false)
+  local gameBall = Game.game
+  D.projectedBlockCooldownMs = type(gameBall.GetClashBlockCooldown) == "function"
+    and 1000 * min(window, gameBall:GetClashBlockCooldown(speedAtReceipt)) or nil
   local attempt = AP.attempt
   if attempt and attempt.ability == a then
     window = min(window, attempt.untilAt - now)
   end
   if window <= margin then return "window-will-expire" end
   local deadline = min(1, ping + window - margin)
-  local own, velocity = root.Position, Game.rootVelocity()
-  local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
-  local plan = context.plan
-  local dash = AS.localPlan(plan, velocity, now)
+  -- An estimated carry-over may cover contact before the next press arrives.
+  -- Never extend a window, ignore a redirect, or bridge a gap in coverage.
+  local state = Spam.state
+  if context.target == uid and state.coverUntil and state.coverFlight == s.flightId
+    and state.coverUntil >= context.stamp + ping + margin then
+    plan.earliest = 0
+  end
   local radius = Game.range()
   local impact
   if context.target == uid then
@@ -2552,6 +2633,9 @@ function AS:admit(a, now)
   if not lead or lead <= 0 then return reject("await-return-window") end
   local velocity, plan = Game.rootVelocity(), AS.exitContext.plan
   AS.localPlan(plan, velocity, now)
+  local remoteVelocity, remoteTime = AS.opponentMotion(other, now)
+  local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime)
+  if risk then return reject(risk) end
   local impact = predict(match, age, root.Position, velocity, radius, lead, H, nil, false, plan)
   if not impact or impact > lead then return reject("await-contact") end
   D.spamEntryGate, D.spamEntryImpactMs, D.spamEntryReach = entry.reason, impact * 1000, reach
