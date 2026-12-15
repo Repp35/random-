@@ -1476,22 +1476,31 @@ function AS.route(who, other, now)
   local cam = workspace.CurrentCamera
   local ownCamera = cam and cam.CFrame
   local theirCamera = who:GetAttribute("CamCFrame")
-  local r = AS.routeCache
-  if r and r.who == who and r.own == ownCamera and r.remote == theirCamera then
-    return r.reason
-  end
-  local roster = AS.roster()
   local gamemode = workspace:GetAttribute("CurGamemode")
   local teams = gamemode == 1 or gamemode == 2
   local spatial = Game.client and Game.client.Abilities and Game.client.Abilities[28]
   local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
     and spatial.HitCounter >= spatial.HitsRequired - 1
-  local mine = AS.pick(player, root, ownCamera, roster, teams, nearest)
+  local r = AS.routeCache
+  if r and r.who == who and r.own == ownCamera and r.remote == theirCamera
+    and r.origin == root.Position and r.partner == other.Position and r.mode == gamemode
+    and r.nearest == nearest then return r.reason end
+
+  -- Require positive evidence for both directions. A seal forces only
+  -- the return to its owner. The owner's own shot still needs a target.
+  local roster = AS.roster()
+  local mine = AS.pick(player, root, ownCamera, roster, teams, false)
   local theirs = AS.pick(who, other, theirCamera, roster, teams, false)
   local reason
-  if mine and mine ~= who.UserId then reason = "local-redirect"
-  elseif theirs and theirs ~= uid then reason = "opponent-redirect" end
-  AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason }
+  if not mine then reason = "local-aim-unconfirmed"
+  elseif mine ~= who.UserId then reason = "local-redirect"
+  elseif not theirs then reason = "opponent-aim-unconfirmed"
+  elseif theirs ~= uid then reason = "opponent-redirect"
+  elseif nearest and AS.pick(player, root, nil, roster, teams, true) ~= who.UserId then
+    reason = "spatial-redirect"
+  end
+  AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason,
+    origin = root.Position, partner = other.Position, mode = gamemode, nearest = nearest }
   return reason
 end
 
@@ -1640,7 +1649,7 @@ function Game.watchDeaths(who)
   local prefix = "death:" .. tostring(who.UserId) .. ":"
   local state = { lives = who:GetAttribute("Lives"), prefix = prefix }
   deathWatches[who] = state
-  for _, key in ipairs({ "DarkSealed", "IsCloaked", "PlayerTeam" }) do
+  for _, key in ipairs({ "DarkSealed", "IsCloaked", "PlayerTeam", "Playing" }) do
     Runtime.bind(prefix .. key, who, who:GetAttributeChangedSignal(key), AS.routeChanged)
   end
   local function watchHumanoid(char)
@@ -1667,6 +1676,7 @@ function Game.watchDeaths(who)
   Runtime.bind(prefix .. "lives", who, who:GetAttributeChangedSignal("Lives"), function()
     local lives, old = who:GetAttribute("Lives"), state.lives
     state.lives = lives
+    AS.routeCache = nil
     if finite(lives) and finite(old) and old > 0 and lives < old then
       Spam.playerDied(who)
     end
@@ -2623,6 +2633,10 @@ function AS:admit(a, now)
   if not entry then return reject("activation-not-ready") end
   local who, other = Game.liveOpponent(partner)
   if not who then return reject("player-unavailable") end
+  -- Shared by closeEntry and reciprocalEntry, regardless of distance.
+  AS.routeCache = nil
+  local redirect = AS.route(who, other, now)
+  if redirect then return reject(redirect) end
   local radius = Game.range()
   local reach = AS.activationReach(radius, Game.range(who))
   if (root.Position - other.Position).Magnitude > reach then return reject("activation-outside-radius") end
@@ -2700,7 +2714,10 @@ function Spam.tick()
     state.clickAt = state.lastSent and state.lastSent + interval or now
   end
   local due = state.clickAt
-  if now + 1e-6 < due or AS.checkStop(now) then return end
+  if now + 1e-6 < due then return end
+  -- Third players can move across either camera without rotating it.
+  AS.routeCache = nil
+  if AS.checkStop(now) then return end
   state.busy = true
   local sent = Game.deflect(a, "spam")
   if spamEpoch ~= epoch then return end
@@ -2722,8 +2739,8 @@ function Spam.update(a, now)
     return false
   end
   if action == "start" then
-    local who, other = Game.liveOpponent(entry.partner)
-    if not who or AS.route(who, other, now) then return false end
+    local who = Game.liveOpponent(entry.partner)
+    if not who then return false end
     Spam.reset(false)
     AS.watchRoute(who)
     Spam.state.ability, Spam.state.partnerId, Spam.state.clickAt = a, entry.partner, now
@@ -2874,6 +2891,10 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
   local target, previous = workspace:GetAttribute("GameBallTarget"), Game.closeTargetPrevious
   Game.closeTargetPrevious = target
   if target ~= previous then
+    AS.routeCache = nil
+    if Spam.state.ability and target ~= uid and target ~= Spam.state.partnerId then
+      Spam.stop("exchange-changed")
+    end
     Game.closeTargetReceipt = nil
     if running and target == uid and finite(previous)
       and previous ~= uid and previous ~= 0
@@ -2962,7 +2983,7 @@ Runtime.track(Players.PlayerRemoving:Connect(function(who)
   if not state then
     return
   end
-  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives", "cosmetic-vfx", "DarkSealed", "IsCloaked", "PlayerTeam" }) do
+  for _, suffix in ipairs({ "character", "removed", "child", "died", "lives", "cosmetic-vfx", "DarkSealed", "IsCloaked", "PlayerTeam", "Playing" }) do
     Runtime.bind(state.prefix .. suffix, nil)
   end
   deathWatches[who] = nil
