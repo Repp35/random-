@@ -1558,19 +1558,6 @@ function Game.observeParry()
   if not sample or not finite(stamp) or stamp == AS.observedStamp or not finite(by) or not finite(target)
     or by == target or sample.serverTime < stamp or sample.targetId ~= target
     or workspace:GetAttribute("GameBallTarget") ~= target then return end
-  -- Only consecutive reciprocal parries on confirmed flights measure rally cadence.
-  if not AS.observedStamp or stamp > AS.observedStamp then
-    local elapsed = AS.observedStamp and stamp - AS.observedStamp
-    local reciprocal = AS.observedBy == target and AS.observedTarget == by
-      and (by == uid or target == uid)
-    local consecutive = finite(AS.observedFlight)
-      and (AS.observedFlight + 1) % 4294967296 == sample.flightId
-    AS.rallyInterval = reciprocal and consecutive and elapsed and elapsed > 0
-      and elapsed <= CONFIG.rallyAge and elapsed or nil
-    AS.observedBy, AS.observedTarget, AS.observedFlight = by, target, sample.flightId
-  else
-    AS.rallyInterval = nil
-  end
   AS.observedStamp = stamp
   if by == uid then
     AS.consumeQueue(stamp, target, sample.flightId)
@@ -1623,7 +1610,6 @@ function Game.resetMatch()
   D.missLockout = false
   AS.dirty, AS.stamp, AS.parryClock = true, nil, -INF
   AS.by, AS.target, AS.observedStamp = nil, nil, nil
-  AS.observedBy, AS.observedTarget, AS.observedFlight, AS.rallyInterval = nil, nil, nil, nil
   D.spamAdmissionReason = nil
   match, lastHistory, lastManual, lastAbility, lastTarget, lastManualClick = feed(), nil, nil, nil, nil, nil
   lastEval = -INF
@@ -1817,13 +1803,13 @@ function AP:targetConfirmed(f)
   return Game.targetConfirmed(f, uid)
 end
 
-function AP:matchEarly(speed, radius, w, usable, factor)
+function AP:matchEarly(speed, radius, w, usable)
   local base = mode == "training" and T.BaseSpeed or Game.baseSpeed
   local cap = mode == "training" and T.MaxSpeed or Game.maxSpeed
   local ratio = clamp((speed - base) / max(1, cap - base), 0, 1)
   local wanted = CONFIG.naturalLead + CONFIG.speedLead * ratio
-  local early = factor and w * factor or wanted
-  return min(usable, w * CONFIG.apWindowFactorMax, early), CONFIG.speedLead * ratio
+  local early = min(usable, w * CONFIG.apWindowFactorMax, wanted)
+  return early, max(0, early - min(usable, w * CONFIG.apWindowFactorMax, CONFIG.naturalLead))
 end
 
 function AP:apMovement(s, own, velocity)
@@ -1843,29 +1829,6 @@ function AP:apMovement(s, own, velocity)
     end
   end
   return horizontal, retreat > 0.5
-end
-
-function AP:flightWindowFactor(f, w)
-  if not finite(w) or w <= 0 then return 0 end
-  local base = CONFIG.naturalLead
-  local s = f.sample
-  local usable = max(0, w - Game.uncertainty(false))
-  local early = min(base, usable, w * CONFIG.apWindowFactorMax)
-  local interval = AS.rallyInterval
-  D.apRallyIntervalMs, D.apRallyBonusMs = nil, 0
-  if not s or not root or s.locked or s.grace or s.possessed or AS.pendingPull(clock())
-    or not finite(interval) or interval <= 0 or not finite(AS.observedStamp)
-    or AS.observedTarget ~= uid or AS.observedFlight ~= s.flightId
-    or s.targetId ~= uid or Game.server() - AS.observedStamp > CONFIG.rallyAge then
-    return early / w
-  end
-  -- Fast exchanges, not high physical ball speed, justify a bounded bonus.
-  local urgency = clamp((0.4 - interval) / 0.3, 0, 1)
-  -- Interpolate toward the safe window cap as reciprocal exchanges accelerate.
-  local ceiling = min(usable, w * CONFIG.apWindowFactorMax)
-  local adjusted = min(ceiling, early + max(0, ceiling - early) * urgency)
-  D.apRallyIntervalMs, D.apRallyBonusMs = interval * 1000, max(0, adjusted - early) * 1000
-  return adjusted / w
 end
 
 function AP:rescueEvidence(a, now)
@@ -1891,7 +1854,7 @@ function AP:rescueDue(f, now)
   if age < -0.02 or age > limit or now - s.receivedAt > limit then return false, nil end
   local radius, w = Game.range(), Game.deflectWindow(s.speed, false)
   local uncertainty = Game.uncertainty(false)
-  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty), self:flightWindowFactor(f, w))
+  local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
   local lead = ping + early
   local impact = AP.forecast(f, age, root.Position, Game.rootVelocity(), radius, max(0.06, lead + max(Game.frameBudget() * 2, 0.035)), H)
   D.rescueImpactMs, D.rescueLeadMs = impact and impact * 1000 or nil, lead * 1000
@@ -2107,10 +2070,9 @@ function AP.evaluate()
   local radius, w = s.training and T.DeflectDistance or Game.range(), Game.deflectWindow(s.speed, s.training)
   local uncertainty = Game.uncertainty(s.training)
   local usable = max(0, w - uncertainty)
-  local factor = not s.training and AP:flightWindowFactor(f, w) or nil
-  local early, speedLead = AP:matchEarly(s.speed, radius, w, usable, factor)
-  D.apWindowFactor, D.apWindowFactorEpoch = factor, f.epoch
-  D.speedLeadMs, D.windowMs = (s.training and speedLead or 0) * 1000, w * 1000
+  local early, speedLead = AP:matchEarly(s.speed, radius, w, usable)
+  D.apWindowFactor, D.apWindowFactorEpoch = w > 0 and early / w or 0, f.epoch
+  D.speedLeadMs, D.windowMs = speedLead * 1000, w * 1000
   local own, velocity, apMotion = root.Position, Game.rootVelocity(), nil
   if not s.training then
     local retreat
@@ -2118,7 +2080,7 @@ function AP.evaluate()
     D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
     if retreat then
       -- Keep the normal early timing cap during retreat.
-      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty), factor)
+      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
       early = min(early, normalEarly)
     end
     D.earlyMs = early * 1000
