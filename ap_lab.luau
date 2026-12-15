@@ -45,7 +45,7 @@ local CONFIG = {
   apWindowFactorMax = 0.8,
   auxWindowFactor = 0.45,
   clashTargetAge = 1.75,
-  spamMinHits = 3,
+  spamMinHits = 2,
   clashActivationMaxDistance = 35,
 }
 
@@ -2077,6 +2077,10 @@ function AP.evaluate()
     apMotion, retreat = AP:apMovement(s, own, velocity)
     D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
   end
+  if not s.training and w <= 0 then
+    AP.pause("janela encerrada")
+    return
+  end
   local lead, start = ping + early, clock()
   D.earlyMs = early * 1000
   S.evaluations = S.evaluations + 1
@@ -2252,7 +2256,7 @@ function AS.localPlan(plan, velocity, now)
   local dash, left, controlled = AS.trackDash(now)
   plan.velocity = controlled or (dash and dash.MoveDir * dash.DashSpeed or velocity)
   plan.duration = dash and left or AS.walkHorizon()
-  plan.earliest = ping
+  plan.earliest = 0
   return dash
 end
 
@@ -2293,7 +2297,7 @@ function AS.ballWindowExit(a, now, context)
     return "flight-already-blocked", "wait"
   end
   -- Use the window at packet receipt, leaving room for sampling and jitter.
-  local usable = max(0, window - Game.uncertainty(false))
+  local usable = max(0, window - min(window * 0.5, Game.uncertainty(false)))
   if opening then usable = min(usable, window * CONFIG.apWindowFactorMax) end
   D.spamWindowMs = usable * 1000
   if usable <= 0 then return "no-native-window", "wait" end
@@ -2307,7 +2311,15 @@ function AS.ballWindowExit(a, now, context)
   if risk then return risk, "wait" end
   local horizon = min(1, ping + usable)
   if plan.release > horizon then return "return-outside-window", "wait" end
-  local impact = predict(match, age, root.Position, velocity, Game.range(), horizon, H, nil, false, plan)
+  local radius = Game.range()
+  local impact = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
+  -- A player moving into range may stop before contact.
+  if opening and impact and plan.velocity:Dot(s.position - root.Position) > 0 then
+    plan.velocity = ZERO
+    local stationary = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
+    if not stationary then return "approach-unconfirmed", "wait" end
+    impact = max(impact, stationary)
+  end
   D.spamBallImpactMs = impact and impact * 1000 or nil
   if not impact then return "ball-outside-native-window", "wait" end
 end
@@ -2454,18 +2466,23 @@ function Spam.tick()
   local state, now = Spam.state, clock()
   local a, epoch = state.ability, spamEpoch
   if not running or not a or state.busy then return end
-  local interval = 1 / CONFIG.spamCps
+  local interval = max(CONFIG.nativeClickGap, 1 / CONFIG.spamCps)
   D.requestedCps = CONFIG.spamCps
   local due = state.clickAt
-  if now + 1e-6 < due then return end
+  local opening = a:IsAvailable(true)
+  if not opening and now + 1e-6 < due then return end
   -- Third players can move across either camera without rotating it.
   AS.routeCache = nil
   if AS.checkStop(now) then return end
-  -- Preserve one overdue slot across frame boundaries, never a backlog.
   -- All opportunities share this clock and native spacing/capacity gates.
-  state.clickAt = max(due + interval, now)
+  -- Keep room for a new flight when queued inputs approach capacity.
+  if not opening then
+    local limit = Game.clickLimit()
+    if type(a.ClickInstances) ~= "table" or #a.ClickInstances >= limit - 1 then return end
+    interval = max(interval, 1 / max(1, limit - 1))
+  end
+  state.clickAt = now + interval
   state.busy = true
-  local opening = a:IsAvailable(true)
   local flight = match.sample and match.sample.flightId
   local admitted, blocked = Game.deflect(a, "spam")
   if spamEpoch ~= epoch then return end
@@ -2481,7 +2498,7 @@ end
 
 function Spam.pump()
   local state = Spam.state
-  if not running or not state.ability or state.busy or clock() + 1e-6 < state.clickAt then return end
+  if not running or not state.ability or state.busy then return end
   local epoch = spamEpoch
   local ok, err = pcall(Spam.tick)
   if not ok then
@@ -2524,7 +2541,8 @@ function Spam.update(a, now)
     return true
   end
   D.status = "spam de clash local"
-  return action == "run"
+  Spam.pump()
+  return D.spamming == true
 end
 
 function Runtime.updateError(detail)
