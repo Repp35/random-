@@ -81,7 +81,7 @@ local function reset(f, reason)
   end
   f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache, f.forecast = nil, nil, nil, nil, false, nil, nil, nil
   table.clear(f.shots)
-  f.incomingAt = nil
+  f.incomingAt, f.blockedFlight = nil, nil
   f.epoch, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, nil, nil, nil, reason
 end
 local function color(f, red, now)
@@ -1316,18 +1316,6 @@ function AP:clickReadyAt(a)
   return finite(a.LastDeflectCallAt) and a.LastDeflectCallAt + CONFIG.nativeClickGap or -INF
 end
 
--- Only refresh a defense opened by ordinary AP for this exact flight.
--- A manual input, a parry or a change of target ends ownership.
-function AP:canRefresh(f, a, now)
-  local shot, window, s = f.shot, self.attempt, f.sample
-  return a and shot and shot.autoCall and not shot.confirmed and shot.epoch == f.epoch
-    and s and s.flightId == shot.flightId and s.targetId == uid and f.red == true
-    and a.LastDeflectCallAt == shot.lastCall and not Spam.state.ability
-    and window and window.ability == a and window.call == shot.autoCall
-    and window.character == player.Character and now < window.untilAt
-    and not a:IsAvailable(true)
-end
-
 function Game.deflect(a, origin, fierce)
   if mode == "training" then
     if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return false end
@@ -1766,7 +1754,6 @@ function AP:observeWindow(a, now)
   end
   if a:IsAvailable(true) then
     self.attempt = nil
-    if match.shot and not match.shot.confirmed then release(match, match.shot) end
     return
   end
   if now < window.untilAt then
@@ -1786,15 +1773,6 @@ function AP:observeWindow(a, now)
   if Spam.state.ability then Spam.stop("miss") end
 end
 
-function AP:retryAt(f, now)
-  local shot = f.shot
-  if not f.spent or not shot or shot.confirmed then return nil end
-  if now < shot.expires then return shot.expires end
-  release(f, shot)
-  lastEval = -INF
-  return nil
-end
-
 function AP:padding() return ping * 2 + jitter * 2 + max(Game.frameBudget() * 2, 0.035) end
 
 function AP:window()
@@ -1804,7 +1782,7 @@ end
 
 function AP:reserve(at, stamp)
   local shot = reserve(match, at, stamp)
-  shot.expires = at + self:window() + Game.windowAllowance() + self:padding()
+  shot.flightId = match.sample.flightId
   return shot
 end
 
@@ -1924,7 +1902,7 @@ function AP:pressReady(a)
     reason = "owner-unavailable"
   elseif self:missed(a) then
     reason = "miss"
-  elseif not a:IsAvailable(true) and not self:canRefresh(match, a, clock()) then
+  elseif not a:IsAvailable(true) then
     reason = "block-active-or-unavailable"
   elseif Game.frozenUntil() then
     reason = "illusion-frozen"
@@ -1940,8 +1918,7 @@ end
 function AP.dispatch(f, a)
   if f.red ~= true or not running then return end
   local now, training = clock(), mode == "training"
-  local refresh = not training and f.spent and AP:canRefresh(f, a, now)
-  if f.spent and not refresh then return end
+  if f.spent or (not training and f.sample and f.blockedFlight == f.sample.flightId) then return end
   local b = budgets[mode]
   local at
   if training then
@@ -1969,7 +1946,7 @@ function AP.dispatch(f, a)
     Runtime.schedule(at)
     return
   end
-  local shot = refresh and f.shot or (training and reserve(f, now, Game.server()) or AP:reserve(now, Game.server()))
+  local shot = training and reserve(f, now, Game.server()) or AP:reserve(now, Game.server())
   local ok, result, reason
   if training then
     ok, result, reason = pcall(Game.deflect, a)
@@ -1981,13 +1958,13 @@ function AP.dispatch(f, a)
     ok, result, reason = pcall(Game.deflect, a)
   end
   if not ok then
-    if not refresh then release(f, shot) end
+    release(f, shot)
     S.transportErrors = S.transportErrors + 1
     Runtime.report(result)
     return
   end
   if result == false then
-    if not refresh then release(f, shot) end
+    release(f, shot)
     D.status = "defesa nao admitida"
     if reason == "ap-click-gap" or reason == "native-spacing" then
       Runtime.schedule(AP:clickReadyAt(training and nil or a))
@@ -1997,19 +1974,13 @@ function AP.dispatch(f, a)
   if training then
     Game.record(b, now, false)
   else
-    -- Additional native inputs share one reservation and its original deadline.
-    if not refresh then
-      shot.autoCall, shot.flightId = a.LastDeflectCallAt, f.sample.flightId
-    end
-    shot.lastCall = a.LastDeflectCallAt
+    -- A cooldown reset can arrive before the next flight packet.
+    f.blockedFlight = shot.flightId
     lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, Game.lastClientClick(a)
   end
   S.calls, D.status = S.calls + 1, "defesa solicitada"
   Runtime.log("press", mode)
   Runtime.cancel()
-  if not training then
-    Runtime.schedule(AP:clickReadyAt(a))
-  end
 end
 
 function AP.pause(status, at)
@@ -2034,7 +2005,7 @@ function AP.evaluate()
     D.status = "idle"
     return
   end
-  local f, a, red, refresh
+  local f, a, red
   if mode == "match" then
     local history = Game.rep.history
     local s = history[#history]
@@ -2070,11 +2041,10 @@ function AP.evaluate()
         Game.record(budgets.match, t, not fromSpam)
         local opened = AP.attempt and AP.attempt.ability == a and AP.attempt.call == t
         if opened and red and t >= (f.incomingAt or -INF) and not f.spent and f.sample and f.sample.targetId == uid then
-          AP:reserve(t, Game.server() - max(0, now - t))
+          f.blockedFlight = AP:reserve(t, Game.server() - max(0, now - t)).flightId
         end
       end
     end
-    local recoveryAt
     if a then
       AP:observeWindow(a, now)
       if Game.evaluateIllusions(a, now) then return end
@@ -2097,21 +2067,12 @@ function AP.evaluate()
         AP.pause(receipt.attempted and "deflexo feroz solicitado" or "janela perdida; aguardando recuperacao", deadline)
         return
       end
-      recoveryAt = AP:retryAt(f, now)
     end
     active = f
     if Spam.update(a, now) then return end
-    if f.spent then
-      refresh = AP:canRefresh(f, a, now)
-      if not refresh then
-        AP.pause("aguardando resultado da defesa", recoveryAt)
-        return
-      end
-      local due = AP:clickReadyAt(a)
-      if now < due then
-        Runtime.schedule(due)
-        return
-      end
+    if f.spent or (f.sample and f.blockedFlight == f.sample.flightId) then
+      AP.pause("aguardando nova trajetoria")
+      return
     end
     if red ~= true then
       AP.pause("aguardando alvo")
@@ -2124,7 +2085,7 @@ function AP.evaluate()
   end
   active = f
   local s = f.sample
-  if f.red ~= true or (f.spent and not refresh) or not s or s.locked then
+  if f.red ~= true or f.spent or not s or s.locked then
     AP.pause("aguardando passagem")
     return
   end
@@ -2186,6 +2147,8 @@ function AP.evaluate()
     D.apMovingImpactMs = moving and moving * 1000 or nil
     impact = stationary ~= nil and moving ~= nil and max(stationary, moving) or nil
     D.apMotionDelayMs = impact and (impact - stationary) * 1000 or nil
+    -- Range alone does not make a returning ball deflectable.
+    if impact then impact = max(impact, AS.returnLeft(s, age)) end
   end
   D.predictionMs, D.timeToImpactMs, D.leadMs = (clock() - start) * 1000, impact and impact * 1000, lead * 1000
   if s.training then
