@@ -1861,8 +1861,9 @@ function AP:flightWindowFactor(f, w)
   end
   -- Fast exchanges, not high physical ball speed, justify a bounded bonus.
   local urgency = clamp((0.4 - interval) / 0.3, 0, 1)
-  local extra = min(0.025, Game.frameBudget() + 2 * jitter) * urgency
-  local adjusted = min(usable, w * CONFIG.apWindowFactorMax, early + extra)
+  -- Interpolate toward the safe window cap as reciprocal exchanges accelerate.
+  local ceiling = min(usable, w * CONFIG.apWindowFactorMax)
+  local adjusted = min(ceiling, early + max(0, ceiling - early) * urgency)
   D.apRallyIntervalMs, D.apRallyBonusMs = interval * 1000, max(0, adjusted - early) * 1000
   return adjusted / w
 end
