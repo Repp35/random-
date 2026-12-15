@@ -2173,7 +2173,7 @@ function AS.windowLead(a, now)
 end
 
 function AS.activationReach(ownRange, otherRange)
-  return min(CONFIG.clashActivationMaxDistance, ownRange + otherRange)
+  return min(CONFIG.clashActivationMaxDistance, (ownRange + otherRange) * 1.3)
 end
 
 function AS.confirmedPair()
