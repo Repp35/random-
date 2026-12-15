@@ -41,9 +41,10 @@ local CONFIG = {
   maxRadius = 16,
   rallyAge = 2,
   naturalLead = 0.035,
-  apWindowFactorMax = 0.45,
+  speedLead = 0.1,
+  apWindowFactorMax = 0.8,
+  auxWindowFactor = 0.45,
   clashTargetAge = 1.75,
-  spamAdmissionRiskLead = 0.060,
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
@@ -1101,7 +1102,7 @@ function Game.evaluateIllusions(a, now)
   end
   D.illusionImpactMs = earliest and earliest * 1000 or nil
   if not earliest or not a:IsAvailable(true) or now < AP:clickReadyAt(a) then return false end
-  local lead = ping + min(CONFIG.naturalLead + Game.frameBudget(), Game.deflectWindow(speed, false) * CONFIG.apWindowFactorMax)
+  local lead = ping + min(CONFIG.naturalLead + Game.frameBudget(), Game.deflectWindow(speed, false) * CONFIG.auxWindowFactor)
   if earliest > lead then return false end
   local ok, sent = pcall(Game.deflect, a, "illusion")
   if not ok then Runtime.report(sent); return false end
@@ -1249,7 +1250,7 @@ function Game.bindPressObserver(a)
   -- Re-evaluate after the native transition, outside the ability callback.
   -- This is only a wake-up for ordinary AP, never a spam exit condition.
   local function ready(self)
-    if mode == "match" and not Spam.state.ability and self == Game.observedAbility
+    if mode == "match" and not D.spamming and self == Game.observedAbility
       and self:IsAvailable(true) then
       Runtime.queue()
     end
@@ -1260,8 +1261,7 @@ function Game.bindPressObserver(a)
   local function finish(self, value, ...)
     if running then
       if value == 1 then AP:observePress(self, clock()) end
-      if value == 1 and Spam.state.ability == self then
-        AS.notePress(self)
+      if value == 1 and Spam.state.ability == self and Spam.state.busy then
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
         local now, state = clock(), Spam.state
         D.spamLastNativeGapMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000 or nil
@@ -1462,9 +1462,9 @@ end
 function AS.route(who, other, now)
   if AS.pendingPull(now) then
     local caster = AS.pull.id
-    if not caster then return "manifest-unconfirmed" end
-    if caster ~= uid and caster ~= who.UserId then return "manifest-redirect" end
-    if workspace:GetAttribute("GameBallTarget") ~= caster then return "manifest-retarget" end
+    if not caster then return "manifest-unconfirmed", "wait" end
+    if caster ~= uid and caster ~= who.UserId then return "manifest-redirect", "stop" end
+    if workspace:GetAttribute("GameBallTarget") ~= caster then return "manifest-retarget", "wait" end
   end
   local cam = workspace.CurrentCamera
   local ownCamera = cam and cam.CFrame
@@ -1477,7 +1477,7 @@ function AS.route(who, other, now)
   local r = AS.routeCache
   if r and r.who == who and r.own == ownCamera and r.remote == theirCamera
     and r.origin == root.Position and r.partner == other.Position and r.mode == gamemode
-    and r.nearest == nearest then return r.reason end
+    and r.nearest == nearest then return r.reason, r.action end
 
   -- Require positive evidence for both directions. A seal forces only
   -- the return to its owner. The owner's own shot still needs a target.
@@ -1491,9 +1491,10 @@ function AS.route(who, other, now)
   elseif not mine then reason = "local-aim-unconfirmed"
   elseif not theirs then reason = "opponent-aim-unconfirmed"
   end
-  AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason,
+  local action = reason and ((mine and mine ~= who.UserId or theirs and theirs ~= uid) and "stop" or "observe") or nil
+  AS.routeCache = { who = who, own = ownCamera, remote = theirCamera, reason = reason, action = action,
     origin = root.Position, partner = other.Position, mode = gamemode, nearest = nearest }
-  return reason
+  return reason, action
 end
 
 function AS.routeChanged()
@@ -1558,7 +1559,6 @@ function Game.observeParry()
     or workspace:GetAttribute("GameBallTarget") ~= target then return end
   AS.observedStamp = stamp
   if by == uid then
-    AS.consumeQueue(stamp, target, sample.flightId)
     lastParry = stamp
     if confirm(match, clock(), stamp) then S.confirmations = S.confirmations + 1 end
     match.departureFloor = max(match.departureFloor or -INF, stamp)
@@ -1598,7 +1598,6 @@ end
 
 function Game.resetMatch()
   AS.routeCache, AS.pull = nil, nil
-  AS.remoteMotion = nil
   AS.dash, AS.dashEnd = nil, nil
   table.clear(Game.illusionShots)
   Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
@@ -1802,9 +1801,13 @@ function AP:targetConfirmed(f)
 end
 
 function AP:matchEarly(speed, radius, w, usable)
-  -- The native window already shrinks with speed. Use a fixed fraction,
-  -- with no additive speed or rally bonus; preserve the uncertainty cap.
-  return max(0, min(usable, w * CONFIG.apWindowFactorMax)), 0
+  if mode == "training" then
+    return max(0, min(usable, w * CONFIG.auxWindowFactor)), 0
+  end
+  local ratio = clamp((speed - Game.baseSpeed) / max(1, Game.maxSpeed - Game.baseSpeed), 0, 1)
+  local limit = max(0, min(usable, w * CONFIG.apWindowFactorMax))
+  local early = min(limit, CONFIG.naturalLead + CONFIG.speedLead * ratio)
+  return early, max(0, early - min(limit, CONFIG.naturalLead))
 end
 
 function AP:apMovement(s, own, velocity)
@@ -1996,7 +1999,7 @@ function AP.evaluate()
       local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
-        local fromSpam = Spam.state.ability == a
+        local fromSpam = Spam.state.ability == a and Spam.state.lastSpamCall == t
         if not fromSpam then
           S.manualCalls = S.manualCalls + 1
         end
@@ -2073,17 +2076,6 @@ function AP.evaluate()
     local retreat
     apMotion, retreat = AP:apMovement(s, own, velocity)
     D.apRetreating, D.apMovementSpeed = retreat, apMotion.Magnitude
-    if retreat then
-      -- Keep the normal early timing cap during retreat.
-      local normalEarly = AP:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
-      early = min(early, normalEarly)
-    end
-    D.earlyMs = early * 1000
-  end
-  -- Training keeps its original timing. In matches, the scheduled deadline
-  -- already accounts for the next evaluation: do not advance by a full frame.
-  if s.training then
-    early = min(usable, w * CONFIG.apWindowFactorMax, early + Game.frameBudget())
   end
   local lead, start = ping + early, clock()
   D.earlyMs = early * 1000
@@ -2160,18 +2152,6 @@ function AS.returnLeft(s, age)
   return max(0, s.returnTime - s.flightTime - max(0, age))
 end
 
-function AS.windowLead(a, now)
-  local w = Game.deflectWindow(match.sample.speed, false)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + min(jitter * 2, 0.05)
-  if w <= margin then return end
-  local attempt = AP.attempt
-  local remaining = attempt and attempt.ability == a and min(w, attempt.untilAt - now) or w
-  if Game.clickLimit() <= 0 then return end
-  local lead = ping + min(0.008, jitter + CONFIG.step)
-  local limit = max(0, ping + remaining - margin)
-  return min(lead, limit)
-end
-
 function AS.activationReach(ownRange, otherRange)
   return min(CONFIG.clashActivationMaxDistance, (ownRange + otherRange) * 1.3)
 end
@@ -2195,6 +2175,8 @@ function AS.flightExit(_, now, context)
   elseif s.targetId ~= target then
     uncertain = (s.targetId == uid or s.targetId == Spam.state.partnerId)
       and "flight-target-transition" or "exchange-changed"
+  elseif target == uid and s.serverTime <= (match.departureFloor or -INF) then
+    uncertain = "flight-before-departure"
   elseif s.locked or (s.possessed and not s.grace) or not finite(s.speed) or s.speed <= 0 then
     uncertain = "flight-unavailable"
   else
@@ -2236,77 +2218,6 @@ function AS.trackDash(now)
   return dash, max(0, AS.dashEnd - now)
 end
 
--- Remote players expose replicated physics, not their local dash timer.
--- Record the first fast sample per character; never restart it on each click.
-function AS.walkHorizon()
-  return clamp(ping + min(0.05, 2 * jitter), 0.12, 0.25)
-end
-
-function AS.opponentMotion(other, now)
-  local velocity = other.AssemblyLinearVelocity
-  if not vector(velocity) then velocity = ZERO end
-  local tracker = AS.remoteMotion
-  if not tracker or tracker.root ~= other then
-    tracker = { root = other }
-    AS.remoteMotion = tracker
-  end
-  local abilities = Game.client and Game.client.Abilities
-  local base = abilities and abilities[2]
-  local speed = base and base.DashSpeed or 120
-  local duration = base and base.DashTime or 0.2
-  if velocity.Magnitude >= speed * 0.5 then
-    tracker.untilAt = tracker.untilAt or now + duration
-    local left = tracker.untilAt - now
-    -- A sustained high speed beyond a standard dash is still motion.
-    return velocity, left > 0 and left or min(0.12, Game.frameBudget() * 2), true
-  end
-  tracker.untilAt = nil
-  return velocity, AS.walkHorizon(), false
-end
-
--- Only a real native input during an open block can be queued. The server
--- keeps the last press, but more recent local inputs may still be in transit.
-function AS.notePress(a)
-  local state, press, attempt = Spam.state, AP.nativePress, AP.attempt
-  if not press or press.ability ~= a then return end
-  if press.ready then
-    state.queue, state.coverUntil = nil, nil
-    return
-  end
-  local s = match.sample
-  if not attempt or attempt.ability ~= a or not s or s.targetId ~= uid
-    or not finite(a.LastDeflectCallAt) or a.LastDeflectCallAt >= attempt.untilAt then return end
-  local q = state.queue
-  if not q or q.flight ~= s.flightId then
-    q = { flight = s.flightId }
-    state.queue = q
-  end
-  local arrival = Game.server() + ping
-  if #q >= 128 then table.remove(q, 1) end
-  q[#q + 1] = arrival
-end
-
-function AS.consumeQueue(stamp, target, flight)
-  local state = Spam.state
-  local q = state.queue
-  state.coverUntil = nil
-  if not q or not finite(q.flight) or q.flight == flight then return end
-  state.queue = nil
-  if not state.ability or target ~= state.partnerId or (q.flight + 1) % 4294967296 ~= flight then return end
-  local uncertainty = min(0.05, jitter * 2)
-  for i = #q, 1, -1 do
-    if q[i] + uncertainty <= stamp then
-      -- OnParried subtracts the age of the press, not the time since parry.
-      local expiry = q[i] - uncertainty + Game.deflectWindow(match.sample.speed, false)
-      if expiry > stamp then
-        state.coverUntil = expiry
-        state.coverFlight = (flight + 1) % 4294967296
-      end
-      break
-    end
-  end
-end
-
 function AS.clashExit(_, now, context)
   local by, target = workspace:GetAttribute("LastParryBy"), workspace:GetAttribute("LastParryTarget")
   local hits, stamp = workspace:GetAttribute("ClashHits"), workspace:GetAttribute("LastParryAt")
@@ -2333,6 +2244,10 @@ function AS.clashExit(_, now, context)
 end
 
 -- Both entry and exit use the same projected hitbox and packet arrival.
+function AS.walkHorizon()
+  return clamp(ping + min(0.05, 2 * jitter), 0.12, 0.25)
+end
+
 function AS.localPlan(plan, velocity, now)
   local dash, left, controlled = AS.trackDash(now)
   plan.velocity = controlled or (dash and dash.MoveDir * dash.DashSpeed or velocity)
@@ -2347,8 +2262,8 @@ function AS.outsideClash(delta, plan, velocity, duration, t)
 end
 
 -- Forecast IsInClash at receipt, independently of the click interval.
-function AS.arrivalRisk(stamp, target, other, plan, velocity, duration, lead)
-  local horizon = ping + min(0.05, 2 * jitter) + (lead or 0)
+function AS.arrivalRisk(stamp, target, other, plan, velocity, duration)
+  local horizon = ping + min(0.05, 2 * jitter)
   local last = workspace:GetAttribute("LastParryAt")
   if finite(last) then
     local limit = target == workspace:GetAttribute("LastParryTarget") and 2.5 or 1
@@ -2362,130 +2277,43 @@ function AS.arrivalRisk(stamp, target, other, plan, velocity, duration, lead)
   end
 end
 
-function AS.missExit(a, now, context)
-  local s, other = context.sample, context.other
-  local age = max(0, context.stamp - s.serverTime)
-  local uncertainty = min(jitter * 2, 0.05)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + uncertainty
-  local own, velocity = root.Position, Game.rootVelocity()
-  local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
-  local plan = context.plan
-  local dash = AS.localPlan(plan, velocity, now)
-  plan.exitReach = min(CONFIG.clashActivationMaxDistance, Game.range() + Game.range(context.who) + H.kill)
-  local risk = AS.arrivalRisk(context.stamp, context.target, other, plan, remoteVelocity, remoteTime)
-  if risk then
-    D.projectedBlockCooldownMs = 1450
-    return risk, "wait"
-  end
-  -- Stable mutual proximity is geometric evidence, not a timed grace period.
-  local delta = own - other.Position
-  local mutualRadius = min(Game.rawRange(), Game.rawRange(context.who))
-  local closeHorizon = ping + uncertainty
-  local projected = delta + plan.velocity * min(plan.duration, closeHorizon)
-    - remoteVelocity * min(remoteTime, closeHorizon)
-  local close = not dash and not remoteDash and delta:Dot(delta) <= mutualRadius ^ 2
-    and projected:Dot(projected) <= mutualRadius ^ 2
-  local exitMargin = close and 0 or margin
-  local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
-  local window = Game.deflectWindow(speedAtReceipt, false)
-  local gameBall = Game.game
-  D.projectedBlockCooldownMs = type(gameBall.GetClashBlockCooldown) == "function"
-    and 1000 * min(window, gameBall:GetClashBlockCooldown(speedAtReceipt)) or nil
-  local attempt = AP.attempt
-  if attempt and attempt.ability == a then
-    window = min(window, attempt.untilAt - now)
-  end
-  if window <= 0 then return "window-will-expire", "wait" end
-  if window <= exitMargin then return "window-margin-uncertain", "wait" end
-  local deadline = min(1, ping + window - exitMargin)
-  -- An estimated carry-over may cover contact before the next press arrives.
-  -- Never extend a window, ignore a redirect, or bridge a gap in coverage.
-  local state = Spam.state
-  if context.target == uid and state.coverUntil and state.coverFlight == s.flightId
-    and state.coverUntil >= context.stamp + ping + margin then
-    plan.earliest = 0
-  end
-  local radius = Game.range()
-  local impact
-  if context.target == uid then
-    -- Evaluate the moving hitbox from packet arrival through window expiry.
-    impact = predict(match, age, own, velocity, radius, deadline, H, nil, false, plan)
-    if not impact then return dash and "dash-outside-window" or "incoming-outside-window", close and "observe" or "wait" end
-  else
-    -- An opponent can buffer a block, but the return cannot start until
-    -- the current flight is released. Estimate the next flight separately.
-    local opponentRange = Game.range(context.who)
-    local speed = max(1, s.speed + max(0, s.accel) * (age + deadline))
-    speed = min(speed, max(1, s.speed, s.maxSpeed))
-    local remote = context.remote
-    remote.velocity, remote.duration, remote.earliest = remoteVelocity, remoteTime, 0
-    remote.release = AS.returnLeft(s, age)
-    if remote.release > deadline then return "return-outside-window", "wait" end
-    local travel = predict(match, age, other.Position, remoteVelocity, opponentRange, deadline, H, nil, false, remote)
-    if not travel then return remoteDash and "opponent-dash-outside-window" or "opponent-outside-window", close and "observe" or "wait" end
-    local turn = travel
-    local turnPosition = other.Position + remoteVelocity * min(turn, remoteTime)
-    -- The native return caps travel to (distance - 2) over ReturnTime.
-    -- Estimate time to enter range, not time to finish the entire flight.
-    local returnTime = s.returnTime or 0
-    if type(Game.game.GetClashReturn) == "function" then
-      local future = own + plan.velocity * min(turn, plan.duration)
-      local offset, approach = future - turnPosition, future - remote.contact
-      local look
-      if context.who and approach.Magnitude > 3 and approach:Dot(offset) > 0
-        and not s.possessed and (s.bouncesLeft or 0) == 0 then
-        local camera = context.who:GetAttribute("CamCFrame")
-        if typeof(camera) == "CFrame" then look = camera.LookVector end
-      end
-      returnTime = Game.game:GetClashReturn(offset, look)
-    end
-    impact = turn
-    for _ = 1, 3 do
-      local future = own + plan.velocity * min(impact, plan.duration)
-      local gap = max(0, (future - remote.contact).Magnitude - radius)
-      local fraction = gap / max(0.01, gap + radius - 2)
-      impact = turn + max(gap / speed, returnTime * fraction)
-    end
-    if impact > deadline then return dash and "dash-outside-window" or "return-outside-window", "wait" end
-  end
-  if dash or remoteDash then
-    local at = max(ping, impact, AS.returnLeft(s, age))
-    -- Relative motion is linear between the two dash end times.
-    local delta = own - other.Position
-    if AS.outsideClash(delta, plan, remoteVelocity, remoteTime, at)
-      or (plan.duration < at and AS.outsideClash(delta, plan, remoteVelocity, remoteTime, plan.duration))
-      or (remoteTime < at and AS.outsideClash(delta, plan, remoteVelocity, remoteTime, remoteTime)) then
-      return "dash-leaving-clash", "wait"
-    end
-  end
-end
-
--- Additional ball-only gate: no opponent prediction or artificial time margin.
--- Keep the original exchange active between flights, but do not send a press
--- without a confirmed incoming ball and a valid native block window.
+-- Exchange admission is geometric. Only this gate decides when a native
+-- press can cover the incoming flight; waiting keeps ordinary AP available.
 function AS.ballWindowExit(a, now, context)
-  local s = context.sample
   if context.target ~= uid then return "await-incoming-ball", "wait" end
-  if not Game.targetConfirmed(match, uid) then return "no-confirmed-incoming-flight", "wait" end
+  local s, plan = context.sample, context.plan
   local age = max(0, context.stamp - s.serverTime)
-  local window = Game.deflectWindow(s.speed, false)
-  local attempt = AP.attempt
-  if not a:IsAvailable(true) then
+  local speed = min(max(s.speed, s.maxSpeed), s.speed + max(0, s.accel) * (age + ping))
+  local window = min(Game.deflectWindow(speed, false), Game.deflectWindow(s.speed, false))
+  local opening = a:IsAvailable(true)
+  if not opening then
+    local attempt = AP.attempt
     window = attempt and attempt.ability == a and min(window, attempt.untilAt - now) or 0
-  elseif match.blockedFlight == s.flightId or Spam.state.openedFlight == s.flightId then
-    window = 0
+  elseif match.blockedFlight == s.flightId then
+    return "flight-already-blocked", "wait"
   end
-  D.spamWindowMs = max(0, window) * 1000
-  if window <= 0 then return "no-native-window", "wait" end
-  local horizon = min(1, ping + window)
-  local impact = AP.forecast(match, age, root.Position, Game.rootVelocity(), Game.range(), horizon, H)
-  if impact then impact = max(impact, AS.returnLeft(s, age)) end
+  -- Use the window at packet receipt, leaving room for sampling and jitter.
+  local usable = max(0, window - Game.uncertainty(false))
+  if opening then usable = min(usable, window * CONFIG.apWindowFactorMax) end
+  D.spamWindowMs = usable * 1000
+  if usable <= 0 then return "no-native-window", "wait" end
+  local velocity = Game.rootVelocity()
+  AS.localPlan(plan, velocity, now)
+  plan.release = AS.returnLeft(s, age)
+  plan.exitReach = CONFIG.clashActivationMaxDistance
+  local remoteVelocity = context.other.AssemblyLinearVelocity
+  if not vector(remoteVelocity) then remoteVelocity = ZERO end
+  local risk = AS.arrivalRisk(context.stamp, context.target, context.other, plan, remoteVelocity, AS.walkHorizon())
+  if risk then return risk, "wait" end
+  local horizon = min(1, ping + usable)
+  if plan.release > horizon then return "return-outside-window", "wait" end
+  local impact = predict(match, age, root.Position, velocity, Game.range(), horizon, H, nil, false, plan)
   D.spamBallImpactMs = impact and impact * 1000 or nil
-  if not impact or impact > horizon then return "ball-outside-native-window", "wait" end
+  if not impact then return "ball-outside-native-window", "wait" end
 end
 
-AS.deactivationGates = { AS.clashExit, AS.flightExit, AS.missExit, AS.ballWindowExit }
-AS.exitContext = { plan = {}, remote = {} }
+AS.deactivationGates = { AS.clashExit, AS.flightExit, AS.ballWindowExit }
+AS.exitContext = { plan = {} }
 
 function AS.exitReason(a, now)
   now = now or clock()
@@ -2517,29 +2345,16 @@ function AS.exitReason(a, now)
   if not finite(target) or target == 0 then return "target-unconfirmed", "wait" end
   if not who then return unavailable or "player-unavailable", "wait" end
   state.targetId, state.targetPlayer, state.targetCharacter, state.targetRoot = state.partnerId, who, who.Character, other
-  local redirect = AS.route(who, other, now)
-  local routeWait, advisory
-  if redirect then
-    if redirect == "local-aim-unconfirmed" or redirect == "opponent-aim-unconfirmed" or redirect == "spatial-aim-unconfirmed" then
-      advisory = redirect
-    elseif redirect == "local-redirect" or redirect == "opponent-redirect" or redirect == "spatial-redirect" then
-      return redirect, "stop"
-    else
-      routeWait = redirect
-    end
-  end
+  local routeReason, routeAction = AS.route(who, other, now)
+  if routeAction == "stop" or routeAction == "wait" then return routeReason, routeAction end
   local context = AS.exitContext
   context.sample, context.stamp, context.target = match.sample, Game.server(), target
   context.who, context.other = who, other
   for _, gate in ipairs(AS.deactivationGates) do
     local reason, action = gate(a, now, context)
-    if reason then
-      if action == "observe" then advisory = reason
-      else return reason, action or "wait" end
-    end
+    if reason then return reason, action or "wait" end
   end
-  if routeWait then return routeWait, "wait" end
-  if advisory then return advisory, "observe" end
+  if routeAction == "observe" then return routeReason, routeAction end
 end
 
 function AS.checkStop(now)
@@ -2576,35 +2391,21 @@ function AS:admit(a, now)
     return reject("await-current-flight")
   end
   if (s.possessed and not s.grace) or (s.speed <= 0 and not s.grace) then return reject("flight-unavailable") end
-  if target ~= uid then return reject("await-incoming") end
   local partner = AS.nativePartner()
   if not finite(partner) or partner == uid or partner == 0 then return reject("no-native-clash") end
+  if target ~= uid and target ~= partner then return reject("exchange-changed") end
   AS.read(now)
-  if AS.by ~= partner or AS.target ~= uid then return reject("await-return") end
   if not AS.confirmedPair() then return reject("await-established-clash") end
   if not finite(AS.stamp) or now - AS.parryClock < -0.02
     or now - AS.parryClock > CONFIG.clashTargetAge then return reject("await-recent-parry") end
   local who, other = Game.liveOpponent(partner)
   if not who then return reject("player-unavailable") end
   AS.routeCache = nil
-  local redirect = AS.route(who, other, now)
-  if redirect then return reject(redirect) end
-  local radius = Game.range()
-  local reach = AS.activationReach(radius, Game.range(who))
-  local delta = root.Position - other.Position
-  if delta.Magnitude > reach then return reject("activation-outside-radius") end
-  local lead = AS.windowLead(a, now)
-  local age = max(0, Game.server() - s.serverTime)
-  if not lead or lead <= 0 or AS.returnLeft(s, age) > lead then return reject("await-return-window") end
-  local velocity, plan = Game.rootVelocity(), AS.exitContext.plan
-  AS.localPlan(plan, velocity, now)
-  local remoteVelocity, remoteTime = AS.opponentMotion(other, now)
-  plan.exitReach = reach
-  local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime, CONFIG.spamAdmissionRiskLead)
-  if risk then return reject(risk) end
-  local impact = predict(match, age, root.Position, velocity, radius, lead, H, nil, false, plan)
-  if not impact or impact > lead then return reject("await-contact") end
-  D.spamEntryGate, D.spamEntryImpactMs, D.spamEntryReach = "established-clash", impact * 1000, reach
+  local reason, action = AS.route(who, other, now)
+  if reason and action ~= "observe" then return reject(reason) end
+  local reach = AS.activationReach(Game.range(), Game.range(who))
+  if (root.Position - other.Position).Magnitude > reach then return reject("activation-outside-radius") end
+  D.spamEntryGate, D.spamEntryReach = "established-clash", reach
   return { partner = partner, reason = D.spamEntryGate }
 end
 
@@ -2669,8 +2470,8 @@ function Spam.tick()
   local admitted, blocked = Game.deflect(a, "spam")
   if spamEpoch ~= epoch then return end
   state.busy = false
+  if admitted then state.lastSpamCall = a.LastDeflectCallAt end
   if admitted and opening and finite(flight) then
-    state.openedFlight = flight
     match.blockedFlight = flight
   end
   if blocked == "native-spacing" or blocked == "native-capacity" then
@@ -2717,7 +2518,7 @@ function Spam.update(a, now)
     end
   end
   D.inClash, D.spamming = true, action == "run"
-  if action == "wait" then return true end
+  if action == "wait" then return false end
   if not D.transportReady and not Game.resolveTransport() then
     D.spamming, D.spamGate, D.spamGateReason = false, "wait", "transport-unavailable"
     return true
@@ -2894,8 +2695,6 @@ Runtime.track(Run.PostSimulation:Connect(Spam.pump))
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   AS.routeCache = nil
   AS.trackDash(clock())
-  local opponent = Game.opponentInfo and Game.opponentInfo.root
-  if opponent and opponent.Parent then AS.opponentMotion(opponent, clock()) end
   -- wake() checks the exit gate before evaluation, including when busy.
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
   if dt >= 0.05 then S.frameStalls = (S.frameStalls or 0) + 1 end
