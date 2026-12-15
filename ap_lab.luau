@@ -940,11 +940,6 @@ function Game.acceptMatch(s, source)
     D.lastPacketRejection = why
     return false
   end
-  -- A decoded flight may reach the client before the target attribute changes.
-  if AS.state.ability and s.targetId ~= 0 and s.targetId ~= uid
-    and s.targetId ~= AS.state.partnerId and not Game.oldFlight(s.flightId) then
-    AS.stop("packet-redirect")
-  end
   D.packetAgeMs, D.matchStateSource = (stamp - s.serverTime) * 1000, source
   D.flightId, D.returning, D.returnTimeMs = s.flightId, s.returning == true, s.returnTime * 1000
   if s.targetId == uid and (not old or old.targetId ~= uid) then
@@ -1479,13 +1474,34 @@ function AS.cameraTarget(actor, part, camera, roster, teams, nearest)
   return best
 end
 
-function AS.route(who, other, now)
-  if AS.pendingPull(now) then
-    local caster = AS.pull.id
-    if not caster then return "manifest-unconfirmed", "wait" end
-    if caster ~= uid and caster ~= who.UserId then return "manifest-redirect", "stop" end
-    if workspace:GetAttribute("GameBallTarget") ~= caster then return "manifest-retarget", "wait" end
+-- Use the new recipient's own selection, including forced Dark Seal targets.
+function AS.redirect(id, roster, teams, now, reason)
+  local who, part = Game.liveOpponent(id)
+  local s = match.sample
+  if not who or not part or not s or not Game.fresh(s, now, Game.server()) then
+    return "redirect-unconfirmed", "wait"
   end
+  if AS.state.ability and typeof(who) == "Instance" then
+    Runtime.bind("spam-recipient", who, who:GetAttributeChangedSignal("CamCFrame"), AS.routeChanged)
+  end
+  local aim = AS.cameraTarget(who, part, who:GetAttribute("CamCFrame"), roster, teams, false)
+  local window = Game.deflectWindow(s.speed, false, true)
+  local attempt = AP.attempt
+  if attempt and attempt.ability == AS.state.ability and attempt.flightId == s.flightId then
+    window = min(window, max(0, attempt.untilAt - now))
+  end
+  -- Estimate the fastest direct return from the recipient's block radius.
+  local gap = max(0, (part.Position - root.Position).Magnitude - Game.range(who) - Game.range())
+  local horizon = window + ping
+  local speed = s.speed + Game.game:GetSpeedOnDeflect()
+  local travel = speed * horizon + 0.5 * max(0, s.accel) * horizon * horizon
+  local outside = gap > travel
+  D.redirectTarget, D.redirectAim, D.redirectOutside = id, aim, outside
+  if aim and aim ~= uid and outside then return reason, "stop" end
+  if not aim and outside then return "redirect-aim-unconfirmed", "wait" end
+end
+
+function AS.route(who, other, now, admitting)
   local cam = workspace.CurrentCamera
   local ownCamera = cam and cam.CFrame
   local theirCamera = who:GetAttribute("CamCFrame")
@@ -1495,18 +1511,42 @@ function AS.route(who, other, now)
   local nearest = gamemode ~= 3 and spatial and finite(spatial.HitCounter) and finite(spatial.HitsRequired)
     and spatial.HitCounter >= spatial.HitsRequired - 1
   local roster = AS.roster()
+  local target = workspace:GetAttribute("GameBallTarget")
+  if AS.pendingPull(now) then
+    local caster = AS.pull.id
+    if not caster then return "manifest-unconfirmed", "wait" end
+    if caster ~= uid and caster ~= who.UserId then target = caster
+    elseif target ~= caster then return "manifest-retarget", "wait" end
+  end
+  if finite(target) and target ~= 0 and target ~= uid and target ~= who.UserId then
+    local reason, action = AS.redirect(target, roster, teams, now, "target-redirect")
+    if reason then return reason, action end
+    return "await-incoming-ball", "wait"
+  end
   local mine = AS.cameraTarget(player, root, ownCamera, roster, teams, nearest)
   local theirs = AS.cameraTarget(who, other, theirCamera, roster, teams, false)
   D.spamCameraPartner, D.spamLocalCameraTarget, D.spamRemoteCameraTarget = who.UserId, mine, theirs
-  if mine and mine ~= who.UserId then return nearest and "spatial-redirect" or "local-redirect", "stop" end
-  if theirs and theirs ~= uid then return "opponent-redirect", "stop" end
+  if admitting and theirs ~= uid then return "await-reciprocal-aim", "wait" end
+  local pending
+  if mine and mine ~= who.UserId then
+    local reason, action = AS.redirect(mine, roster, teams, now, nearest and "spatial-redirect" or "local-redirect")
+    if action == "stop" then return reason, action end
+    pending = reason
+  end
+  if theirs and theirs ~= uid and (theirs ~= mine or mine == who.UserId) then
+    local reason, action = AS.redirect(theirs, roster, teams, now, "opponent-redirect")
+    if action == "stop" then return reason, action end
+    pending = pending or reason
+  end
+  if pending then return pending, "wait" end
   if not mine then return "local-aim-unconfirmed", "wait" end
   if not theirs then return "opponent-aim-unconfirmed", "wait" end
   -- The server may still have the previous direction when we turn back.
   local synced = player:GetAttribute("CamCFrame")
-  if not nearest and typeof(synced) == "CFrame" and synced ~= ownCamera
-    and AS.cameraTarget(player, root, synced, roster, teams, false) ~= who.UserId then
-    return "local-camera-sync", "wait"
+  if not nearest and typeof(synced) == "CFrame" and synced ~= ownCamera then
+    local predicted = AS.cameraTarget(player, root, synced, roster, teams, false)
+    if not predicted then return "local-camera-sync", "wait" end
+    if predicted ~= who.UserId then return AS.redirect(predicted, roster, teams, now, "local-redirect") end
   end
 end
 
@@ -1531,6 +1571,7 @@ function AS.routeChanged()
 end
 
 function AS.watchRoute(who)
+  Runtime.bind("spam-recipient", nil)
   local camera = who and workspace.CurrentCamera
   Runtime.bind("spam-camera", camera, camera and camera:GetPropertyChangedSignal("CFrame"), AS.routeChanged)
   Runtime.bind("spam-own-camera", who and player, who and player:GetAttributeChangedSignal("CamCFrame"), AS.routeChanged)
@@ -1627,7 +1668,6 @@ function Game.resetMatch()
   AS.pull = nil
   AS.dash, AS.dashEnd = nil, nil
   table.clear(Game.illusionShots)
-  Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   AS.reset()
   AP.lastClickAt = nil
   AP.attempt, AP.missReceipt = nil, nil
@@ -2349,9 +2389,8 @@ function AS.clashExit(_, now, context)
     and sample.flightId == flight and sample.targetId == context.target and sample.serverTime >= stamp
   local started = workspace:GetAttribute("ClashStartedAt")
   local reset = finite(started) and finite(state.clashStartedAt) and started ~= state.clashStartedAt
-  if partner ~= state.partnerId or reset then
-    return partner ~= state.partnerId and "exchange-changed" or "exchange-reset", coherent and "stop" or "wait"
-  end
+  if partner ~= state.partnerId then return "partner-transition", "wait" end
+  if reset then return "exchange-reset", coherent and "stop" or "wait" end
   if not Game.game:IsInClash(player) then
     -- Native false also covers missing data. Require a coherent snapshot plus
     -- an explicit native distance or elapsed-time violation before ending.
@@ -2461,9 +2500,20 @@ function AS.exitReason(a, now)
   if (humanoid and humanoid.Health <= 0) or (finite(lives) and lives <= 0) then return "owner-dead", "stop" end
   if AP:missed(a) then return "confirmed-miss", "stop" end
   if Game.frozenUntil() then return "illusion-frozen", "stop" end
-  if finite(target) and target ~= 0 and target ~= uid and target ~= state.partnerId then return "exchange-changed", "stop" end
   local ballData = child(workspace, "BallData")
   if ballData and ballData:GetAttribute("Frozen") == true then return "ball-frozen", "stop" end
+  -- Follow a confirmed new return without treating a changed pair as a miss.
+  local by = workspace:GetAttribute("LastParryBy")
+  if target == uid and finite(by) and by ~= 0 and by ~= uid and by ~= state.partnerId
+    and workspace:GetAttribute("LastParryTarget") == uid and Game.targetConfirmed(match, uid)
+    and AS.nativePartner() == by then
+    local nextPlayer, nextRoot = Game.liveOpponent(by)
+    if not nextPlayer then return "partner-transition", "wait" end
+    state.partnerId, state.targetId, state.targetPlayer = by, by, nextPlayer
+    state.targetRoot, state.targetCharacter = nextRoot, nextPlayer.Character
+    state.clashStartedAt = workspace:GetAttribute("ClashStartedAt")
+    AS.watchRoute(nextPlayer)
+  end
   local who, other, unavailable = Game.liveOpponent(state.partnerId, state.targetId == state.partnerId and state.targetPlayer or nil)
   if not who and unavailable == "player-death" then return unavailable, "stop" end
   if who and state.targetCharacter and state.targetCharacter ~= who.Character then return "character-replaced", "stop" end
@@ -2540,7 +2590,7 @@ function AS:admit(a, now)
   if not who then return reject("player-unavailable") end
   local reach = AS.activationReach(Game.range(), Game.range(who))
   if (root.Position - other.Position).Magnitude > reach then return reject("activation-outside-radius") end
-  local reason = AS.route(who, other, now)
+  local reason = AS.route(who, other, now, true)
   if reason then return reject(reason) end
   D.spamEntryGate, D.spamEntryReach = "established-clash", reach
   return { partner = partner, reason = D.spamEntryGate }
@@ -2560,6 +2610,7 @@ function AS.snapshot(reason)
   return {
     at = now, stop = reason, gate = D.spamGate, reason = D.spamGateReason,
     lastWait = state.lastWait, waitAt = state.waitAt,
+    redirectTarget = D.redirectTarget, redirectAim = D.redirectAim, outsideWindow = D.redirectOutside,
     partner = state.partnerId, localAim = D.spamLocalCameraTarget, remoteAim = D.spamRemoteCameraTarget,
     flight = match.sample and match.sample.flightId,
     lastRequestFlight = state.lastRequestFlight, request = state.lastRequestKind,
@@ -2579,7 +2630,7 @@ end
 
 function AS.stop(reason)
   if not AS.state.ability then return false end
-  if reason == "local-redirect" or reason == "opponent-redirect" or reason == "spatial-redirect" then
+  if reason == "target-redirect" or reason == "local-redirect" or reason == "opponent-redirect" or reason == "spatial-redirect" then
     match.redirectFlight = match.sample and match.sample.flightId
   end
   AS.reset(reason)
@@ -2824,16 +2875,7 @@ end))
 for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallFlight", "RankedServer" }) do
   Runtime.track(workspace:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
--- Sample once at the target transition, never when the ball approaches later.
-Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
 Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
-  local target, previous = workspace:GetAttribute("GameBallTarget"), Game.closeTargetPrevious
-  Game.closeTargetPrevious = target
-  if target ~= previous then
-    if AS.state.ability and finite(target) and target ~= 0 and target ~= uid and target ~= AS.state.partnerId then
-      AS.stop("exchange-changed")
-    end
-  end
   -- Record each target transition even when several signals arrive before
   -- the deferred evaluator; otherwise a whole departure/return can disappear.
   if running and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
