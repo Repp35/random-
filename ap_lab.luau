@@ -27,7 +27,6 @@ local CONFIG = {
   autoUpdateInterval = 10,
   defaultCps = 50,
   nativeClickGap = 0.008,
-  apClickGap = 0.05,
   closeTargetSpamDistance = 5,
   closeReceiptAge = 0.15,
   muteSwordSounds = false,
@@ -1312,16 +1311,20 @@ function Game.nativePressGate(a, now)
 end
 
 function AP:clickReadyAt(a)
-  local last = self.lastClickAt or -INF
-  local due = last + CONFIG.apClickGap
-  if not a or not finite(a.LastDeflectCallAt) then return due end
-  local call = a.LastDeflectCallAt
-  -- An unavailable tap only consumes the native input spacing. It must
-  -- not keep extending the ordinary AP delay after a miss.
-  if self.unavailableAbility == a and self.unavailableCall == call then
-    return max(due, call + CONFIG.nativeClickGap)
-  end
-  return max(due, call + CONFIG.apClickGap)
+  if not a then return (self.lastClickAt or -INF) + CONFIG.trainGap end
+  return finite(a.LastDeflectCallAt) and a.LastDeflectCallAt + CONFIG.nativeClickGap or -INF
+end
+
+-- Only refresh a defense opened by ordinary AP for this exact flight.
+-- A manual input, a parry or a change of target ends ownership.
+function AP:canRefresh(f, a, now)
+  local shot, window, s = f.shot, self.attempt, f.sample
+  return a and shot and shot.autoCall and not shot.confirmed and shot.epoch == f.epoch
+    and s and s.flightId == shot.flightId and s.targetId == uid and f.red == true
+    and a.LastDeflectCallAt == shot.lastCall and not Spam.state.ability
+    and window and window.ability == a and window.call == shot.autoCall
+    and window.character == player.Character and now < window.untilAt
+    and not a:IsAvailable(true)
 end
 
 function Game.deflect(a, origin, fierce)
@@ -1619,7 +1622,7 @@ function Game.resetMatch()
   Game.closeTargetReceipt = nil
   Game.closeTargetPrevious = workspace:GetAttribute("GameBallTarget")
   Spam.reset()
-  AP.unavailableAbility, AP.unavailableCall, AP.lastClickAt = nil, nil, nil
+  AP.lastClickAt = nil
   AP.attempt, AP.missReceipt = nil, nil
   D.missLockout = false
   AS.dirty, AS.stamp, AS.parryClock = true, nil, -INF
@@ -1727,10 +1730,7 @@ function AP:observePress(a, now)
   if not finite(call) or (self.attempt and self.attempt.call == call) then return end
   local press = self.nativePress
   if not press or press.ability ~= a or Game.lastClientClick(a) == press.click then return end
-  if not press.ready then
-    self.unavailableAbility, self.unavailableCall = a, call
-    return
-  end
+  if not press.ready then return end
   -- A player can reopen block before the deferred recovery check runs.
   -- Retire the previous miss without dropping the newly opened window.
   if self:missed(a) then self:recover() end
@@ -1923,7 +1923,7 @@ function AP:pressReady(a)
     reason = "owner-unavailable"
   elseif self:missed(a) then
     reason = "miss"
-  elseif not a:IsAvailable(true) then
+  elseif not a:IsAvailable(true) and not self:canRefresh(match, a, clock()) then
     reason = "block-active-or-unavailable"
   elseif Game.frozenUntil() then
     reason = "illusion-frozen"
@@ -1937,10 +1937,10 @@ function AP:pressReady(a)
 end
 
 function AP.dispatch(f, a)
-  if f.spent or f.red ~= true or not running then
-    return
-  end
+  if f.red ~= true or not running then return end
   local now, training = clock(), mode == "training"
+  local refresh = not training and f.spent and AP:canRefresh(f, a, now)
+  if f.spent and not refresh then return end
   local b = budgets[mode]
   local at
   if training then
@@ -1962,13 +1962,13 @@ function AP.dispatch(f, a)
     end
     at = max(now, AP:clickReadyAt(a))
   end
-  D.apClickGapMs, D.apClickWaitMs = CONFIG.apClickGap * 1000, max(0, at - now) * 1000
+  D.apClickGapMs, D.apClickWaitMs = (training and CONFIG.trainGap or CONFIG.nativeClickGap) * 1000, max(0, at - now) * 1000
   if at > now then
     D.status = "aguardando intervalo do AP"
     Runtime.schedule(at)
     return
   end
-  local shot = training and reserve(f, now, Game.server()) or AP:reserve(now, Game.server())
+  local shot = refresh and f.shot or (training and reserve(f, now, Game.server()) or AP:reserve(now, Game.server()))
   local ok, result, reason
   if training then
     ok, result, reason = pcall(Game.deflect, a)
@@ -1980,15 +1980,15 @@ function AP.dispatch(f, a)
     ok, result, reason = pcall(Game.deflect, a)
   end
   if not ok then
-    release(f, shot)
+    if not refresh then release(f, shot) end
     S.transportErrors = S.transportErrors + 1
     Runtime.report(result)
     return
   end
   if result == false then
-    release(f, shot)
+    if not refresh then release(f, shot) end
     D.status = "defesa nao admitida"
-    if reason == "ap-click-gap" then
+    if reason == "ap-click-gap" or reason == "native-spacing" then
       Runtime.schedule(AP:clickReadyAt(training and nil or a))
     end
     return
@@ -1996,14 +1996,18 @@ function AP.dispatch(f, a)
   if training then
     Game.record(b, now, false)
   else
-    -- Native admission is observed, not forced; server confirmation is separate.
+    -- Additional native inputs share one reservation and its original deadline.
+    if not refresh then
+      shot.autoCall, shot.flightId = a.LastDeflectCallAt, f.sample.flightId
+    end
+    shot.lastCall = a.LastDeflectCallAt
     lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, Game.lastClientClick(a)
   end
   S.calls, D.status = S.calls + 1, "defesa solicitada"
   Runtime.log("press", mode)
   Runtime.cancel()
   if not training then
-    Runtime.queue()
+    Runtime.schedule(AP:clickReadyAt(a))
   end
 end
 
@@ -2029,7 +2033,7 @@ function AP.evaluate()
     D.status = "idle"
     return
   end
-  local f, a, red
+  local f, a, red, refresh
   if mode == "match" then
     local history = Game.rep.history
     local s = history[#history]
@@ -2097,8 +2101,16 @@ function AP.evaluate()
     active = f
     if Spam.update(a, now) then return end
     if f.spent then
-      AP.pause("aguardando resultado da defesa", recoveryAt)
-      return
+      refresh = AP:canRefresh(f, a, now)
+      if not refresh then
+        AP.pause("aguardando resultado da defesa", recoveryAt)
+        return
+      end
+      local due = AP:clickReadyAt(a)
+      if now < due then
+        Runtime.schedule(due)
+        return
+      end
     end
     if red ~= true then
       AP.pause("aguardando alvo")
@@ -2111,7 +2123,7 @@ function AP.evaluate()
   end
   active = f
   local s = f.sample
-  if f.red ~= true or f.spent or not s or s.locked then
+  if f.red ~= true or (f.spent and not refresh) or not s or s.locked then
     AP.pause("aguardando passagem")
     return
   end
