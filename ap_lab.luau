@@ -2441,6 +2441,7 @@ function AS.ballWindowExit(a, now, context)
   if context.target ~= uid then return "await-incoming-ball", "wait" end
   if match.fierceFlight == context.sample.flightId then return "fierce", "stop" end
   local s, plan = context.sample, context.plan
+  AS.state.queueDeadline = nil
   -- Only the last opponent in this exchange can authorize an incoming return.
   if workspace:GetAttribute("LastParryBy") ~= AS.state.partnerId
     or workspace:GetAttribute("LastParryTarget") ~= uid
@@ -2475,15 +2476,25 @@ function AS.ballWindowExit(a, now, context)
   if plan.release > horizon then return "return-outside-window", "wait" end
   local radius = Game.range()
   local impact = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
-  -- A player moving into range may stop before contact.
-  if not opened and impact and plan.velocity:Dot(s.position - root.Position) > 0 then
+  if not impact then return "ball-outside-native-window", "wait" end
+  -- Opening must cover the later contact. A repeat must arrive before
+  -- the earlier parry, including if a moving player stops suddenly.
+  local first = impact
+  if plan.velocity.Magnitude > 0.01 then
     plan.velocity = ZERO
     local stationary = predict(match, age, root.Position, velocity, radius, horizon, H, nil, false, plan)
-    if not stationary then return "approach-unconfirmed", "wait" end
-    impact = max(impact, stationary)
+    if not stationary and not opened then return "movement-unconfirmed", "wait" end
+    if stationary then
+      first, impact = min(first, stationary), max(impact, stationary)
+    end
   end
-  D.spamBallImpactMs = impact and impact * 1000 or nil
-  if not impact then return "ball-outside-native-window", "wait" end
+  D.spamBallImpactMs = impact * 1000
+  local state = AS.state
+  if opened or (not opening and state.lastRequestFlight == s.flightId) then
+    local deadline = now + first - ping - Game.uncertainty(false)
+    state.queueDeadline = deadline
+    if deadline <= now then return "queue-after-parry", "wait" end
+  end
 end
 
 AS.deactivationGates = { AS.clashExit, AS.flightExit, AS.ballWindowExit }
@@ -2614,6 +2625,7 @@ function AS.snapshot(reason)
     partner = state.partnerId, localAim = D.spamLocalCameraTarget, remoteAim = D.spamRemoteCameraTarget,
     flight = match.sample and match.sample.flightId,
     lastRequestFlight = state.lastRequestFlight, request = state.lastRequestKind,
+    impactMs = state.lastImpactMs, windowMs = state.lastWindowMs, queueSlackMs = state.lastQueueSlackMs,
     sinceRequestMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000,
     blocked = state.lastBlocked, pingMs = ping * 1000,
   }
@@ -2685,6 +2697,13 @@ function AS.tick(checked)
   if checked and not AS.checkRoute() then return end
   if epoch ~= spamEpoch or match.sample == nil or match.sample.flightId ~= flight
     or match.sample.targetId ~= uid or workspace:GetAttribute("GameBallTarget") ~= uid then return end
+  -- Recheck after camera and prediction work. Never spend the next
+  -- flight's cooldown on a delayed repeat for the previous flight.
+  if state.queueDeadline and clock() >= state.queueDeadline then
+    state.lastBlocked = "queue-after-parry"
+    return
+  end
+  if not Game.targetConfirmed(match, uid) or a:IsAvailable(true) ~= opening then return end
   state.busy = true
   local admitted, blocked = Spam.click(a)
   if spamEpoch ~= epoch then return end
@@ -2693,6 +2712,8 @@ function AS.tick(checked)
     state.clickAt = now + interval
     state.lastSpamCall, state.lastRequestFlight = a.LastDeflectCallAt, flight
     state.lastRequestKind = opening and "open" or "queue"
+    state.lastImpactMs, state.lastWindowMs = D.spamBallImpactMs, D.spamWindowMs
+    state.lastQueueSlackMs = state.queueDeadline and (state.queueDeadline - now) * 1000
     state.lastBlocked = nil
     if opening then match.blockedFlight = flight end
   else
