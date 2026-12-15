@@ -43,7 +43,7 @@ local CONFIG = {
   speedLead = 0.1,
   apWindowFactorMax = 0.85,
   clashTargetAge = 1.75,
-  spamExitLead = 0.060,
+  spamAdmissionRiskLead = 0.060,
   spamMinHits = 3,
   clashActivationMaxDistance = 35,
 }
@@ -2357,14 +2357,14 @@ function AS.localPlan(plan, velocity, now)
   return dash
 end
 
-function AS.outsideClash(delta, plan, velocity, duration, t)
+function AS.outsideClash(delta, plan, velocity, duration, t, reach)
   local offset = delta + plan.velocity * min(plan.duration, t) - velocity * min(duration, t)
-  return offset:Dot(offset) > plan.exitReach ^ 2
+  return offset:Dot(offset) > (reach or plan.exitReach) ^ 2
 end
 
 -- Forecast IsInClash at receipt, independently of the click interval.
-function AS.arrivalRisk(stamp, target, other, plan, velocity, duration)
-  local horizon = ping + min(0.05, 2 * jitter) + CONFIG.spamExitLead
+function AS.arrivalRisk(stamp, target, other, plan, velocity, duration, lead)
+  local horizon = ping + min(0.05, 2 * jitter) + (lead or 0)
   local last = workspace:GetAttribute("LastParryAt")
   if finite(last) then
     local limit = target == workspace:GetAttribute("LastParryTarget") and 2.5 or 1
@@ -2381,7 +2381,8 @@ end
 function AS.missExit(a, now, context)
   local s, other = context.sample, context.other
   local age = max(0, context.stamp - s.serverTime)
-  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + CONFIG.spamExitLead + min(jitter * 2, 0.05)
+  local uncertainty = min(jitter * 2, 0.05)
+  local margin = max(CONFIG.step, Game.frameBudget() * 0.5) + uncertainty
   local own, velocity = root.Position, Game.rootVelocity()
   local remoteVelocity, remoteTime, remoteDash = AS.opponentMotion(other, now)
   local plan = context.plan
@@ -2391,6 +2392,17 @@ function AS.missExit(a, now, context)
   if risk then
     D.projectedBlockCooldownMs = 1450
     return risk
+  end
+  -- Close, established exchanges need no extra frame-based exit padding.
+  -- Preserve the simulation step, network uncertainty and every hard exit.
+  local delta = own - other.Position
+  local fullRadius = min(Game.rawRange(), plan.exitReach)
+  local closeHorizon = ping + uncertainty + max(CONFIG.step, Game.frameBudget())
+  if not dash and not remoteDash and delta:Dot(delta) <= fullRadius ^ 2
+    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, closeHorizon, fullRadius)
+    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, min(plan.duration, closeHorizon), fullRadius)
+    and not AS.outsideClash(delta, plan, remoteVelocity, remoteTime, min(remoteTime, closeHorizon), fullRadius) then
+    margin = CONFIG.step + uncertainty
   end
   local speedAtReceipt = min(max(s.speed, s.maxSpeed), max(0, s.speed + s.accel * (age + ping)))
   local window = Game.deflectWindow(speedAtReceipt, false)
@@ -2574,7 +2586,7 @@ function AS:admit(a, now)
   AS.localPlan(plan, velocity, now)
   local remoteVelocity, remoteTime = AS.opponentMotion(other, now)
   plan.exitReach = reach
-  local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime)
+  local risk = AS.arrivalRisk(Game.server(), target, other, plan, remoteVelocity, remoteTime, CONFIG.spamAdmissionRiskLead)
   if risk then return reject(risk) end
   local impact = predict(match, age, root.Position, velocity, radius, lead, H, nil, false, plan)
   if not impact or impact > lead then return reject("await-contact") end
