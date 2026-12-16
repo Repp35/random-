@@ -31,6 +31,7 @@ end
 local CONFIG = {
   autoSpamEnabled = true,
   nativeClashOnly = true, -- Temporary: use only native clash state for spam activation.
+  nativeClashCps = 10, -- Native ClashLab client default; bounded by server debounce.
   autoUpdateInterval = 10,
   defaultCps = 50,
   spamCps = 50,
@@ -428,7 +429,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "10.0.4-InputFallbacks", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.5-NativeClashSpam", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1304,12 +1305,14 @@ function Game.bindPressObserver(a)
   local function finish(self, value, ...)
     if running then
       if value == 1 then AP:observePress(self, clock()) end
-      if value == 1 and AS.state.ability == self and AS.state.busy then
+      if value == 1 and AS.state.ability == self and (AS.state.busy
+        or (CONFIG.nativeClashOnly and clock() <= (AS.state.pendingSpamUntil or -INF))) then
         S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
         local now, state = clock(), AS.state
         D.spamLastNativeGapMs = state.lastNativeAt and (now - state.lastNativeAt) * 1000 or nil
         D.spamMaxNativeGapMs = max(D.spamMaxNativeGapMs or 0, D.spamLastNativeGapMs or 0)
         state.lastNativeAt, D.lastSpamLocalRequestAt = now, now
+        state.pendingSpamUntil, state.lastSpamCall = nil, self.LastDeflectCallAt
       elseif value == 0 then
         S.nativeFakePresses = S.nativeFakePresses + 1
         D.lastNativeFakeAt = clock()
@@ -2931,13 +2934,81 @@ end
 
 -- The click sender has no exchange state or targeting logic.
 function Spam.click(a)
-  return Game.deflect(a, "spam")
+  if not CONFIG.nativeClashOnly then return Game.deflect(a, "spam") end
+  -- The temporary clash motor is an input driver, not a flight predictor.
+  -- TouchTap is the same native entry used by the game's ClashLab client.
+  if not running or mode ~= "match" or not a or Game.blockAbility() ~= a
+    or not a:IsOwnerAlive() then return false, "transport-unavailable" end
+  if Game.frozenUntil() then return false, "illusion-frozen" end
+  if Game.inputBusy then return false, "input-busy" end
+  local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+  if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) then return false, "keyboard-text-focused" end
+  if not a:IsAvailable(true) then return false, "native-cooldown" end
+  local gate = Game.nativePressGate(a, clock())
+  if gate then return false, gate end
+  if not Game.game or Game.game:IsInClash(player) ~= true then return false, "native-clash-off" end
+  S.spamAttempts = S.spamAttempts + 1
+  local event = child(RS, "TouchTap")
+  local state = AS.state
+  state.pendingSpamUntil = clock() + CONFIG.serverClickGap
+  if event and event:IsA("BindableEvent") then
+    local ok, reason = pcall(event.Fire, event)
+    if ok then
+      D.spamInputRoute = "TouchTap"
+      return true
+    end
+    D.spamInputError = tostring(reason)
+    state.pendingSpamUntil = nil
+    -- Do not fall through after a possibly dispatched native input.
+    return false, "touch-tap-error"
+  end
+  if type(a.Deflect) ~= "function" then
+    state.pendingSpamUntil = nil
+    return false, "native-deflect-unavailable"
+  end
+  local ok, reason = pcall(a.Deflect, a)
+  if ok then
+    D.spamInputRoute = "Deflect"
+    return true
+  end
+  state.pendingSpamUntil = nil
+  D.spamInputError = tostring(reason)
+  return false, "native-call-error"
+end
+
+function AS.nativeTick(a, now, epoch)
+  local state = AS.state
+  if AS.checkStop(now) then return end
+  if now < (state.clickAt or 0) or Game.inputBusy then return end
+  local limit = Game.clickLimit()
+  if limit <= 0 then
+    state.lastBlocked = "native-capacity"
+    return
+  end
+  local interval = max(CONFIG.serverClickGap, 1 / min(CONFIG.nativeClashCps, limit))
+  -- Reserve the next dispatch slot even when a call fails. No retry bursts.
+  state.clickAt = now + interval
+  state.busy = true
+  local dispatched, reason = Spam.click(a)
+  if epoch ~= spamEpoch then return end
+  state.busy = false
+  state.lastBlocked = dispatched and nil or (reason or "input-declined")
+  D.spamLastBlocked = state.lastBlocked
+  if dispatched then
+    state.lastDispatchAt = now
+    D.spamLastDispatchAt = now
+    S.spamDispatches = (S.spamDispatches or 0) + 1
+  end
 end
 
 function AS.tick(checked)
   local state, now = AS.state, clock()
   local a, epoch = state.ability, spamEpoch
   if not running or not a or state.busy then return end
+  if CONFIG.nativeClashOnly then
+    AS.nativeTick(a, now, epoch)
+    return
+  end
   local flight = match.sample and match.sample.flightId
   local opening = a:IsAvailable(true)
   -- Rejected server presses also advance its debounce. Never repeat into
@@ -3015,7 +3086,7 @@ function AS.update(a, now)
     D.inClash, D.spamming = true, true
     D.status = "spam de clash nativo"
     AS.pump(true)
-    return D.spamming == true
+    return AS.state.ability ~= nil and D.inClash == true
   end
   local action, reason, entry = AS:decide(a, now)
   if action == "idle" then return false end
@@ -3256,7 +3327,11 @@ env.AutoParryLabDiagnostics = function()
     mode = D.mode, abilitySource = D.abilitySource, abilityQueryStatus = D.abilityQueryStatus, targetGate = D.targetGate,
     matchStatus = workspace:GetAttribute("MatchStatus"), lives = player:GetAttribute("Lives"), nativeRepState = Game.rep and Game.rep.hasState,
     status = D.status, lastPressGateReason = D.lastPressGateReason, packetRejection = D.lastPacketRejection,
-    packets = S.packets, calls = S.calls, updateStatus = D.updateStatus }
+    packets = S.packets, calls = S.calls, updateStatus = D.updateStatus,
+    spamActive = D.inClash, spamGate = D.spamGate, spamGateReason = D.spamGateReason,
+    spamAttempts = S.spamAttempts, spamDispatches = S.spamDispatches or 0, spamNativePresses = S.spamCalls,
+    spamInputRoute = D.spamInputRoute, spamInputError = D.spamInputError,
+    spamLastBlocked = D.spamLastBlocked, spamLastDispatchAt = D.spamLastDispatchAt }
 end
 env.AutoParryLabStats = function()
   return {
@@ -3264,7 +3339,9 @@ env.AutoParryLabStats = function()
     abilityStatus = D.abilityStatus, transportReady = D.transportReady, hookError = D.hookError,
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
-    nativeCpsLimit = Game.clickLimit(), requests = S.spamCalls, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
+    nativeCpsLimit = Game.clickLimit(), requests = S.spamCalls, dispatches = S.spamDispatches or 0,
+    attempts = S.spamAttempts, spamGate = D.spamGate, spamBlocked = D.spamLastBlocked,
+    inputRoute = D.spamInputRoute, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
     lastFierceReason = D.lastFierceReason, lastFierceFlight = D.lastFierceFlight,
     fierceWindowMs = D.fierceWindowMs,
   }
