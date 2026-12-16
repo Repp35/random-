@@ -1886,6 +1886,7 @@ function AP:useFierce(f, a, fierce, reason)
     or not self:targetConfirmed(f) or AS.pendingPull(clock())
     or type(fierce) ~= "table" or type(fierce.ActivateAndBlock) ~= "function"
     or not fierce:IsOwnerAlive() or not fierce:IsAvailable(false) then return false end
+  if Game.deflectWindow(s.speed, false, true) <= 0 then return false end
   f.fierceFlight, f.fierceUsedFlight = s.flightId, s.flightId
   if self.missReceipt then self.missReceipt.attempted = true end
   local ok, err = pcall(fierce.ActivateAndBlock, fierce)
@@ -1909,7 +1910,7 @@ function AP:emergencyFierce(a, f, now)
   local cooldown = not a:IsAvailable(true) and finite(a.Cooldown) and max(0, a.Cooldown) or 0
   local delay = max(cooldown, self:clickReadyAt(a) - now)
   local window = Game.deflectWindow(s.speed, false, true)
-  if window > 0 and delay <= 0 then return false end
+  if window <= 0 or delay <= 0 then return false end
   if not self:targetConfirmed(f) or AS.pendingPull(now) then return false end
   local age = max(0, Game.server() - s.serverTime)
   local lead = min(1, ping + Game.frameBudget() + Game.uncertainty(false))
@@ -1920,11 +1921,11 @@ function AP:emergencyFierce(a, f, now)
   local impact = AP.forecast(f, age, root.Position, velocity, Game.range(), lead, H, motion)
   if not impact then return false end
   impact = max(impact, release)
-  if impact > lead or (window > 0 and delay + ping <= impact) then return false end
+  if impact > lead or delay + ping <= impact then return false end
   local attempt = self.attempt
   if attempt and attempt.ability == a and attempt.flightId == s.flightId
     and attempt.untilAt + ping >= now + impact then return false end
-  if f.sample ~= s or not self:useFierce(f, a, fierce, window <= 0 and "window-closed" or "input-too-late") then
+  if f.sample ~= s or not self:useFierce(f, a, fierce, "input-too-late") then
     return false
   end
   D.fierceWindowMs, D.rescueImpactMs = window * 1000, impact * 1000
@@ -1952,7 +1953,8 @@ function AP:rescueDue(f, now)
     (s.receivedAt < self.missReceipt.at or s.serverTime <= self.missReceipt.flightStamp) then return false, nil end
   local age, limit = stamp - s.serverTime, Game.ageLimit("match")
   if age < -0.02 or age > limit or now - s.receivedAt > limit then return false, nil end
-  local radius, w = Game.range(), Game.deflectWindow(s.speed, false)
+  local radius, w = Game.range(), Game.deflectWindow(s.speed, false, true)
+  if w <= 0 then return false, nil end
   local uncertainty = Game.uncertainty(false)
   local early = self:matchEarly(s.speed, radius, w, max(0, w - uncertainty))
   local lead = ping + early
