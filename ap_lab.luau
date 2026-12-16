@@ -2992,13 +2992,20 @@ function AS.nativeTick(a, now, epoch)
   local dispatched, reason = Spam.click(a)
   if epoch ~= spamEpoch then return end
   state.busy = false
-  state.lastBlocked = dispatched and nil or (reason or "input-declined")
-  D.spamLastBlocked = state.lastBlocked
   if dispatched then
+    state.lastBlocked = nil
     state.lastDispatchAt = now
     D.spamLastDispatchAt = now
     S.spamDispatches = (S.spamDispatches or 0) + 1
+  else
+    state.lastBlocked = reason or "input-declined"
+    -- A blocked admission never sent an input; reconsider on the next phase.
+    -- Actual native-call errors retain the reserved cadence.
+    if reason == "native-cooldown" or reason == "native-spacing" or reason == "input-busy" then
+      state.clickAt = now
+    end
   end
+  D.spamLastBlocked = state.lastBlocked
 end
 
 function AS.tick(checked)
