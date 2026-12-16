@@ -48,14 +48,11 @@ local env = getgenv and getgenv() or _G
 local uid = player.UserId
 local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
 env.BlitzAPLabSettings = settings
-local stats = { version = "Blitz-1.0.2", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
 local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
 local ping, pingAt, jitter = 0, 0, 0
-local lastMode, lastAttemptAt = nil, -math.huge
 local updateThread, pendingUpdate, stepBusy
-local lastSerial = nil
 local now = function() return workspace:GetServerTimeNow() end
 local function connect(signal, fn)
   local c = signal:Connect(fn)
@@ -90,17 +87,13 @@ local function accept(s)
   if old and (s.r < old.r or (s.r == old.r and (s.l < old.l or (s.l == old.l and s.t < old.t)))) then return false end
   if old and s.r == old.r and s.l == old.l and s.t == old.t and s.recovery == old.recovery and s.target == old.target and s.active == old.active then return false end
   if old and s.r ~= old.r then
-    attempted, armUntil, nextReady, lastPress, lastSerial = nil, 0, 0, -math.huge, nil
+    attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
   elseif old and (s.l ~= old.l or s.recovery ~= old.recovery or s.target ~= old.target) then
     attempted, armUntil = nil, 0
     nextReady = finite(s.targetReady) and s.targetReady or 0
   end
   if not s.active then attempted, armUntil, nextReady = nil, 0, 0 end
   snapshot = s
-  if s.hitter == uid and s.serial ~= nil and s.serial ~= lastSerial then
-    lastSerial = s.serial
-    stats.returns += 1
-  end
   return true
 end
 -- Use only the public, normal Block input path. Never invent a wire serial.
@@ -133,7 +126,6 @@ local function resolveBackend(t)
             fn()
             return true
           end
-          stats.backend = "Native Block callback"
           return backend
         end
       end
@@ -147,10 +139,8 @@ local function resolveBackend(t)
       virtual:SendKeyEvent(false, key, false, game)
       return true
     end
-    stats.backend = "Native keyboard"
     return backend
   end
-  stats.backend = "Unavailable"
 end
 local function press(t, gap, mode)
   local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
@@ -162,13 +152,10 @@ local function press(t, gap, mode)
     if not ok then
       if backendAction then callbackRetry = t + 5 end
       backend, backendAt = nil, t
-      stats.error = tostring(sent)
     end
     return false
   end
   lastPress = t
-  stats.presses += 1
-  stats.mode, lastMode = mode, mode
   return true
 end
 local function readAim(s, me, other)
@@ -202,7 +189,6 @@ local function inClash(s, me)
   -- Native range and next target from the LOCAL camera. Other cameras are not replicated in this dump.
   if not Rules.inClashRange(me.Position, opp.Position) then return false end
   local target = readAim(s, me, id)
-  stats.aimTarget = target
   return target == nil or target == id
 end
 -- One prediction per decision, native flight/curve/capture rules, no visual ball polling.
@@ -275,24 +261,20 @@ local function tick()
   local t = now()
   local me = living()
   local s = snapshot
-  stats.mode = "Waiting"
   if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
   local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
   local gap = clash and math.max(T.WireInputMinGap, 1 / 40) or T.InputMinGap
-  if s.clashTrailing == uid then stats.mode = "Clash trailing"; return end
+  if s.clashTrailing == uid then return end
   if settings.Spam then
-    stats.mode = "Spam"
     press(t, gap, "Spam")
     return
   end
   if settings.AutoSpam and inClash(s, me) and not s.ability then
-    stats.mode = "Auto Spam"
-    if press(t, gap, "Auto Spam") then stats.lastSpamAt = t end
+    press(t, gap, "Auto Spam")
     return
   end
   if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
-  stats.mode = "AP"
   local key = legKey(s)
   if attempted == key and t < armUntil then return end
   -- Discard an expired reservation; a different leg always has priority.
@@ -300,7 +282,7 @@ local function tick()
   local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
   local ready = math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0)
   local buffer = clash and T.ClashInputBuffer or T.DeflectInputBuffer
-  if t + buffer < ready then stats.mode = "AP: cooldown"; return end
+  if t + buffer < ready then return end
   if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
   if t - lastPress < gap then return end
   if t >= pingAt then
@@ -314,18 +296,15 @@ local function tick()
   local speed = finite(s.s) and s.s or 0
   local dynamic = math.clamp(speed / 600, 0, 1) * 0.09
   local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
-  stats.leadMs = lead * 1000
   if predict(s, me, t, lead) and press(t, gap, "AP") then
-    attempted, lastAttemptAt, armUntil = key, t, math.max(t, ready) + T.DeflectDuration
-    stats.lastAttempt = {leg = key, speed = speed, at = t, leadMs = stats.leadMs, clash = clash, distance = (s.p - me.Position).Magnitude}
+    attempted, armUntil = key, math.max(t, ready) + T.DeflectDuration
   end
 end
 local function safeTick()
   if not running or stepBusy then return end
   stepBusy = true
-  local ok, err = pcall(tick)
+  pcall(tick)
   stepBusy = false
-  if not ok then stats.error = tostring(err) end
 end
 local function stop()
   if not running then return end
@@ -339,7 +318,7 @@ end
 -- Replace only the previous ALT runtime, not Phantom Ball.
 if type(env.BlitzAPLabStop) == "function" then pcall(env.BlitzAPLabStop) end
 env.BlitzAPLabStop = stop
-env.BlitzAPLabStats = function() return table.clone(stats) end
+env.BlitzAPLabStats = nil
 connect(Motion.OnClientEvent, function(s) if accept(s) then safeTick() end end)
 connect(Control.OnClientEvent, function(kind, a, b, c, d)
   if kind == "state" then
@@ -351,16 +330,11 @@ connect(Control.OnClientEvent, function(kind, a, b, c, d)
     if not snapshot or c.r ~= snapshot.r or c.l ~= snapshot.l then return end
     if finite(d) then nextReady = math.max(nextReady, d) end
     if b == "Too early" or b == "Window missed" or b == "Too late" or b == "Cooldown" then
-      if b ~= "Cooldown" then
-        stats.misses += 1
-        stats.lastMiss = {reason = b, mode = lastMode, attempt = stats.lastAttempt, leg = legKey(c), ready = nextReady}
-      end
       if not attempted or attempted == legKey(c) then attempted, armUntil = nil, 0 end
     elseif b == "Returned" then
       -- A response for an older press must not clear a newer AP reservation.
       if attempted and attempted ~= legKey(snapshot) then attempted, armUntil = nil, 0 end
     end
-    stats.lastResult = b
   end
   safeTick()
 end)
@@ -369,7 +343,6 @@ connect(Run.RenderStepped, safeTick)
 connect(player.CharacterAdded, function()
   snapshot = nil
   attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
-  lastMode, lastAttemptAt = nil, -math.huge
   settings.Spam = false
 end)
 -- Small mobile/desktop interface. Manual Spam overrides AP and Auto Spam.
@@ -392,13 +365,28 @@ if settings.UI then
   gui.Parent = player:WaitForChild("PlayerGui")
   local frame = Instance.new("Frame")
   frame.Name = "Controls"
-  frame.Size = UDim2.fromOffset(112, 116)
-  frame.Position = UDim2.new(0, 10, 0.5, -58)
+  frame.Size = UDim2.fromOffset(112, 138)
+  frame.Position = typeof(settings.UIPosition) == "UDim2" and settings.UIPosition or UDim2.new(0, 10, 0.5, -69)
   frame.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
   frame.Parent = gui
   local corner = Instance.new("UICorner", frame)
   corner.CornerRadius = UDim.new(0, 8)
-  local layout = Instance.new("UIListLayout", frame)
+  local handle = Instance.new("TextLabel")
+  handle.Name = "DragHandle"
+  handle.Size = UDim2.new(1, 0, 0, 22)
+  handle.BackgroundTransparency = 1
+  handle.Text = "AP Lab  :: "
+  handle.TextColor3 = Color3.fromRGB(180, 184, 195)
+  handle.Font = Enum.Font.GothamMedium
+  handle.TextSize = 11
+  handle.Active = true
+  handle.Parent = frame
+  local controls = Instance.new("Frame")
+  controls.BackgroundTransparency = 1
+  controls.Position = UDim2.fromOffset(0, 22)
+  controls.Size = UDim2.new(1, 0, 1, -22)
+  controls.Parent = frame
+  local layout = Instance.new("UIListLayout", controls)
   layout.Padding = UDim.new(0, 3)
   layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
   layout.VerticalAlignment = Enum.VerticalAlignment.Center
@@ -409,11 +397,37 @@ if settings.UI then
     b.Font = Enum.Font.GothamMedium
     b.TextSize = 12
     b.AutoButtonColor = true
-    b.Parent = frame
+    b.Parent = controls
     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
     buttons[key] = b
     connect(b.Activated, function() toggle(key) end)
   end
+  local dragInput, dragStart, startPosition
+  local function moveTo(x, y)
+    local bounds = gui.AbsoluteSize
+    local size = frame.AbsoluteSize
+    frame.Position = UDim2.fromOffset(math.clamp(x, 0, math.max(0, bounds.X - size.X)), math.clamp(y, 0, math.max(0, bounds.Y - size.Y)))
+    settings.UIPosition = frame.Position
+  end
+  connect(handle.InputBegan, function(input)
+    if dragInput then return end
+    local kind = input.UserInputType
+    if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1 then return end
+    dragInput, dragStart, startPosition = input, input.Position, frame.AbsolutePosition - gui.AbsolutePosition
+  end)
+  connect(UIS.InputChanged, function(input)
+    if not dragInput then return end
+    if input ~= dragInput and not (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then return end
+    local delta = input.Position - dragStart
+    moveTo(startPosition.X + delta.X, startPosition.Y + delta.Y)
+  end)
+  connect(UIS.InputEnded, function(input)
+    if input == dragInput then dragInput = nil end
+  end)
+  connect(gui:GetPropertyChangedSignal("AbsoluteSize"), function()
+    local p = frame.AbsolutePosition - gui.AbsolutePosition
+    moveTo(p.X, p.Y)
+  end)
   refresh()
 end
 connect(UIS.InputBegan, function(input, processed)
@@ -434,7 +448,7 @@ updateThread = task.spawn(function()
       if chunk then pendingUpdate = { chunk, revision, date, text }; known = revision
       elseif revision then known = revision end
     else
-      stats.updateError = tostring(chunk)
+      warn("[AP Lab ALT] Update unavailable: " .. tostring(chunk))
     end
     if pendingUpdate and (not snapshot or not snapshot.active) then
       local u = pendingUpdate
@@ -445,7 +459,7 @@ updateThread = task.spawn(function()
         break
       end
       env.AutoParryLabAltFailedUpdate = { revision = u[2], error = tostring(err) }
-      stats.updateError = tostring(err)
+      warn("[AP Lab ALT] Update failed: " .. tostring(err))
       if not running and type(loadedSource) == "string" then
         local rollback = loadstring(loadedSource)
         if rollback then pcall(rollback, LOADER_MARKER, loadedCommitDate, loadedRevision, loadedSource) end
