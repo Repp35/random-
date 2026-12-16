@@ -428,7 +428,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "10.0.3-MatchInput", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.4-InputFallbacks", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -1279,6 +1279,7 @@ function Game.rootVelocity()
 end
 
 Game.pressObservers = setmetatable({}, { __mode = "k" })
+Game.pressSerial = setmetatable({}, { __mode = "k" })
 
 function Game.bindPressObserver(a)
   if Game.pressObservers[a] or type(a.SendPress) ~= "function" then return end
@@ -1317,6 +1318,7 @@ function Game.bindPressObserver(a)
     return ...
   end
   local wrapper = function(self, value, ...)
+    Game.pressSerial[self] = (Game.pressSerial[self] or 0) + 1
     return finish(self, value, original(self, value, ...))
   end
   local ok, reason = pcall(function() a.SendPress = wrapper end)
@@ -1370,22 +1372,23 @@ local function virtualKey(key)
 end
 
 function Game.desktopKey(a)
-  local bind
-  if Game.keybinds then
-    local ok, value = pcall(Game.keybinds.Get, Game.keybinds, "Blocking")
-    if ok then bind = value end
-  end
-  if not bind and type(a.GetKeybindBySlotID) == "function" then
-    local ok, value = pcall(a.GetKeybindBySlotID, a)
-    if ok then bind = value end
-  end
-  if type(bind) ~= "table" then return nil end
   local function valid(key)
     return typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode
       and key ~= Enum.KeyCode.Unknown and not key.Name:match("^Button") and not key.Name:match("^DPad")
   end
-  if valid(bind.Key) then return bind.Key end
-  if valid(bind.AlternateKey) then return bind.AlternateKey end
+  local function choose(bind)
+    if type(bind) ~= "table" then return nil end
+    if valid(bind.Key) then return bind.Key end
+    if valid(bind.AlternateKey) then return bind.AlternateKey end
+  end
+  if type(a.GetKeybindBySlotID) == "function" then
+    local ok, value = pcall(a.GetKeybindBySlotID, a)
+    if ok and choose(value) then return choose(value) end
+  end
+  if Game.keybinds then
+    local ok, value = pcall(Game.keybinds.Get, Game.keybinds, "Blocking")
+    if ok then return choose(value) end
+  end
 end
 
 function Game.keyboardPress(a, previous)
@@ -1440,11 +1443,92 @@ function Game.matchTouchTap(a, previous)
   return false, "native-input-unobserved"
 end
 
+-- Each route must stop on observed native admission. A successfully dispatched
+-- asynchronous input without an observable result is ambiguous, not a license
+-- to send another request for the same flight.
+function Game.inputFallbacks(a, previous, origin)
+  local chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+  if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) then return false, "keyboard-text-focused" end
+  local flight = match.sample and match.sample.flightId
+  local before, serial = a.LastDeflectCallAt, Game.pressSerial[a] or 0
+  local ready = a:IsAvailable(true)
+  local function changed()
+    return (Game.pressSerial[a] or 0) ~= serial or a.LastDeflectCallAt ~= before or Game.lastClientClick(a) ~= previous
+  end
+  local function safe()
+    return running and mode == "match" and Game.blockAbility() == a and a:IsOwnerAlive()
+      and a:IsAvailable(true) and not Game.frozenUntil() and not AP:missed(a)
+      and not UIS:GetFocusedTextBox() and not (chat and chat.IsFocused)
+      and match.sample and match.sample.flightId == flight
+      and (origin == "illusion" or Game.targetConfirmed(match, uid))
+      and not Game.nativePressGate(a, clock())
+  end
+  local function attempt(name, callback)
+    D.inputRoute = name
+    local ok, result, reason = pcall(callback)
+    if not ok then
+      D.inputRouteError = name .. ": " .. tostring(result)
+    elseif result == false then
+      D.inputRouteError = name .. ": " .. tostring(reason)
+    else
+      D.inputRouteError = nil
+    end
+    return ok, result, reason
+  end
+  -- Prefer the actual live ability, regardless of platform.
+  if type(a.Deflect) == "function" then
+    local ok = attempt("Deflect", function() a:Deflect(); return true end)
+    if changed() then
+      -- Recover only a native call that admitted a click and raised before
+      -- invoking SendPress. A hooked send attempt is never retried.
+      if not ok and ready and Game.pressObservers[a] == "hooked"
+        and (Game.pressSerial[a] or 0) == serial
+        and Game.lastClientClick(a) ~= previous
+        and a.LastDeflectCallAt ~= before and type(a.SendPress) == "function"
+        and running and mode == "match" and not Game.frozenUntil()
+        and a:IsOwnerAlive() and match.sample and match.sample.flightId == flight
+        and (origin == "illusion" or Game.targetConfirmed(match, uid))
+        and not UIS:GetFocusedTextBox() and not (chat and chat.IsFocused) then
+        local recovered = attempt("SendPress (native admitted-click recovery)", function()
+          a:SendPress(1)
+          return true
+        end)
+        return recovered, recovered and nil or "native-send-error"
+      end
+      return ok, ok and nil or "native-call-error"
+    end
+    if not safe() then return false, "native-input-declined" end
+  end
+  -- OnKeyDown is the native configured keyboard handler, not a raw remote.
+  if Game.desktopInput() and type(a.OnKeyDown) == "function" and safe() then
+    local key = Game.desktopKey(a)
+    if key then
+      local ok = attempt("OnKeyDown", function()
+        a:OnKeyDown({ KeyCode = key, UserInputType = Enum.UserInputType.Keyboard }, false)
+        return true
+      end)
+      if changed() then return ok, ok and nil or "native-call-error" end
+    end
+  end
+  if safe() then
+    local ok, result, reason = attempt("TouchTap", function() return Game.matchTouchTap(a, previous) end)
+    if changed() then return ok and result == true, reason end
+    -- Fire may have reached a different VM; do not immediately double-send.
+    if ok and reason ~= "touch-tap-unavailable" then return false, reason or "native-input-unobserved" end
+    if not ok then return false, "native-input-uncertain" end
+  end
+  if Game.desktopInput() and safe() then
+    local ok, result, reason = attempt("configured keyboard", function() return Game.keyboardPress(a, previous) end)
+    return ok and result == true, reason or (not ok and "keyboard-api-error" or nil)
+  end
+  return false, "input-unavailable"
+end
+
 function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and type(a.ClickTimestamps) == "table"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = Game.desktopInput() and "native TouchTap / configured keyboard" or "native Deflect", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = "native input fallbacks", CONFIG.spamCps
   return D.transportReady
 end
 
@@ -1505,23 +1589,10 @@ function Game.deflect(a, origin, fierce)
   end
   local wasReady = a:IsAvailable(true)
   local beforeCalls = S.spamCalls
-  local desktop = Game.desktopInput()
   Game.inputBusy = true
-  local ok, result, failure
-  if desktop then
-    -- Both the training and match listeners use the game's native TouchTap.
-    -- Prefer it on desktop; do not send a second input after native admission.
-    local before = a.LastDeflectCallAt
-    ok, result, failure = pcall(Game.matchTouchTap, a, previous)
-    if ok and not result and failure == "touch-tap-unavailable"
-      and a.LastDeflectCallAt == before and Game.lastClientClick(a) == previous then
-      ok, result, failure = pcall(Game.keyboardPress, a, previous)
-    end
-  else
-    ok, result = pcall(a.Deflect, a)
-  end
+  local ok, result, failure = pcall(Game.inputFallbacks, a, previous, origin)
   Game.inputBusy = false
-  if not ok or (desktop and not result) then
+  if not ok or not result then
     AP.nativePress = nil
     local reason = ok and failure or "native-call-error"
     D.lastPressGateReason = reason
@@ -3181,6 +3252,7 @@ env.AutoParryLabDiagnostics = function()
     abilityStatus = D.abilityStatus, transportReady = D.transportReady, transport = D.matchTransport,
     pressObservation = D.pressObservation, hookError = D.hookError, lastError = D.lastError,
     desktopKey = D.desktopKey, keyboardBackend = D.keyboardBackend, keyboardError = D.keyboardError,
+    inputRoute = D.inputRoute, inputRouteError = D.inputRouteError,
     mode = D.mode, abilitySource = D.abilitySource, abilityQueryStatus = D.abilityQueryStatus, targetGate = D.targetGate,
     matchStatus = workspace:GetAttribute("MatchStatus"), lives = player:GetAttribute("Lives"), nativeRepState = Game.rep and Game.rep.hasState,
     status = D.status, lastPressGateReason = D.lastPressGateReason, packetRejection = D.lastPacketRejection,
