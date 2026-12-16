@@ -54,6 +54,8 @@ local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
 local ping, pingAt, jitter = 0, 0, 0
+local apVariationKey, apVariation = nil, 0
+local rng = Random.new()
 local clashTokens, tokenAt = 4, 0
 local fxScale, fxBase, fxTween, fxOwned, fxSound, fxButton
 local fxAt = -math.huge
@@ -332,7 +334,7 @@ local function tick()
   if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
   local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
-  local gap = clash and T.WireInputMinGap or T.InputMinGap
+  local gap = clash and math.max(T.WireInputMinGap, 1 / 40) or T.InputMinGap
   if s.clashTrailing == uid then return end
   if settings.Spam then
     press(t, gap, "Spam", clash)
@@ -362,8 +364,16 @@ local function tick()
     end
   end
   local speed = finite(s.s) and s.s or 0
-  local dynamic = math.clamp(speed / 600, 0, 1) * 0.09
+  local dynamic = math.clamp(speed / T.ClashMaxSpeed, 0, 1) * 0.09
   local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
+  -- A small, stable per-leg variation in normal play; never delays a defense.
+  -- Do not introduce timing variation into clash or late-contact recovery.
+  if not clash and not s.contact then
+    if apVariationKey ~= key then
+      apVariationKey, apVariation = key, rng:NextNumber(0, 0.008)
+    end
+    lead = math.min(0.28, lead + apVariation)
+  end
   if predict(s, me, t, lead) and press(t, gap, "AP", clash) then
     attempted, armUntil = key, math.max(t, ready) + T.DeflectDuration
   end
@@ -413,6 +423,8 @@ connect(player.CharacterAdded, function()
   snapshot = nil
   attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
   settings.Spam = false
+  apVariationKey, apVariation = nil, 0
+  clashTokens, tokenAt = 4, now()
 end)
 -- Small mobile/desktop interface. Manual Spam overrides AP and Auto Spam.
 local buttons = {}
