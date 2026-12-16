@@ -31,7 +31,7 @@ end
 local CONFIG = {
   autoSpamEnabled = true,
   nativeClashOnly = true, -- Temporary: use only native clash state for spam activation.
-  nativeClashCps = 10, -- Native ClashLab client default; bounded by server debounce.
+  nativeClashCps = 20, -- Requested cadence; bounded by server debounce.
   autoUpdateInterval = 10,
   defaultCps = 50,
   spamCps = 50,
