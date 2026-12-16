@@ -33,7 +33,8 @@ local RS = game:GetService("ReplicatedStorage")
 local Run = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
 local Collection = game:GetService("CollectionService")
-local Http = game:GetService("HttpService")
+local Tween = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
 local player = Players.LocalPlayer
 local lab = RS:WaitForChild("RallyLab", 12)
 assert(lab and lab:FindFirstChild("Tuning") and lab:FindFirstChild("Flight") and lab:FindFirstChild("RallyRules"), "Blitz Ball RallyLab unavailable")
@@ -47,11 +48,15 @@ local Control = lab:WaitForChild("Control")
 local env = getgenv and getgenv() or _G
 local uid = player.UserId
 local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
+if settings.ClickFX == nil then settings.ClickFX = false end
 env.BlitzAPLabSettings = settings
 local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
 local ping, pingAt, jitter = 0, 0, 0
+local clashTokens, tokenAt = 4, 0
+local fxScale, fxBase, fxTween, fxOwned, fxSound, fxButton
+local fxAt = -math.huge
 local updateThread, pendingUpdate, stepBusy
 local now = function() return workspace:GetServerTimeNow() end
 local function connect(signal, fn)
@@ -142,9 +147,70 @@ local function resolveBackend(t)
     return backend
   end
 end
-local function press(t, gap, mode)
+-- Cosmetic feedback only; never fires an input signal or changes the parry decision.
+local function clearFX()
+  if fxTween then fxTween:Cancel(); fxTween = nil end
+  if fxScale and fxScale.Parent then
+    if fxOwned then fxScale:Destroy() else fxScale.Scale = fxBase end
+  end
+  fxScale, fxBase, fxOwned, fxButton = nil, nil, nil, nil
+end
+local function findPath(node, ...)
+  for _, name in ipairs({...}) do
+    node = node and node:FindFirstChild(name)
+    if not node then return nil end
+  end
+  return node
+end
+local function visibleButton(button)
+  if not button or not button:IsA("GuiButton") then return false end
+  local node = button
+  while node do
+    if node:IsA("GuiObject") and not node.Visible then return false end
+    if node:IsA("LayerCollector") and not node.Enabled then return false end
+    node = node.Parent
+  end
+  return true
+end
+local function feedback(t, mode)
+  if not settings.ClickFX or not running then return end
+  -- Coalesce high-frequency spam effects to keep audio and rendering lightweight.
+  if t - fxAt < (mode == "AP" and 0.045 or 0.075) then return end
+  fxAt = t
+  local ui = findPath(player, "PlayerGui", "Interface")
+  local mobile = findPath(ui, "MobileUI", "Buttons", "Jump", "BLOCK", "Button")
+  local hud = findPath(ui, "HUD", "Bottom", "Abilities", "Block", "Button")
+  local button = visibleButton(mobile) and mobile or (visibleButton(hud) and hud or nil)
+  if button ~= fxButton or not fxScale or not fxScale.Parent then
+    clearFX()
+    if button then
+      fxButton = button
+      fxScale = button:FindFirstChildOfClass("UIScale")
+      fxOwned = not fxScale
+      if fxOwned then fxScale = Instance.new("UIScale"); fxScale.Parent = button end
+      fxBase = fxScale.Scale
+    end
+  end
+  if fxScale then
+    if fxTween then fxTween:Cancel() end
+    fxScale.Scale = fxBase * 1.035
+    fxTween = Tween:Create(fxScale, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = fxBase})
+    fxTween:Play()
+  end
+  if not fxSound or not fxSound.Parent then
+    fxSound = findPath(SoundService, "Master", "SFX", "UI", "Click")
+  end
+  if fxSound and fxSound:IsA("Sound") then SoundService:PlayLocalSound(fxSound) end
+end
+local function press(t, gap, mode, clash)
   local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
   if t - lastPress + 1e-5 < gap or t + T.DeflectInputBuffer < missReady or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") == true then return false end
+  if clash then
+    -- Mirror the native client token budget: capacity 4, replenishment 40/s.
+    clashTokens = math.min(4, clashTokens + math.max(0, t - tokenAt) * 40)
+    tokenAt = t
+    if clashTokens < 1 then return false end
+  end
   local fn = resolveBackend(t)
   if not fn then return false end
   local ok, sent = pcall(fn)
@@ -156,6 +222,8 @@ local function press(t, gap, mode)
     return false
   end
   lastPress = t
+  if clash then clashTokens -= 1 end
+  if settings.ClickFX then task.defer(function() pcall(feedback, t, mode) end) end
   return true
 end
 local function readAim(s, me, other)
@@ -215,11 +283,11 @@ local function predict(s, me, t, horizon)
   local finish = math.min(t + horizon, s.t + 0.5)
   if finish <= s.t then return false end
   local duration = math.max(0, finish - s.t)
-  local maxTravel = (math.max(speed, 0) + math.abs(s.backBoost or 0) + T.Acceleration * duration) * duration
+  local maxTravel = (math.max(speed, 0) + (finite(s.backBoost) and math.abs(s.backBoost) or T.CurveBackBoost) + T.Acceleration * duration) * duration
   local maxReach = math.max(T.BodyRadius + T.BallRadius + (reach or T.DeflectReach), contactRadius or 0)
   if (pos - center).Magnitude > maxReach + maxTravel + velocity.Magnitude * (duration + 0.1) then return false end
   local previousAim = s.aim
-  if Flight.canDeflect(pos, direction, speed, center, t, nil, reach) and (pos - center).Magnitude <= maxReach then return true end
+  -- Do not treat an old snapshot as a current contact before simulating its age.
   local bend = vec(s.bend) and s.bend or Vector3.zero
   local release = s.abilityRelease or 0
   local fastCatchUsed, tornadoApproach = s.fastCatchUsed, s.tornadoApproach
@@ -264,14 +332,14 @@ local function tick()
   if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
   local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
-  local gap = clash and math.max(T.WireInputMinGap, 1 / 40) or T.InputMinGap
+  local gap = clash and T.WireInputMinGap or T.InputMinGap
   if s.clashTrailing == uid then return end
   if settings.Spam then
-    press(t, gap, "Spam")
+    press(t, gap, "Spam", clash)
     return
   end
   if settings.AutoSpam and inClash(s, me) and not s.ability then
-    press(t, gap, "Auto Spam")
+    press(t, gap, "Auto Spam", true)
     return
   end
   if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
@@ -296,7 +364,7 @@ local function tick()
   local speed = finite(s.s) and s.s or 0
   local dynamic = math.clamp(speed / 600, 0, 1) * 0.09
   local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
-  if predict(s, me, t, lead) and press(t, gap, "AP") then
+  if predict(s, me, t, lead) and press(t, gap, "AP", clash) then
     attempted, armUntil = key, math.max(t, ready) + T.DeflectDuration
   end
 end
@@ -309,6 +377,7 @@ end
 local function stop()
   if not running then return end
   running = false
+  clearFX()
   for _, c in ipairs(connections) do c:Disconnect() end
   if gui then gui:Destroy() end
   if env.BlitzAPLabStop == stop then
@@ -349,12 +418,13 @@ end)
 local buttons = {}
 local function refresh()
   for key, b in pairs(buttons) do
-    b.Text = (key == "AutoSpam" and "Auto Spam" or key) .. (settings[key] and " ON" or " OFF")
+    b.Text = (key == "AutoSpam" and "Auto Spam" or key == "ClickFX" and "Click FX" or key) .. (settings[key] and " ON" or " OFF")
     b.BackgroundColor3 = settings[key] and Color3.fromRGB(35, 103, 79) or Color3.fromRGB(44, 46, 55)
   end
 end
 local function toggle(key)
   settings[key] = not settings[key]
+  if key == "ClickFX" and not settings.ClickFX then clearFX() end
   refresh()
 end
 if settings.UI then
@@ -365,8 +435,8 @@ if settings.UI then
   gui.Parent = player:WaitForChild("PlayerGui")
   local frame = Instance.new("Frame")
   frame.Name = "Controls"
-  frame.Size = UDim2.fromOffset(112, 138)
-  frame.Position = typeof(settings.UIPosition) == "UDim2" and settings.UIPosition or UDim2.new(0, 10, 0.5, -69)
+  frame.Size = UDim2.fromOffset(112, 173)
+  frame.Position = typeof(settings.UIPosition) == "UDim2" and settings.UIPosition or UDim2.new(0, 10, 0.5, -86)
   frame.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
   frame.Parent = gui
   local corner = Instance.new("UICorner", frame)
@@ -390,7 +460,7 @@ if settings.UI then
   layout.Padding = UDim.new(0, 3)
   layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
   layout.VerticalAlignment = Enum.VerticalAlignment.Center
-  for _, key in ipairs({"AP", "AutoSpam", "Spam"}) do
+  for _, key in ipairs({"AP", "AutoSpam", "Spam", "ClickFX"}) do
     local b = Instance.new("TextButton")
     b.Size = UDim2.fromOffset(102, 32)
     b.TextColor3 = Color3.new(1, 1, 1)
@@ -434,7 +504,8 @@ connect(UIS.InputBegan, function(input, processed)
   if processed or UIS:GetFocusedTextBox() then return end
   if input.KeyCode == Enum.KeyCode.F6 then toggle("AP")
   elseif input.KeyCode == Enum.KeyCode.F7 then toggle("AutoSpam")
-  elseif input.KeyCode == Enum.KeyCode.F8 then toggle("Spam") end
+  elseif input.KeyCode == Enum.KeyCode.F8 then toggle("Spam")
+  elseif input.KeyCode == Enum.KeyCode.F9 then toggle("ClickFX") end
 end)
 Control:FireServer("sync")
 -- Stage updates while a rally is active; activate only outside play.
