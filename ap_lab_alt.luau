@@ -48,10 +48,11 @@ local env = getgenv and getgenv() or _G
 local uid = player.UserId
 local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
 env.BlitzAPLabSettings = settings
-local stats = { version = "Blitz-1.0.0", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
+local stats = { version = "Blitz-1.0.1", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
 local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
-local lastResult, backendAt, backend, backendAction = 0, 0, nil, nil
+local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
+local ping, pingAt = 0, 0
 local updateThread, pendingUpdate, stepBusy
 local lastSerial = nil
 local now = function() return workspace:GetServerTimeNow() end
@@ -118,7 +119,7 @@ local function resolveBackend(t)
   backend, backendAction = nil, nil
   local ctx = player:FindFirstChild("BlitzBlock")
   local action = ctx and ctx:FindFirstChild("Block")
-  if action and type(getconnections) == "function" then
+  if t >= callbackRetry and action and type(getconnections) == "function" then
     local ok, list = pcall(getconnections, action.Pressed)
     if ok and type(list) == "table" then
       for _, c in ipairs(list) do
@@ -155,7 +156,11 @@ local function press(t, gap, mode)
   if not fn then return false end
   local ok, sent = pcall(fn)
   if not ok or not sent then
-    if not ok then backend, backendAt = nil, t + 0.3; stats.error = tostring(sent) end
+    if not ok then
+      if backendAction then callbackRetry = t + 5 end
+      backend, backendAt = nil, t
+      stats.error = tostring(sent)
+    end
     return false
   end
   lastPress = t
@@ -224,6 +229,10 @@ local function predict(s, me, t, horizon)
   if finite(contact) then return t >= contact and t - contact <= T.LateWindow end
   if isClash and s.clashTrailing == uid then return false end
   local finish = math.min(t + horizon, s.t + 0.3)
+  local duration = math.max(0, finish - s.t)
+  local maxTravel = (math.max(speed, 0) + math.abs(s.backBoost or 0) + T.Acceleration * duration) * duration
+  local maxReach = math.max(T.BodyRadius + T.BallRadius + T.DeflectReach, contactRadius or 0)
+  if (pos - center).Magnitude > maxReach + maxTravel + velocity.Magnitude * (duration + 0.1) then return false end
   local previousAim = s.aim
   local bend = vec(s.bend) and s.bend or Vector3.zero
   local release = s.abilityRelease or 0
@@ -285,11 +294,14 @@ local function tick()
   stats.mode = "AP"
   local key = legKey(s)
   if attempted == key and t < armUntil then return end
-  if t + T.DeflectInputBuffer < math.max(nextReady, s.targetReady or 0, player:GetAttribute("BlockMissCooldownEndsAt") or 0) then return end
+  local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
+  if t + T.DeflectInputBuffer < math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0) then return end
   if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
   if t - lastPress < gap then return end
-  local ping = 0
-  pcall(function() ping = player:GetNetworkPing() end)
+  if t >= pingAt then
+    pingAt = t + 0.5
+    pcall(function() ping = player:GetNetworkPing() end)
+  end
   local lead = math.clamp(ping + 2 * T.Step, 0.045, 0.17)
   if predict(s, me, t, lead) and press(t, gap, "AP") then
     attempted, armUntil = key, t + T.DeflectDuration
@@ -321,7 +333,6 @@ connect(Control.OnClientEvent, function(kind, a, b, c, d)
     accept(a)
   elseif kind == "result" and valid(c) then
     if not accept(c) then return end
-    local t = now()
     if finite(d) then nextReady = d end
     if b == "Too early" or b == "Window missed" or b == "Too late" or b == "Cooldown" then
       if b ~= "Cooldown" then stats.misses += 1 end
@@ -330,7 +341,6 @@ connect(Control.OnClientEvent, function(kind, a, b, c, d)
       attempted, armUntil = nil, 0
     end
     stats.lastResult = b
-    lastResult = t
   end
   safeTick()
 end)
