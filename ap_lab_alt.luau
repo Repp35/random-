@@ -402,7 +402,7 @@ if settings.UI then
   handle.Name = "DragHandle"
   handle.Size = UDim2.new(1, 0, 0, 22)
   handle.BackgroundTransparency = 1
-  handle.Text = "AP Lab  :: "
+  handle.Text = "AP Lab"
   handle.TextColor3 = Color3.fromRGB(180, 184, 195)
   handle.Font = Enum.Font.GothamMedium
   handle.TextSize = 11
@@ -431,9 +431,7 @@ if settings.UI then
   end
   local dragInput, dragStart, startPosition
   local function moveTo(x, y)
-    local bounds = gui.AbsoluteSize
-    local size = frame.AbsoluteSize
-    frame.Position = UDim2.fromOffset(math.clamp(x, 0, math.max(0, bounds.X - size.X)), math.clamp(y, 0, math.max(0, bounds.Y - size.Y)))
+    frame.Position = UDim2.fromOffset(x, y)
     settings.UIPosition = frame.Position
   end
   connect(handle.InputBegan, function(input)
@@ -450,10 +448,6 @@ if settings.UI then
   end)
   connect(UIS.InputEnded, function(input)
     if input == dragInput then dragInput = nil end
-  end)
-  connect(gui:GetPropertyChangedSignal("AbsoluteSize"), function()
-    local p = frame.AbsolutePosition - gui.AbsolutePosition
-    moveTo(p.X, p.Y)
   end)
   refresh()
 end
