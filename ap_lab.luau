@@ -428,7 +428,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "10.0.1-NativeInput", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.2-DesktopKeybind", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -482,6 +482,8 @@ local specs = {
   { "physics", "BallReplicator/ParryPhysics", false, "step", "launch", "speedAt" },
   { "parryConfig", "BallReplicator/ParryConfig" },
   { "client", "ClientAbilities" },
+  { "keybinds", "KeybindObject", "KeybindObject", "Get" },
+  { "input", "Input", "Input" },
   { "clientFeel", "BallReplicator/BallFeel", false, "IsInBlockRange" },
   { "illusions", "Gameplay/IllusionBalls", false, "Step" },
   { "practice", "Gameplay/PracticeBot", false, "Find" },
@@ -856,7 +858,7 @@ function Game.blockAbility()
   local client = Game.client
   local a = client and client.Abilities and client.Abilities[1]
   if client and type(client.Get) == "function" then
-    local ok, value = pcall(client.Get, client, 1)
+    local ok, value = pcall(client.Get, 1)
     if ok and value then a = value end
   end
   if type(a) == "table" and type(a.Deflect) == "function" and a.Owner == player then
@@ -1300,11 +1302,103 @@ function Game.clickLimit()
   return finite(limit) and max(0, floor(limit)) or CONFIG.defaultCps
 end
 
+local UIS = game:GetService("UserInputService")
+local virtualInput
+do
+  local ok, service = pcall(game.GetService, game, "VirtualInputManager")
+  if ok then virtualInput = service end
+end
+
+function Game.desktopInput()
+  if Game.input and Game.input.InputMethod == 1 then return true end
+  if Game.input and (Game.input.InputMethod == 2 or Game.input.InputMethod == 3) then return false end
+  return UIS.KeyboardEnabled and (not UIS.TouchEnabled or UIS:GetLastInputType() == Enum.UserInputType.Keyboard)
+end
+
+local virtualKeys = {
+  Zero = 0x30, One = 0x31, Two = 0x32, Three = 0x33, Four = 0x34,
+  Five = 0x35, Six = 0x36, Seven = 0x37, Eight = 0x38, Nine = 0x39,
+  Space = 0x20, Tab = 0x09, Return = 0x0D, Backspace = 0x08,
+  LeftShift = 0xA0, RightShift = 0xA1, LeftControl = 0xA2, RightControl = 0xA3,
+  LeftAlt = 0xA4, RightAlt = 0xA5, Insert = 0x2D, Delete = 0x2E,
+  Home = 0x24, End = 0x23, PageUp = 0x21, PageDown = 0x22,
+  Left = 0x25, Up = 0x26, Right = 0x27, Down = 0x28,
+  Semicolon = 0xBA, Equals = 0xBB, Comma = 0xBC, Minus = 0xBD,
+  Period = 0xBE, Slash = 0xBF, Backquote = 0xC0,
+  LeftBracket = 0xDB, BackSlash = 0xDC, RightBracket = 0xDD, Quote = 0xDE,
+}
+local function virtualKey(key)
+  local name = key.Name
+  if name:match("^[A-Z]$") then return string.byte(name) end
+  local f = tonumber(name:match("^F(%d+)$"))
+  if f and f >= 1 and f <= 24 then return 0x6F + f end
+  local n = tonumber(name:match("^Keypad(%d)$"))
+  if n then return 0x60 + n end
+  return virtualKeys[name]
+end
+
+function Game.desktopKey(a)
+  local bind
+  if Game.keybinds then
+    local ok, value = pcall(Game.keybinds.Get, Game.keybinds, "Blocking")
+    if ok then bind = value end
+  end
+  if not bind and type(a.GetKeybindBySlotID) == "function" then
+    local ok, value = pcall(a.GetKeybindBySlotID, a)
+    if ok then bind = value end
+  end
+  if type(bind) ~= "table" then return nil end
+  local function valid(key)
+    return typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode
+      and key ~= Enum.KeyCode.Unknown and not key.Name:match("^Button") and not key.Name:match("^DPad")
+  end
+  if valid(bind.Key) then return bind.Key end
+  if valid(bind.AlternateKey) then return bind.AlternateKey end
+end
+
+function Game.keyboardPress(a, previous)
+  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
+  local key = Game.desktopKey(a)
+  D.desktopKey = key and key.Name or nil
+  if not key then return false, "keyboard-unbound" end
+  if UIS:IsKeyDown(key) then return false, "keyboard-already-held" end
+  local sent, failure
+  if virtualInput then
+    sent, failure = pcall(function() virtualInput:SendKeyEvent(true, key, false, game) end)
+    if sent then
+      D.keyboardBackend = "VirtualInputManager"
+      task.wait()
+      pcall(function() virtualInput:SendKeyEvent(false, key, false, game) end)
+    end
+  end
+  if not sent then
+    local press, release = env.keypress or keypress, env.keyrelease or keyrelease
+    local vk = virtualKey(key)
+    if type(press) == "function" and type(release) == "function" and vk then
+      sent, failure = pcall(press, vk)
+      if sent then
+        D.keyboardBackend = "keypress/keyrelease"
+        task.wait()
+        pcall(release, vk)
+      end
+    end
+  end
+  if not sent then
+    D.keyboardError = tostring(failure or "keyboard API unavailable")
+    return false, "keyboard-api-unavailable"
+  end
+  -- Native keyboard listeners may run on the following scheduler phase.
+  local deadline = clock() + 0.07
+  while running and Game.lastClientClick(a) == previous and clock() < deadline do task.wait() end
+  D.keyboardError = nil
+  return true
+end
+
 function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and type(a.ClickTimestamps) == "table"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect (all devices)", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = Game.desktopInput() and "configured keyboard" or "native Deflect", CONFIG.spamCps
   return D.transportReady
 end
 
@@ -1347,6 +1441,7 @@ function Game.deflect(a, origin, fierce)
   if origin == "illusion" then
     if not a:IsOwnerAlive() or not a:IsAvailable(true) then return false end
   elseif origin ~= "spam" and not AP:pressReady(a) then return false end
+  if Game.inputBusy then return false, "input-busy" end
   local gate = Game.nativePressGate(a, clock())
   if gate then
     D.lastPressGateReason = gate
@@ -1364,13 +1459,21 @@ function Game.deflect(a, origin, fierce)
   end
   local wasReady = a:IsAvailable(true)
   local beforeCalls = S.spamCalls
-  local native = a.Deflect
-  local ok, failure = pcall(native, a)
-  if not ok then
+  local desktop = Game.desktopInput()
+  Game.inputBusy = true
+  local ok, result, failure
+  if desktop then
+    ok, result, failure = pcall(Game.keyboardPress, a, previous)
+  else
+    ok, result = pcall(a.Deflect, a)
+  end
+  Game.inputBusy = false
+  if not ok or (desktop and not result) then
     AP.nativePress = nil
-    D.lastPressGateReason = "native-call-error"
-    Runtime.report(failure)
-    return false, "native-call-error"
+    local reason = ok and failure or "native-call-error"
+    D.lastPressGateReason = reason
+    if not ok then Runtime.report(result) end
+    return false, reason
   end
   if origin ~= "spam" and D.decisionReadyAt then D.inputDelayMs = (clock() - D.decisionReadyAt) * 1000 end
   local current = Game.lastClientClick(a)
@@ -3006,6 +3109,7 @@ env.AutoParryLabDiagnostics = function()
     modules = table.clone(D.modules), missing = D.missing and table.clone(D.missing) or {},
     abilityStatus = D.abilityStatus, transportReady = D.transportReady, transport = D.matchTransport,
     pressObservation = D.pressObservation, hookError = D.hookError, lastError = D.lastError,
+    desktopKey = D.desktopKey, keyboardBackend = D.keyboardBackend, keyboardError = D.keyboardError,
     status = D.status, lastPressGateReason = D.lastPressGateReason, packetRejection = D.lastPacketRejection,
     packets = S.packets, calls = S.calls, updateStatus = D.updateStatus }
 end
