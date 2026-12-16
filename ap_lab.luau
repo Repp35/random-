@@ -25,6 +25,7 @@ end
 -- configuration
 local CONFIG = {
   autoSpamEnabled = true,
+  nativeClashOnly = true, -- Temporary: use only native clash state for spam activation.
   autoUpdateInterval = 10,
   defaultCps = 50,
   spamCps = 50,
@@ -1520,6 +1521,9 @@ function AS.route(who, other, now, admitting)
 end
 
 function AS.checkRoute()
+  if CONFIG.nativeClashOnly then
+    return AS.state.ability ~= nil and not AS.checkStop(clock())
+  end
   local state = AS.state
   if not state.ability or not state.targetPlayer or not state.targetRoot or not root then return false end
   local reason, action = AS.route(state.targetPlayer, state.targetRoot, clock())
@@ -2526,6 +2530,13 @@ function AS.checkStop(now)
 end
 
 function AS.preflight(a, now)
+  if CONFIG.nativeClashOnly then
+    local inClash = mode == "match" and Game.game ~= nil and Game.game:IsInClash(player) == true
+    local action, reason = inClash and "run" or "stop", inClash and "native-clash-on" or "native-clash-off"
+    D.spamGate, D.spamGateReason, D.inClash = action, reason, inClash
+    D.spamExitEvidence = "native-clash"
+    return action, reason
+  end
   local reason, disposition = AS.exitReason(a, now)
   -- No timeout converts absent evidence into a terminal exit.
   local action = disposition == "stop" and "stop" or (disposition == "wait" and "wait" or "run")
@@ -2697,7 +2708,23 @@ function AS.update(a, now)
     if AS.state.ability then AS.stop("disabled") end
     return false
   end
-  if AS.state.ability and a and AS.state.ability ~= a then AS.stop("transport-replaced") end
+  if AS.state.ability and AS.state.ability ~= a then AS.stop("transport-replaced") end
+  if CONFIG.nativeClashOnly then
+    local action, reason = AS.preflight(a, now)
+    if action == "stop" or not a then
+      if AS.state.ability then AS.stop(action == "stop" and reason or "transport-unavailable") end
+      return false
+    end
+    if not AS.state.ability then
+      AS.reset()
+      AS.state.ability, AS.state.clickAt = a, now
+      D.clashDetector, D.spamAdmissionReason = "native-clash-only", "admitted"
+    end
+    D.inClash, D.spamming = true, true
+    D.status = "spam de clash nativo"
+    AS.pump(true)
+    return D.spamming == true
+  end
   local action, reason, entry = AS:decide(a, now)
   if action == "idle" then return false end
   if action == "stop" then
