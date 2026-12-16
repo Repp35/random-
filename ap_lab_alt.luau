@@ -1,4 +1,4 @@
--- Auto Parry Lab ALT | Blitz Ball | readable, centralized runtime; native game behavior preserved.
+-- AP Lab ALT | Blitz Ball | Native input and RallyLab prediction.
 
 local loadedMarker, loadedCommitDate, loadedRevision, loadedSource = ...
 local LOADER_MARKER = "AutoParryLabAltLoader:v2"
@@ -27,288 +27,43 @@ if loadedMarker ~= LOADER_MARKER then
   warn("[Auto Parry] Loader indisponivel; usando copia local: " .. tostring(chunk))
 end
 
-
--- configuration
-local CONFIG = {
-  autoSpamEnabled = true,
-  autoUpdateInterval = 10,
-  matchAge = 0.5,
-  rallyAge = 2,
-  naturalLead = 0.035,
-  speedLead = 0.1,
-  apWindowFactorMax = 0.8,
-  nativeClickGap = 0.008,
-}
-local abs, min, max, clamp, floor, sqrt = math.abs, math.min, math.max, math.clamp, math.floor, math.sqrt
-local clock, INF, ZERO, FORWARD = os.clock, math.huge, Vector3.zero, Vector3.new(0, 0, 1)
-local function finite(n) return type(n) == "number" and n == n and abs(n) < INF end
-local function vector(v) return typeof(v) == "Vector3" and finite(v.X) and finite(v.Y) and finite(v.Z) end
-local function child(p, name) return p and p:FindFirstChild(name) end
-local pathSegments = {}
-local function path(p, names)
-  local segments = pathSegments[names]
-  if not segments then
-    segments = {}
-    for name in names:gmatch("[^/]+") do segments[#segments + 1] = name end
-    pathSegments[names] = segments
-  end
-  for i = 1, #segments do
-    p = child(p, segments[i])
-    if not p then
-      return
-    end
-  end
-  return p
-end
-local function remote(r) return r and r.Parent and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) end
-
--- flights
-local function feed() return { epoch = 0, floor = -INF, spent = false, shots = {} } end
-local function reset(f, reason)
-  if f.sample then
-    f.floor = max(f.floor, f.sample.serverTime)
-  end
-  f.sample, f.seq, f.red, f.shot, f.spent, f.departureFloor, f.cache, f.forecast = nil, nil, nil, nil, false, nil, nil, nil
-  table.clear(f.shots)
-  f.incomingAt, f.blockedFlight, f.redirectFlight = nil, nil, nil
-  f.epoch, f.rally, f.rallyAt, f.departed, f.reason = f.epoch + 1, nil, nil, nil, reason
-end
-local function color(f, red, now)
-  if type(red) ~= "boolean" or f.red == red then
-    return false
-  end
-  local old = f.red
-  f.red = red
-  if not red then
-    if old and f.shot then
-      f.departed = now
-    end
-    return false
-  end
-  local elapsed = f.departed and f.shot and now - f.shot.at
-  f.rally = elapsed and elapsed > 0 and elapsed <= CONFIG.rallyAge and elapsed or nil
-  f.rallyAt = f.rally and now or nil
-  f.epoch, f.spent, f.shot, f.departed = f.epoch + 1, false, nil, nil
-  f.incomingAt = now
-  return true
-end
-local function accept(f, s, now, serverTime, maxAge)
-  if
-    type(s) ~= "table"
-    or not finite(s.serverTime)
-    or not vector(s.position)
-    or not vector(s.direction)
-    or not finite(s.speed)
-    or s.speed < 0
-    or not finite(s.targetId)
-    or s.targetId % 1 ~= 0
-  then
-    return false, "invalid"
-  end
-  if s.training and not vector(s.velocity) then
-    return false, "velocity"
-  end
-  local age, old = serverTime - s.serverTime, f.sample
-  if age < -0.02 or age > maxAge or s.serverTime <= f.floor then
-    return false, "age"
-  end
-  if old and s.serverTime < old.serverTime then
-    return false, "order"
-  end
-  if s.seq ~= nil then
-    if not finite(s.seq) or s.seq % 1 ~= 0 or s.seq < 0 or s.seq > 65535 then
-      return false, "seq"
-    end
-    if f.seq ~= nil then
-      local delta = (s.seq - f.seq) % 65536
-      if delta == 0 or delta > 32768 then
-        return false, "order"
-      end
-    end
-  elseif old and s.serverTime == old.serverTime then
-    return false, "order"
-  end
-  s = table.clone(s)
-  if not s.training then
-    s.predictDirection = s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD
-  end
-  s.receivedAt, f.seq, f.sample = now, s.seq or f.seq, s
-  -- O cache e reutilizado; a identidade da amostra invalida seu conteudo.
-  return true
-end
-local function reserve(f, now, stamp)
-  local shot, q = { at = now, stamp = stamp, epoch = f.epoch }, f.shots
-  local expired = 0
-  while q[expired + 1] and now - q[expired + 1].at > 2 do expired = expired + 1 end
-  if expired > 0 then
-    local count = #q
-    if expired == count then
-      table.clear(q)
-    else
-      table.move(q, expired + 1, count, 1, q)
-      for i = count - expired + 1, count do q[i] = nil end
-    end
-  end
-  q[#q + 1], f.shot, f.spent = shot, shot, true
-  return shot
-end
-local function release(f, shot)
-  if f.shot == shot then
-    f.shot, f.spent = nil, false
-  end
-  for i = #f.shots, 1, -1 do
-    if f.shots[i] == shot then
-      table.remove(f.shots, i)
-      break
-    end
-  end
-end
-local function confirm(f, now, stamp)
-  local selected
-  for i = #f.shots, 1, -1 do
-    local shot = f.shots[i]
-    if not shot.confirmed and now - shot.at <= 2 and (stamp and shot.stamp <= stamp + 0.02 or not stamp) then
-      selected = shot
-      if stamp then
-        break
-      end
-    end
-  end
-  if not selected or selected.confirmed then
-    return false
-  end
-  selected.confirmed = true
-  return true
-end
-return (function()
-
--- services
-local Players, RS, Run, Tags =
-  game:GetService("Players"),
-  game:GetService("ReplicatedStorage"),
-  game:GetService("RunService"),
-  game:GetService("CollectionService")
-local player = Players.LocalPlayer
-while not player do
-  Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-  player = Players.LocalPlayer
-end
-local uid, env = player.UserId, _G
-if type(getgenv) == "function" then
-  local ok, value = pcall(getgenv)
-  if ok and type(value) == "table" then
-    env = value
-  end
-end
-
-
+-- Blitz Ball adapter. No Phantom Ball modules or admin AutoParry remote.
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Run = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
+local Collection = game:GetService("CollectionService")
+local Http = game:GetService("HttpService")
+local player = Players.LocalPlayer
 local lab = RS:WaitForChild("RallyLab", 12)
-assert(lab, "RallyLab unavailable")
-local T = require(lab:WaitForChild("Tuning"))
-local Flight = require(lab:WaitForChild("Flight"))
-local Rules = require(lab:WaitForChild("RallyRules"))
+assert(lab and lab:FindFirstChild("Tuning") and lab:FindFirstChild("Flight") and lab:FindFirstChild("RallyRules"), "Blitz Ball RallyLab unavailable")
+local T = require(lab.Tuning)
+local Flight = require(lab.Flight)
+local Rules = require(lab.RallyRules)
 local AbilityFlight = require(lab:WaitForChild("AbilityFlight"))
 local Preferences = require(RS:WaitForChild("BlitzPreferences"))
-local Motion, Control = lab:WaitForChild("Motion"), lab:WaitForChild("Control")
-local running, busy, pending, queued = true, false, false, false
-local connections, bindings = {}, {}
-local Runtime, Game, AP, AS, Spam = {}, {}, {}, {state = {}}, {}
-local match = feed()
-local D = {version = "10.0.6-Blitz-ALT", phase = "loading", modules = {flight=true, rules=true}, matchReady=false}
-local S = {packets=0, rejectedPackets=0, calls=0, spamCalls=0, spamStops=0, confirmations=0, misses=0, errors=0, evaluations=0, transportErrors=0}
-local timer, timerAt, spamEpoch, lastEval = nil, INF, 0, -INF
-local lastPress, nextReady, backendAt, backend, backendAction, callbackRetry = -INF, 0, 0, nil, nil, 0
-local ping, jitter, pingAt = 0, 0, 0
-local humanoid
-local settings = env.AutoParryLabAltSettings or {AP = true, AutoSpam = true, Spam = false}
-env.AutoParryLabAltSettings = settings
-local function now() return workspace:GetServerTimeNow() end
-function Game.server() return now() end
-function Game.frameBudget() return 1 / 60 end
-function Runtime.report(e)
-  S.errors = S.errors + 1
-  local detail = tostring(e)
-  if D.lastError ~= detail then warn("[Auto Parry] " .. detail) end
-  D.lastError = detail
-end
-
-function Runtime.track(c)
-  connections[c] = true
+local Motion = lab:WaitForChild("Motion")
+local Control = lab:WaitForChild("Control")
+local env = getgenv and getgenv() or _G
+local uid = player.UserId
+local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
+env.BlitzAPLabSettings = settings
+local stats = { version = "Blitz-1.0.1", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
+local connections, running, gui = {}, true, nil
+local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
+local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
+local ping, pingAt = 0, 0
+local updateThread, pendingUpdate, stepBusy
+local lastSerial = nil
+local now = function() return workspace:GetServerTimeNow() end
+local function connect(signal, fn)
+  local c = signal:Connect(fn)
+  connections[#connections + 1] = c
   return c
-end
-
-function Runtime.bind(key, object, signal, callback)
-  local old = bindings[key]
-  if old and old.object == object then
-    return
-  end
-  if old then
-    connections[old.connection] = nil
-    old.connection:Disconnect()
-    bindings[key] = nil
-  end
-  if object and signal then
-    bindings[key] = { object = object, connection = Runtime.track(signal:Connect(callback)) }
-  end
-end
-
-function Runtime.flushWake()
-  if queued and running then
-    queued = false
-    Runtime.wake()
-  end
-end
-
-function Runtime.queue()
-  if not running or queued then return end
-  queued = true
-  task.defer(Runtime.flushWake)
-end
-
-function Runtime.cancel()
-  if timer then
-    pcall(task.cancel, timer)
-  end
-  timer, timerAt = nil, INF
-end
-
-function Runtime.schedule(at)
-  if not running or not finite(at) or (timer and timerAt <= at + 0.0005) then
-    return
-  end
-  Runtime.cancel()
-  timerAt = at
-  local scheduledEpoch = spamEpoch
-  local scheduledTimer
-  scheduledTimer = task.delay(max(0, at - clock()), function()
-    if timer ~= scheduledTimer then return end
-    timer, timerAt = nil, INF
-    if not running or scheduledEpoch ~= spamEpoch then return end
-    lastEval = -INF
-    Runtime.wake()
-  end)
-  timer = scheduledTimer
-end
-
-
-Runtime.stop = function()
-  if not running then return end
-  running, queued, D.spamming = false, false, false
-  if Runtime.updater and Runtime.updater ~= coroutine.running() then pcall(task.cancel, Runtime.updater) end
-  Runtime.updater = nil
-  Runtime.cancel()
-  for c in pairs(connections) do c:Disconnect() end
-  table.clear(connections)
-  table.clear(bindings)
-  D.ready, D.phase = false, "stopped"
-  if env.AutoParryLabAltStop == Runtime.stop then
-    env.AutoParryLabAltStop, env.AutoParryLabAltStats, env.AutoParryLabAltDiagnostics = nil, nil, nil
-  end
 end
 local function root(id)
   local character
-  if id == 0 then character = Tags:GetTagged("RallyTrainingBot")[1]
+  if id == 0 then character = Collection:GetTagged("RallyTrainingBot")[1]
   elseif type(id) == "number" then
     local p = Players:GetPlayerByUserId(id)
     character = p and p.Character
@@ -320,40 +75,30 @@ local function living()
   local h = c and c:FindFirstChildOfClass("Humanoid")
   return h and h.Health > 0 and root(uid)
 end
-
+local function finite(x) return type(x) == "number" and x == x and math.abs(x) < math.huge end
+local function vec(x) return typeof(x) == "Vector3" end
 local function valid(s)
   return type(s) == "table" and finite(s.r) and finite(s.l) and finite(s.t)
 end
-function Game.acceptMatch(s)
+local function legKey(s)
+  return tostring(s.r) .. ":" .. tostring(s.l) .. ":" .. tostring(s.recovery)
+end
+local function accept(s)
   if not valid(s) then return false end
-  local old = match.sample
-  local prior = old and old.native
-  if prior and (s.r < prior.r or (s.r == prior.r and (s.l < prior.l or (s.l == prior.l and s.t < prior.t)))) then
-    S.rejectedPackets += 1
-    return false
-  end
-  if not s.active or not finite(s.target) then
-    reset(match, "inactive")
-    match.floor = -INF
-    match.sample = {native = s, serverTime = s.t}
-    return true
-  end
-  if not vector(s.p) or not vector(s.d) or not finite(s.s) then return false end
-  if not prior or not prior.active or s.r ~= prior.r then
-    reset(match, "rally")
-    match.floor, nextReady = -INF, 0
-  end
-  local flightId = tostring(s.r) .. ":" .. tostring(s.l) .. ":" .. tostring(s.recovery)
-  local incoming = {native = s, serverTime = s.t, position = s.p, direction = s.d, speed = s.s, targetId = s.target, flightId = flightId}
-  local ok, reason = accept(match, incoming, clock(), now(), CONFIG.matchAge)
-  if not ok then D.lastPacketRejection = reason; return false end
-  if old and old.flightId ~= flightId then
-    if s.hitter == uid and confirm(match, clock(), s.t) then S.confirmations += 1 end
-    match.epoch, match.spent, match.shot, match.blockedFlight = match.epoch + 1, false, nil, nil
+  local old = snapshot
+  if old and (s.r < old.r or (s.r == old.r and (s.l < old.l or (s.l == old.l and s.t < old.t)))) then return false end
+  if old and s.r ~= old.r then
+    attempted, armUntil, nextReady, lastPress, lastSerial = nil, 0, 0, -math.huge, nil
+  elseif old and (s.l ~= old.l or s.recovery ~= old.recovery) then
+    attempted, armUntil = nil, 0
     nextReady = finite(s.targetReady) and s.targetReady or 0
   end
-  color(match, s.target == uid, clock())
-  S.packets += 1
+  if not s.active then attempted, armUntil, nextReady = nil, 0, 0 end
+  snapshot = s
+  if s.hitter == uid and s.serial ~= nil and s.serial ~= lastSerial then
+    lastSerial = s.serial
+    stats.returns += 1
+  end
   return true
 end
 -- Use only the public, normal Block input path. Never invent a wire serial.
@@ -386,7 +131,7 @@ local function resolveBackend(t)
             fn()
             return true
           end
-          D.matchTransport = "Native Block callback"
+          stats.backend = "Native Block callback"
           return backend
         end
       end
@@ -397,13 +142,13 @@ local function resolveBackend(t)
       local key = getBlockKey()
       if not key or UIS:IsKeyDown(key) then return false end
       virtual:SendKeyEvent(true, key, false, game)
-      task.defer(function() pcall(virtual.SendKeyEvent, virtual, false, key, false, game) end)
+      virtual:SendKeyEvent(false, key, false, game)
       return true
     end
-    D.matchTransport = "Native keyboard"
+    stats.backend = "Native keyboard"
     return backend
   end
-  D.matchTransport = "Unavailable"
+  stats.backend = "Unavailable"
 end
 local function press(t, gap, mode)
   if t - lastPress < gap or t < (player:GetAttribute("BlockMissCooldownEndsAt") or 0) or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") then return false end
@@ -414,33 +159,14 @@ local function press(t, gap, mode)
     if not ok then
       if backendAction then callbackRetry = t + 5 end
       backend, backendAt = nil, t
-      D.lastError = tostring(sent)
+      stats.error = tostring(sent)
     end
     return false
   end
   lastPress = t
-  S.calls += 1
-  D.status = mode
+  stats.presses += 1
+  stats.mode = mode
   return true
-end
-function AP:padding() return ping * 2 + jitter * 2 + max(Game.frameBudget() * 2, 0.035) end
-function AP:apMovement(s, own, velocity)
-  local horizontal = Vector3.new(velocity.X, 0, velocity.Z)
-  local offset = own - s.position
-  local away = Vector3.new(offset.X, 0, offset.Z)
-  if away.Magnitude <= 0.01 then return horizontal, false end
-  away = away.Unit
-  local retreat = horizontal:Dot(away)
-  local intent = humanoid and humanoid.MoveDirection
-  local walk = humanoid and humanoid.WalkSpeed
-  if vector(intent) and finite(walk) and walk > 0 and intent.Magnitude > 0.1
-    and horizontal.Magnitude >= walk * 0.5 and retreat > 0.5 then
-    local expected = Vector3.new(intent.X, 0, intent.Z) * walk
-    if expected:Dot(away) > retreat and horizontal.Unit:Dot(expected.Unit) > 0.8 then
-      horizontal = expected
-    end
-  end
-  return horizontal, retreat > 0.5
 end
 local function readAim(s, me, other)
   local camera = workspace.CurrentCamera
@@ -473,24 +199,28 @@ local function inClash(s, me)
   -- Native range and next target from the LOCAL camera. Other cameras are not replicated in this dump.
   if not Rules.inClashRange(me.Position, opp.Position) then return false end
   local target = readAim(s, me, id)
-  D.aimTarget = target
+  stats.aimTarget = target
   return target == nil or target == id
 end
 -- One prediction per decision, native flight/curve/capture rules, no visual ball polling.
 local function predict(s, me, t, horizon)
-  if not vector(s.p) or not vector(s.d) or not finite(s.s) or not vector(s.aim) then return false end
+  if not vec(s.p) or not vec(s.d) or not finite(s.s) or not vec(s.aim) then return false end
   if s.serveAt then return false end
   local kind = s.ability and s.ability.Kind
-  if kind then return false end
+  if kind then
+    -- Freeze can be blocked when approached; other scripted flights use the next normal snapshot.
+    if kind ~= "freeze" then return false end
+    local p = AbilityFlight.position(s.ability, t)
+    return vec(p) and (p - me.Position).Magnitude <= T.BodyRadius + T.BallRadius + T.DeflectReach
+  end
   local pos, direction, speed, sim = s.p, s.d, s.s, s.t
   local center = me.Position
-  local movement = AP:apMovement({position = s.p}, me.Position, me.AssemblyLinearVelocity)
-  local velocity = Vector3.new(movement.X, me.AssemblyLinearVelocity.Y, movement.Z)
+  local velocity = me.AssemblyLinearVelocity
   local isClash = (s.clash or 0) > 0
   local other = root(s.other)
   local otherAim = other and other.Position or s.otherAim
   local reach, contactRadius
-  if isClash and vector(otherAim) then
+  if isClash and vec(otherAim) then
     local separation = (center - otherAim).Magnitude
     reach = Rules.clashReach(separation)
     contactRadius = Rules.clashContactRadius(separation)
@@ -500,11 +230,11 @@ local function predict(s, me, t, horizon)
   if isClash and s.clashTrailing == uid then return false end
   local finish = math.min(t + horizon, s.t + 0.3)
   local duration = math.max(0, finish - s.t)
-  local maxTravel = (math.max(speed, 0) + T.CurveBackBoost + T.Acceleration * duration) * duration
+  local maxTravel = (math.max(speed, 0) + math.abs(s.backBoost or 0) + T.Acceleration * duration) * duration
   local maxReach = math.max(T.BodyRadius + T.BallRadius + T.DeflectReach, contactRadius or 0)
   if (pos - center).Magnitude > maxReach + maxTravel + velocity.Magnitude * (duration + 0.1) then return false end
   local previousAim = s.aim
-  local bend = vector(s.bend) and s.bend or Vector3.zero
+  local bend = vec(s.bend) and s.bend or Vector3.zero
   local release = s.abilityRelease or 0
   local fastCatchUsed, tornadoApproach = s.fastCatchUsed, s.tornadoApproach
   local launched = s.launched or s.t
@@ -541,268 +271,163 @@ local function predict(s, me, t, horizon)
   end
   return false
 end
-
-function Game.targetConfirmed()
-  local s = match.sample and match.sample.native
-  return s and s.active and s.target == uid and s.clashTrailing ~= uid and now() - s.t <= CONFIG.matchAge
-end
-function AP:targetConfirmed() return Game.targetConfirmed() end
-function AP:reserve(at, stamp)
-  local shot = reserve(match, at, stamp)
-  shot.flightId = match.sample.flightId
-  return shot
-end
-function AP:rearm()
-  local shot = match.shot
-  if shot and shot.confirmed then return end
-  if shot then release(match, shot) end
-  match.spent, match.blockedFlight, match.forecast = false, nil, nil
-  D.rearmedFlight = match.sample and match.sample.flightId
-end
-function AP:window() return T.DeflectDuration end
-function Game.deflect(origin)
-  local s = match.sample and match.sample.native
-  if not s or not s.active then return false end
-  local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
-  local gap = clash and T.ClashTapGap or T.InputMinGap
-  if now() - lastPress < gap then
-    Runtime.schedule(clock() + max(0, gap - (now() - lastPress)))
-    return false
-  end
-  return press(now(), gap, origin)
-end
-function Spam.click() return Game.deflect("spam") end
-function AS.reset(reason)
-  Runtime.cancel()
-  spamEpoch = spamEpoch + 1
-  table.clear(AS.state)
-  D.spamming, D.inClash, D.spamStopReason = false, false, reason
-end
-function AS.stop(reason)
-  if not AS.state.ability then return false end
-  AS.reset(reason)
-  S.spamStops += 1
-  D.status = "spam encerrado: " .. reason
-  return true
-end
-function AS.checkStop()
-  if not AS.state.ability then return false end
-  local s = match.sample and match.sample.native
+local function tick()
+  local t = now()
   local me = living()
-  if not CONFIG.autoSpamEnabled or not settings.AutoSpam then return AS.stop("disabled") end
-  if not me or not s or not s.active or now() - s.t > CONFIG.matchAge then return AS.stop("owner-or-match-unavailable") end
-  if not inClash(s, me) or s.ability then return AS.stop("clash-exit") end
-  return false
-end
-function AS.tick()
-  if not AS.state.ability or AS.checkStop() then return end
-  if Spam.click() then S.spamCalls += 1 end
-end
-function AS.update(s, me)
-  if not CONFIG.autoSpamEnabled or not settings.AutoSpam or s.ability or not inClash(s, me) then
-    AS.stop("clash-exit")
-    return false
-  end
-  AS.state.ability, D.inClash, D.spamming = true, true, true
-  AS.tick()
-  return true
-end
-function AP.dispatch(f)
-  if f.spent or f.red ~= true or not AP:targetConfirmed() then return end
-  local shot = AP:reserve(clock(), Game.server())
-  if not Game.deflect("AP") then release(f, shot); return end
-  f.blockedFlight = shot.flightId
-  D.status = "defesa solicitada"
-end
-function AP.evaluate()
-  S.evaluations += 1
-  local s = match.sample and match.sample.native
-  local me, t = living(), now()
-  local char = player.Character
-  humanoid = char and char:FindFirstChildOfClass("Humanoid")
-  D.matchReady = not not (me and s and s.active and table.find(s.players or {}, uid) and t - s.t <= CONFIG.matchAge)
-  if not D.matchReady then AS.stop("match-unavailable"); return end
+  local s = snapshot
+  stats.mode = "Waiting"
+  if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
+  local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
+  local gap = clash and math.max(T.WireInputMinGap, 0.025) or T.InputMinGap
   if settings.Spam then
-    AS.stop("manual")
-    if Spam.click() then S.spamCalls += 1 end
+    stats.mode = "Spam"
+    press(t, gap, "Spam")
     return
   end
-  if AS.update(s, me) then return end
-  if not settings.AP or not AP:targetConfirmed() then return end
-  if match.spent then
-    if not match.shot or clock() - match.shot.at < AP:window() + AP:padding() then return end
-    AP:rearm()
-    if match.spent then return end
+  if settings.AutoSpam and inClash(s, me) and not s.ability then
+    stats.mode = "Auto Spam"
+    press(t, gap, "Auto Spam")
+    return
   end
-  if t + T.DeflectInputBuffer < max(nextReady, s.targetReady or 0, player:GetAttribute("BlockMissCooldownEndsAt") or 0) then return end
-  if (s.clash or 0) == 0 and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
+  if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
+  stats.mode = "AP"
+  local key = legKey(s)
+  if attempted == key and t < armUntil then return end
+  local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
+  if t + T.DeflectInputBuffer < math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0) then return end
+  if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
+  if t - lastPress < gap then return end
   if t >= pingAt then
     pingAt = t + 0.5
-    local ok, value = pcall(player.GetNetworkPing, player)
-    if ok and finite(value) then jitter = jitter * 0.8 + abs(value - ping) * 0.2; ping = value end
+    pcall(function() ping = player:GetNetworkPing() end)
   end
-  local lead = clamp(ping + jitter + CONFIG.naturalLead, CONFIG.naturalLead, CONFIG.speedLead + CONFIG.naturalLead)
-  if predict(s, me, t, lead) then AP.dispatch(match) end
-end
-function Runtime.updateError(detail)
-  detail = tostring(detail)
-  if detail ~= D.lastUpdateError then warn("[Auto Parry] Atualizacao: " .. detail) end
-  D.lastUpdateError, D.updateStatus = detail, "retry"
-end
-
-function Runtime.applyUpdate()
-  local update = Runtime.pendingUpdate
-  if not running or not update or Runtime.applying or (match.sample and match.sample.native.active) then return end
-  Runtime.applying, Runtime.pendingUpdate, D.updateStatus = true, nil, "applying"
-  local ok, result = pcall(update.chunk, LOADER_MARKER, update.date, update.revision, update.source)
-  if ok and env.AutoParryLabAltStop ~= Runtime.stop and type(env.AutoParryLabAltStop) == "function" then
-    env.AutoParryLabAltFailedUpdate = nil
-    return
-  end
-  Runtime.applying = false
-  local detail = ok and "A nova versao nao iniciou" or tostring(result)
-  env.AutoParryLabAltFailedUpdate = { revision = update.revision, error = detail }
-  Runtime.updateError(detail)
-  if not running and type(loadedSource) == "string" then
-    if type(env.AutoParryLabAltStop) == "function" then pcall(env.AutoParryLabAltStop) end
-    local previous, compileError = loadstring(loadedSource)
-    if not previous then
-      Runtime.updateError(compileError)
-      return
-    end
-    local restored, err = pcall(previous, LOADER_MARKER, loadedCommitDate, loadedRevision, loadedSource)
-    if not restored then Runtime.updateError(err) end
+  local lead = math.clamp(ping + 2 * T.Step, 0.045, 0.17)
+  if predict(s, me, t, lead) and press(t, gap, "AP") then
+    attempted, armUntil = key, t + T.DeflectDuration
   end
 end
-
-
-Runtime.wake = function()
-  queued = false
-  if not running then
-    return
-  end
-  -- Check exit gates on every wake, independently of click cadence and
-  -- before an evaluator can yield. A stop does not skip ordinary AP.
-  if AS.state.ability then
-    local ok, e = xpcall(AS.checkStop, debug.traceback)
-    if not ok then
-      if AS.state.ability then AS.stop("runtime-error") else Runtime.cancel() end
-      Runtime.report(e)
-    end
-  end
-  if busy then
-    pending = true
-    return
-  end
-  busy = true
-  local started = clock()
-  -- Drain one pending update immediately without recursive entry or unbounded loops.
-  local ok, e = xpcall(AP.evaluate, debug.traceback)
-  if ok and pending and running then
-    pending = false
-    ok, e = xpcall(AP.evaluate, debug.traceback)
-  end
-  busy = false
-  local elapsed = (clock() - started) * 1000
-  D.lastEvaluationMs = elapsed
-  D.maxEvaluationMs = max(D.maxEvaluationMs or 0, elapsed)
-  if not ok then
-    if AS.state.ability then AS.stop("runtime-error") else Runtime.cancel() end
-    Runtime.report(e)
-  end
-  if pending then
-    pending = false
-    Runtime.queue()
+local function safeTick()
+  if not running or stepBusy then return end
+  stepBusy = true
+  local ok, err = pcall(tick)
+  stepBusy = false
+  if not ok then stats.error = tostring(err) end
+end
+local function stop()
+  if not running then return end
+  running = false
+  for _, c in ipairs(connections) do c:Disconnect() end
+  if gui then gui:Destroy() end
+  if env.BlitzAPLabStop == stop then
+    env.BlitzAPLabStop, env.BlitzAPLabStats = nil, nil
   end
 end
-
+-- Replace only the previous ALT runtime, not Phantom Ball.
 if type(env.BlitzAPLabStop) == "function" then pcall(env.BlitzAPLabStop) end
-if type(env.AutoParryLabAltStop) == "function" then pcall(env.AutoParryLabAltStop) end
-env.AutoParryLabAltStop = Runtime.stop
-env.AutoParryLabAltStats = function()
-  local out = table.clone(S)
-  out.active, out.spamming, out.matchReady = AS.state.ability ~= nil, D.spamming, D.matchReady
-  out.lastError, out.rearmedFlight = D.lastError, D.rearmedFlight
-  return out
-end
-env.AutoParryLabAltDiagnostics = function() return table.clone(D) end
-Runtime.track(Motion.OnClientEvent:Connect(function(s)
-  if Game.acceptMatch(s) then Runtime.wake() end
-end))
-Runtime.track(Control.OnClientEvent:Connect(function(kind, a, b, c, d)
-  if kind == "state" then Game.acceptMatch(a)
+env.BlitzAPLabStop = stop
+env.BlitzAPLabStats = function() return table.clone(stats) end
+connect(Motion.OnClientEvent, function(s) if accept(s) then safeTick() end end)
+connect(Control.OnClientEvent, function(kind, a, b, c, d)
+  if kind == "state" then
+    accept(a)
   elseif kind == "result" and valid(c) then
-    local current = match.sample and match.sample.native
-    if current and (c.r < current.r or c.r == current.r and c.l < current.l) then return end
-    Game.acceptMatch(c)
+    if not accept(c) then return end
     if finite(d) then nextReady = d end
     if b == "Too early" or b == "Window missed" or b == "Too late" or b == "Cooldown" then
-      if b ~= "Cooldown" then S.misses += 1 end
-      AP:rearm()
-      AS.stop("miss")
+      if b ~= "Cooldown" then stats.misses += 1 end
+      attempted, armUntil = nil, 0
+    elseif b == "Returned" then
+      attempted, armUntil = nil, 0
     end
+    stats.lastResult = b
   end
-  Runtime.wake()
-  if Runtime.pendingUpdate then task.defer(Runtime.applyUpdate) end
-end))
-Runtime.track(player.CharacterAdded:Connect(function()
-  reset(match, "character")
-  nextReady, lastPress = 0, -INF
+  safeTick()
+end)
+connect(Run.Heartbeat, safeTick)
+connect(player.CharacterAdded, function()
+  attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
   settings.Spam = false
-  AS.stop("character")
-end))
-Runtime.track(Run.Heartbeat:Connect(Runtime.wake))
-Control:FireServer("sync")
-D.ready, D.phase = true, "running"
-do
-  local stamp = "horario indisponivel"
-  if loadedMarker == "AutoParryLabAltLoader:v2" and type(loadedCommitDate) == "string" then
-    local ok, formatted = pcall(function()
-      local date = DateTime.fromIsoDate(loadedCommitDate)
-      return os.date("!%H:%M:%S", date.UnixTimestamp - 3 * 3600) .. " (UTC-3)"
-    end)
-    if ok then stamp = formatted end
-  end
-  print("[Auto Parry] " .. D.version .. " iniciado. | " .. stamp)
-
-end
-
-pcall(function()
-  game:GetService("StarterGui"):SetCore("SendNotification", {
-    Title = "Auto Parry", Text = D.version .. " iniciado", Duration = 3,
-  })
 end)
-
-D.currentRevision, D.autoUpdateInterval = loadedRevision, CONFIG.autoUpdateInterval
-D.updateStatus = "waiting"
-Runtime.updater = task.spawn(function()
+-- Small mobile/desktop interface. Manual Spam overrides AP and Auto Spam.
+local buttons = {}
+local function refresh()
+  for key, b in pairs(buttons) do
+    b.Text = (key == "AutoSpam" and "Auto Spam" or key) .. (settings[key] and " ON" or " OFF")
+    b.BackgroundColor3 = settings[key] and Color3.fromRGB(35, 103, 79) or Color3.fromRGB(44, 46, 55)
+  end
+end
+local function toggle(key)
+  settings[key] = not settings[key]
+  refresh()
+end
+if settings.UI then
+  gui = Instance.new("ScreenGui")
+  gui.Name = "BlitzAPLabALT"
+  gui.ResetOnSpawn = false
+  gui.DisplayOrder = 15
+  gui.Parent = player:WaitForChild("PlayerGui")
+  local frame = Instance.new("Frame")
+  frame.Name = "Controls"
+  frame.Size = UDim2.fromOffset(112, 116)
+  frame.Position = UDim2.new(0, 10, 0.5, -58)
+  frame.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
+  frame.Parent = gui
+  local corner = Instance.new("UICorner", frame)
+  corner.CornerRadius = UDim.new(0, 8)
+  local layout = Instance.new("UIListLayout", frame)
+  layout.Padding = UDim.new(0, 3)
+  layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+  layout.VerticalAlignment = Enum.VerticalAlignment.Center
+  for _, key in ipairs({"AP", "AutoSpam", "Spam"}) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(102, 32)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 12
+    b.AutoButtonColor = true
+    b.Parent = frame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    buttons[key] = b
+    connect(b.Activated, function() toggle(key) end)
+  end
+  refresh()
+end
+connect(UIS.InputBegan, function(input, processed)
+  if processed or UIS:GetFocusedTextBox() then return end
+  if input.KeyCode == Enum.KeyCode.F6 then toggle("AP")
+  elseif input.KeyCode == Enum.KeyCode.F7 then toggle("AutoSpam")
+  elseif input.KeyCode == Enum.KeyCode.F8 then toggle("Spam") end
+end)
+Control:FireServer("sync")
+-- Stage updates while a rally is active; activate only outside play.
+updateThread = task.spawn(function()
+  local known = loadedRevision
   while running do
-    task.wait(CONFIG.autoUpdateInterval)
-    if not running or env.AutoParryLabAltStop ~= Runtime.stop then return end
-    D.lastUpdateCheck = clock()
-    local staged = Runtime.pendingUpdate
-    local knownRevision = staged and staged.revision or D.currentRevision
-    local knownSource = staged and staged.source or loadedSource
-    local ok, chunk, revision, date, source = pcall(downloadLatest, knownRevision, knownSource, env.AutoParryLabAltFailedUpdate)
-    if not running then return end
-    if not ok then
-      Runtime.updateError(chunk)
-    elseif chunk then
-      Runtime.pendingUpdate = { chunk = chunk, revision = revision, date = date, source = source }
-      D.updateStatus = "staged"
-      Runtime.applyUpdate()
-    elseif Runtime.pendingUpdate then
-      Runtime.applyUpdate()
+    task.wait(10)
+    if not running then break end
+    local ok, chunk, revision, date, text = pcall(downloadLatest, known, loadedSource, env.AutoParryLabAltFailedUpdate)
+    if ok then
+      if chunk then pendingUpdate = { chunk, revision, date, text }; known = revision
+      elseif revision then known = revision end
     else
-      local rejected = env.AutoParryLabAltFailedUpdate
-      D.currentRevision = revision
-      D.updateStatus = type(rejected) == "table" and rejected.revision == revision and "rejected" or "current"
-      D.lastUpdateError = nil
+      stats.updateError = tostring(chunk)
+    end
+    if pendingUpdate and (not snapshot or not snapshot.active) then
+      local u = pendingUpdate
+      pendingUpdate = nil
+      local success, err = pcall(u[1], LOADER_MARKER, u[3], u[2], u[4])
+      if success and env.BlitzAPLabStop ~= stop then
+        env.AutoParryLabAltFailedUpdate = nil
+        break
+      end
+      env.AutoParryLabAltFailedUpdate = { revision = u[2], error = tostring(err) }
+      stats.updateError = tostring(err)
+      if not running and type(loadedSource) == "string" then
+        local rollback = loadstring(loadedSource)
+        if rollback then pcall(rollback, LOADER_MARKER, loadedCommitDate, loadedRevision, loadedSource) end
+      end
     end
   end
 end)
-
-return Runtime.stop
-end)()
-
+return stop
