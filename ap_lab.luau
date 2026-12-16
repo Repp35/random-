@@ -2,13 +2,18 @@
 
 local loadedMarker, loadedCommitDate, loadedRevision, loadedSource = ...
 local LOADER_MARKER = "AutoParryLabLoader:v2"
+local function httpGet(url)
+  local ok, value = pcall(function() return game:HttpGet(url, true) end)
+  if ok and type(value) == "string" and #value > 0 then return value end
+  return game:HttpGet(url)
+end
 local function downloadLatest(currentRevision, currentSource, rejected)
   local http = game:GetService("HttpService")
-  local feed = game:HttpGet("https://github.com/Repp35/random-/commits/main.atom?_=" .. http:GenerateGUID(false), true)
+  local feed = httpGet("https://github.com/Repp35/random-/commits/main.atom?_=" .. http:GenerateGUID(false))
   local sha = feed:match("Grit::Commit/(%x+)") or feed:match("/commit/(%x+)")
   assert(sha and #sha == 40, "Feed de commits indisponivel")
   if sha == currentRevision or (type(rejected) == "table" and rejected.revision == sha) then return nil, sha end
-  local source = game:HttpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab.luau", true)
+  local source = httpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab.luau")
   assert(type(source) == "string" and #source > 0, "Versao vazia")
   if source == currentSource then return nil, sha end
   local chunk, err = loadstring(source)
@@ -18,7 +23,7 @@ end
 
 if loadedMarker ~= LOADER_MARKER then
   local ok, chunk, revision, date, source = pcall(downloadLatest)
-  if ok then return chunk(LOADER_MARKER, date, revision, source) end
+  if ok and type(chunk) == "function" then return chunk(LOADER_MARKER, date, revision, source) end
   warn("[Auto Parry] Loader indisponivel; usando copia local: " .. tostring(chunk))
 end
 
@@ -386,7 +391,11 @@ local Players, RS, Run, Tags =
   game:GetService("ReplicatedStorage"),
   game:GetService("RunService"),
   game:GetService("CollectionService")
-local player = assert(Players.LocalPlayer, "Execute no cliente")
+local player = Players.LocalPlayer
+while not player do
+  Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+  player = Players.LocalPlayer
+end
 local uid, env = player.UserId, _G
 if type(getgenv) == "function" then
   local ok, value = pcall(getgenv)
@@ -419,7 +428,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "10.0.0-ParryPhysics", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.1-NativeInput", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -511,7 +520,9 @@ function Runtime.log() end
 
 function Runtime.report(e)
   S.errors = S.errors + 1
-  D.lastError = tostring(e)
+  local detail = tostring(e)
+  if D.lastError ~= detail then warn("[Auto Parry] " .. detail) end
+  D.lastError = detail
 end
 
 function Runtime.track(c)
@@ -586,8 +597,13 @@ function Runtime.hook(object, method, before, after)
     end
     return finish(self, original(self, ...))
   end
+  local ok, reason = pcall(function() object[method] = wrapper end)
+  if not ok then
+    D.hookError = tostring(reason)
+    return false
+  end
   hooks[#hooks + 1] = { object = object, method = method, original = own, wrapper = wrapper }
-  object[method] = wrapper
+  return true
 end
 
 Runtime.stop = function()
@@ -603,7 +619,7 @@ Runtime.stop = function()
   for i = #hooks, 1, -1 do
     local h = hooks[i]
     if h.object[h.method] == h.wrapper then
-      h.object[h.method] = h.original
+      pcall(function() h.object[h.method] = h.original end)
     end
   end
   for c in pairs(connections) do
@@ -618,7 +634,7 @@ Runtime.stop = function()
   if Game.restoreCosmeticVFX then Game.restoreCosmeticVFX() end
   D.ready, D.phase = false, "stopped"
   if env.AutoParryLabStop == Runtime.stop then
-    env.AutoParryLabStop, env.AutoParryLabStats = nil, nil
+    env.AutoParryLabStop, env.AutoParryLabStats, env.AutoParryLabDiagnostics = nil, nil, nil
   end
 end
 
@@ -771,7 +787,7 @@ function Game.loadModules()
     end
   end
   local missing = {}
-  for _, key in ipairs({ "rep", "client", "clientFeel", "game", "physics", "parryConfig", "bounds", "bounce", "deflectModule" }) do
+  for _, key in ipairs({ "rep", "client", "game", "physics", "parryConfig", "bounce" }) do
     if not Game[key] then
       missing[#missing + 1] = key
     end
@@ -837,14 +853,22 @@ function Game.getData(object, key, default)
 end
 
 function Game.blockAbility()
-  local a = Game.client and Game.client.Abilities and Game.client.Abilities[1]
-  if type(a) == "table" and type(a.Deflect) == "function" then
+  local client = Game.client
+  local a = client and client.Abilities and client.Abilities[1]
+  if client and type(client.Get) == "function" then
+    local ok, value = pcall(client.Get, client, 1)
+    if ok and value then a = value end
+  end
+  if type(a) == "table" and type(a.Deflect) == "function" and a.Owner == player then
     if Game.observedAbility ~= a then
-      Game.bindPressObserver(a)
       Game.observedAbility = a
+      local ok, reason = pcall(Game.bindPressObserver, a)
+      if not ok then D.hookError = tostring(reason) end
     end
+    D.abilityStatus = "ready"
     return a
   end
+  D.abilityStatus = client and "native ability not ready" or "ClientAbilities not loaded"
 end
 
 function Game.rawRange(who)
@@ -1261,9 +1285,14 @@ function Game.bindPressObserver(a)
   local wrapper = function(self, value, ...)
     return finish(self, value, original(self, value, ...))
   end
-  hooks[#hooks + 1] = { object = a, method = "SendPress", original = own, wrapper = wrapper }
-  a.SendPress = wrapper
-  Game.pressObservers[a] = true
+  local ok, reason = pcall(function() a.SendPress = wrapper end)
+  if ok then
+    hooks[#hooks + 1] = { object = a, method = "SendPress", original = own, wrapper = wrapper }
+  else
+    D.hookError = tostring(reason)
+  end
+  Game.pressObservers[a] = ok and "hooked" or "native-call-observation"
+  D.pressObservation = Game.pressObservers[a]
 end
 
 function Game.clickLimit()
@@ -1275,7 +1304,7 @@ function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and type(a.ClickTimestamps) == "table"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect -> SendPress", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = "native Deflect (all devices)", CONFIG.spamCps
   return D.transportReady
 end
 
@@ -1333,10 +1362,28 @@ function Game.deflect(a, origin, fierce)
       return false, "ap-click-gap"
     end
   end
-  a:Deflect()
+  local wasReady = a:IsAvailable(true)
+  local beforeCalls = S.spamCalls
+  local native = a.Deflect
+  local ok, failure = pcall(native, a)
+  if not ok then
+    AP.nativePress = nil
+    D.lastPressGateReason = "native-call-error"
+    Runtime.report(failure)
+    return false, "native-call-error"
+  end
   if origin ~= "spam" and D.decisionReadyAt then D.inputDelayMs = (clock() - D.decisionReadyAt) * 1000 end
   local current = Game.lastClientClick(a)
   local admitted = current ~= nil and current ~= previous
+  -- Observe the public native call even when executor tables cannot be hooked.
+  if admitted and wasReady then
+    AP.nativePress = { ability = a, ready = true, click = previous }
+    AP:observePress(a, clock())
+    AP.nativePress = nil
+  end
+  if admitted and origin == "spam" and S.spamCalls == beforeCalls then
+    S.spamCalls, S.calls = S.spamCalls + 1, S.calls + 1
+  end
   if admitted and origin ~= "spam" then AP.lastClickAt = a.LastDeflectCallAt or clock() end
   if not admitted then return false, "input-declined" end
   return true
@@ -2909,9 +2956,10 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUnti
 end
 -- Multiple scheduler phases share the same native server debounce.
 -- Event-driven evaluation can still admit or stop spam independently.
-Runtime.track(Run.PreRender:Connect(AS.pump))
-Runtime.track(Run.PreSimulation:Connect(AS.pump))
-Runtime.track(Run.PostSimulation:Connect(AS.pump))
+for _, phase in ipairs({ "PreRender", "PreSimulation", "PostSimulation" }) do
+  local ok, connection = pcall(function() return Run[phase]:Connect(AS.pump) end)
+  if ok then Runtime.track(connection) end
+end
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   AS.trackDash(clock())
   -- wake() checks the exit gate before evaluation, including when busy.
@@ -2953,10 +3001,18 @@ for _, who in ipairs(Players:GetPlayers()) do
 end
 
 -- startup
-env.AutoParryLabDiagnostics = nil
+env.AutoParryLabDiagnostics = function()
+  return { version = D.version, phase = D.phase, matchPhase = D.matchPhase, matchReady = D.matchReady,
+    modules = table.clone(D.modules), missing = D.missing and table.clone(D.missing) or {},
+    abilityStatus = D.abilityStatus, transportReady = D.transportReady, transport = D.matchTransport,
+    pressObservation = D.pressObservation, hookError = D.hookError, lastError = D.lastError,
+    status = D.status, lastPressGateReason = D.lastPressGateReason, packetRejection = D.lastPacketRejection,
+    packets = S.packets, calls = S.calls, updateStatus = D.updateStatus }
+end
 env.AutoParryLabStats = function()
   return {
-    active = AS.state.ability ~= nil, spamming = D.spamming,
+    active = AS.state.ability ~= nil, spamming = D.spamming, matchReady = D.matchReady,
+    abilityStatus = D.abilityStatus, transportReady = D.transportReady, hookError = D.hookError,
     current = AS.state.ability and AS.snapshot() or nil,
     lastExchange = AS.lastExchange and table.clone(AS.lastExchange) or nil,
     nativeCpsLimit = Game.clickLimit(), requests = S.spamCalls, lastError = D.lastError, rearmedFlight = D.rearmedFlight,
