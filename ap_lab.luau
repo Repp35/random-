@@ -428,7 +428,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "10.0.2-DesktopKeybind", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.3-MatchInput", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -794,7 +794,7 @@ function Game.loadModules()
       missing[#missing + 1] = key
     end
   end
-  if Game.rep and not remote(Game.rep.remote) then
+  if not remote(path(RS, "Remotes/BallSyncData")) and (not Game.rep or not remote(Game.rep.remote)) then
     missing[#missing + 1] = "BallSyncData"
   end
   if Game.parryConfig and (not finite(Game.parryConfig.ParryWindow) or not finite(Game.parryConfig.ParryRange)
@@ -861,7 +861,38 @@ function Game.blockAbility()
     local ok, value = pcall(client.Get, 1)
     if ok and value then a = value end
   end
-  if type(a) == "table" and type(a.Deflect) == "function" and a.Owner == player then
+  local function valid(value)
+    return type(value) == "table" and type(value.Deflect) == "function" and value.Owner == player
+      and type(value.IsAvailable) == "function"
+  end
+  local source = "ClientAbilities"
+  if not valid(a) then
+    source = "AbilityManager"
+    local manager = path(RS, "TS/BindableManager")
+    local getter = child(manager, "BF/AbilityManager::GetAbility")
+    if getter and getter:IsA("BindableFunction") and player:GetAttribute("AbilityManagerLoaded") == true then
+      if not Game.abilityQuery and clock() >= (Game.nextAbilityQuery or 0) then
+        Game.abilityQuery = true
+        Game.nextAbilityQuery = clock() + 0.5
+        task.spawn(function()
+          local ok, value = pcall(function() return getter:Invoke(1) end)
+          if ok and valid(value) then
+            Game.managerAbility = value
+            D.abilityQueryStatus = "ready"
+          else
+            Game.managerAbility = nil
+            D.abilityQueryStatus = ok and "no live ability returned" or tostring(value)
+          end
+          Game.abilityQuery = false
+        end)
+      end
+      a = Game.managerAbility
+    end
+  else
+    Game.managerAbility = nil
+  end
+  if valid(a) then
+    D.abilitySource = source
     if Game.observedAbility ~= a then
       Game.observedAbility = a
       local ok, reason = pcall(Game.bindPressObserver, a)
@@ -871,6 +902,7 @@ function Game.blockAbility()
     return a
   end
   D.abilityStatus = client and "native ability not ready" or "ClientAbilities not loaded"
+  D.abilitySource = nil
 end
 
 function Game.rawRange(who)
@@ -1394,11 +1426,25 @@ function Game.keyboardPress(a, previous)
   return true
 end
 
+function Game.matchTouchTap(a, previous)
+  local event = child(RS, "TouchTap")
+  if not event or not event:IsA("BindableEvent") then return false, "touch-tap-unavailable" end
+  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
+  local before = a.LastDeflectCallAt
+  event:Fire()
+  D.keyboardBackend = "native TouchTap"
+  local deadline = clock() + 0.07
+  while running and Game.lastClientClick(a) == previous and a.LastDeflectCallAt == before and clock() < deadline do task.wait() end
+  if Game.lastClientClick(a) ~= previous then return true end
+  if a.LastDeflectCallAt ~= before then return false, "native-input-declined" end
+  return false, "native-input-unobserved"
+end
+
 function Game.resolveTransport()
   local a = Game.blockAbility()
   D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and type(a.ClickTimestamps) == "table"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = Game.desktopInput() and "configured keyboard" or "native Deflect", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = Game.desktopInput() and "native TouchTap / configured keyboard" or "native Deflect", CONFIG.spamCps
   return D.transportReady
 end
 
@@ -1463,7 +1509,14 @@ function Game.deflect(a, origin, fierce)
   Game.inputBusy = true
   local ok, result, failure
   if desktop then
-    ok, result, failure = pcall(Game.keyboardPress, a, previous)
+    -- Both the training and match listeners use the game's native TouchTap.
+    -- Prefer it on desktop; do not send a second input after native admission.
+    local before = a.LastDeflectCallAt
+    ok, result, failure = pcall(Game.matchTouchTap, a, previous)
+    if ok and not result and failure == "touch-tap-unavailable"
+      and a.LastDeflectCallAt == before and Game.lastClientClick(a) == previous then
+      ok, result, failure = pcall(Game.keyboardPress, a, previous)
+    end
   else
     ok, result = pcall(a.Deflect, a)
   end
@@ -1727,7 +1780,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
   local native = table.clone(flight)
   local direction = vector(native.dir) and native.dir or FORWARD
   local s = {
-    seq = seq % 65536, serverTime = stamp, position = position, targetId = target,
+    seq = seq % 65536, nativeSeq = seq, serverTime = stamp, position = position, targetId = target,
     direction = direction, speed = native.speed, accel = native.speedRate or 0,
     maxSpeed = native.speedLimit or native.speed, flightId = native.id,
     curveTime = 0, curveTimeMax = 0, flightTime = INF, returnTime = 0,
@@ -1743,7 +1796,8 @@ end
 Game.bindReaders = function()
   if not Game.rep then return end
   Game.bindEvents()
-  Game.bindRemote("BallSyncData", Game.rep.remote, Game.readFlight)
+  local actual = path(RS, "Remotes/BallSyncData")
+  Game.bindRemote("BallSyncData", remote(actual) and actual or Game.rep.remote, Game.readFlight)
 end
 
 function Game.observeParry()
@@ -1994,8 +2048,15 @@ function Game.targetConfirmed(f, id)
     or (id == uid and s.serverTime <= (f.departureFloor or -INF)) then return false end
   -- Do not send a defense while the native target state contradicts the packet.
   -- This is a per-attempt check, not a persistent admission lock.
-  local sync = rep and rep.syncData
-  if sync and (sync.Locked or (finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= id)) then return false end
+  -- A require in a separate client environment can expose an uninitialized
+  -- replicator. Only compare native state when it has consumed this packet.
+  local sync = rep and rep.hasState == true and finite(rep.lastSeq) and finite(s.nativeSeq)
+    and rep.lastSeq >= s.nativeSeq and rep.syncData
+  if sync and (sync.Locked or (finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= id)) then
+    D.targetGate = "native-state-conflict"
+    return false
+  end
+  D.targetGate = sync and "native-and-packet" or "packet-and-workspace"
   local ballData = child(workspace, "BallData")
   return not (ballData and ballData:GetAttribute("Frozen") == true)
 end
@@ -2189,7 +2250,7 @@ function AP.dispatch(f, a, impactAt)
   end
   if result == false then
     release(f, shot)
-    D.status = "defesa nao admitida"
+    D.status = "defesa nao admitida: " .. tostring(reason)
     -- Only a rejected real AP input with no time for a retry warrants Fierce.
     if not training and reason == "input-declined" and impactAt
       and f.sample and f.sample.flightId == shot.flightId and not shot.confirmed
@@ -2228,6 +2289,7 @@ end
 function AP.evaluate()
   local now = clock()
   local chosen, zone = Game.choose()
+  D.mode = chosen or "idle"
   if chosen ~= mode or zone ~= area then
     mode, area, active, lastEval = chosen, zone, nil, -INF
     AP.attempt, AP.missReceipt = nil, nil
@@ -2237,6 +2299,9 @@ function AP.evaluate()
   end
   if not mode then
     D.status = "idle"
+    if Game.getData(player, "Lives", 0) > 0 and not D.matchReady then
+      D.status = "match modules not ready"
+    end
     return
   end
   local f, a, red
@@ -2244,6 +2309,10 @@ function AP.evaluate()
     red = Game.readMatch()
     Game.observeParry()
     f, a = match, Game.blockAbility()
+    if not a then
+      AP.pause("native match ability unavailable")
+      return
+    end
     local frozenUntil = Game.frozenUntil()
     if frozenUntil then
       if AS.state.ability then AS.stop("illusion-frozen") end
@@ -2453,7 +2522,9 @@ function AS.flightExit(_, now, context)
   elseif s.locked or (s.possessed and not s.grace) or not finite(s.speed) or s.speed <= 0 then
     uncertain = "flight-unavailable"
   else
-    local sync = Game.rep and Game.rep.syncData
+    local rep = Game.rep
+    local sync = rep and rep.hasState == true and finite(rep.lastSeq) and finite(s.nativeSeq)
+      and rep.lastSeq >= s.nativeSeq and rep.syncData
     if sync and sync.Locked then
       uncertain = "flight-unavailable"
     elseif sync and finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= target then
@@ -3110,6 +3181,8 @@ env.AutoParryLabDiagnostics = function()
     abilityStatus = D.abilityStatus, transportReady = D.transportReady, transport = D.matchTransport,
     pressObservation = D.pressObservation, hookError = D.hookError, lastError = D.lastError,
     desktopKey = D.desktopKey, keyboardBackend = D.keyboardBackend, keyboardError = D.keyboardError,
+    mode = D.mode, abilitySource = D.abilitySource, abilityQueryStatus = D.abilityQueryStatus, targetGate = D.targetGate,
+    matchStatus = workspace:GetAttribute("MatchStatus"), lives = player:GetAttribute("Lives"), nativeRepState = Game.rep and Game.rep.hasState,
     status = D.status, lastPressGateReason = D.lastPressGateReason, packetRejection = D.lastPacketRejection,
     packets = S.packets, calls = S.calls, updateStatus = D.updateStatus }
 end
