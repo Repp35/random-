@@ -33,8 +33,7 @@ local RS = game:GetService("ReplicatedStorage")
 local Run = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
 local Collection = game:GetService("CollectionService")
-local Tween = game:GetService("TweenService")
-local SoundService = game:GetService("SoundService")
+local GuiService = game:GetService("GuiService")
 local player = Players.LocalPlayer
 local lab = RS:WaitForChild("RallyLab", 12)
 assert(lab and lab:FindFirstChild("Tuning") and lab:FindFirstChild("Flight") and lab:FindFirstChild("RallyRules"), "Blitz Ball RallyLab unavailable")
@@ -55,8 +54,7 @@ local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -mat
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
 local ping, pingAt, jitter = 0, 0, 0
 local SPAM_GAP = 1 / 40
-local fxScale, fxBase, fxTween, fxOwned, fxSound, fxButton
-local fxAt = -math.huge
+local activeTouch, touchRetryAt = nil, 0
 local updateThread, pendingUpdate, stepBusy
 local now = function() return workspace:GetServerTimeNow() end
 local function connect(signal, fn)
@@ -147,14 +145,7 @@ local function resolveBackend(t)
     return backend
   end
 end
--- Cosmetic feedback only; never fires an input signal or changes the parry decision.
-local function clearFX()
-  if fxTween then fxTween:Cancel(); fxTween = nil end
-  if fxScale and fxScale.Parent then
-    if fxOwned then fxScale:Destroy() else fxScale.Scale = fxBase end
-  end
-  fxScale, fxBase, fxOwned, fxButton = nil, nil, nil, nil
-end
+-- Click FX uses the actual BLOCK button's input path, not a synthetic tween or sound.
 local function findPath(node, ...)
   for _, name in ipairs({...}) do
     node = node and node:FindFirstChild(name)
@@ -163,7 +154,7 @@ local function findPath(node, ...)
   return node
 end
 local function visibleButton(button)
-  if not button or not button:IsA("GuiButton") then return false end
+  if not button or not button:IsA("GuiButton") or not button.Interactable then return false end
   local node = button
   while node do
     if node:IsA("GuiObject") and not node.Visible then return false end
@@ -172,39 +163,62 @@ local function visibleButton(button)
   end
   return true
 end
-local function feedback(t, mode)
-  if not settings.ClickFX or not running then return end
-  -- Coalesce high-frequency spam effects to keep audio and rendering lightweight.
-  if t - fxAt < (mode == "AP" and 0.045 or 0.075) then return end
-  fxAt = t
-  local ui = findPath(player, "PlayerGui", "Interface")
+local function releaseTouch()
+  local touch = activeTouch
+  if not touch then return end
+  activeTouch = nil
+  pcall(function()
+    virtual:SendTouchEvent(touch.id, Enum.UserInputState.End.Value, touch.x, touch.y)
+  end)
+end
+local function tapBlock(t)
+  if not virtual or t < touchRetryAt then return false end
+  if activeTouch then releaseTouch() end
+  local pg = player:FindFirstChildOfClass("PlayerGui")
+  local ui = pg and pg:FindFirstChild("Interface")
   local mobile = findPath(ui, "MobileUI", "Buttons", "Jump", "BLOCK", "Button")
   local hud = findPath(ui, "HUD", "Bottom", "Abilities", "Block", "Button")
   local button = visibleButton(mobile) and mobile or (visibleButton(hud) and hud or nil)
-  if button ~= fxButton or not fxScale or not fxScale.Parent then
-    clearFX()
-    if button then
-      fxButton = button
-      fxScale = button:FindFirstChildOfClass("UIScale")
-      fxOwned = not fxScale
-      if fxOwned then fxScale = Instance.new("UIScale"); fxScale.Parent = button end
-      fxBase = fxScale.Scale
-    end
+  if not button then return false end
+  local size = button.AbsoluteSize
+  if size.X <= 0 or size.Y <= 0 then return false end
+  local point = button.AbsolutePosition + size * 0.5
+  local overlay = gui and gui:FindFirstChild("Controls")
+  if overlay and overlay.Visible then
+    local p, z = overlay.AbsolutePosition, overlay.AbsoluteSize
+    if point.X >= p.X and point.X <= p.X + z.X and point.Y >= p.Y and point.Y <= p.Y + z.Y then return false end
   end
-  if fxScale then
-    if fxTween then fxTween:Cancel() end
-    fxScale.Scale = fxBase * 1.035
-    fxTween = Tween:Create(fxScale, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = fxBase})
-    fxTween:Play()
+  local layer = button:FindFirstAncestorWhichIsA("ScreenGui")
+  if layer and not layer.IgnoreGuiInset then
+    local inset = GuiService:GetGuiInset()
+    point += inset
   end
-  if not fxSound or not fxSound.Parent then
-    fxSound = findPath(SoundService, "Master", "SFX", "UI", "Click")
+  local camera = workspace.CurrentCamera
+  if camera and (point.X < 0 or point.Y < 0 or point.X >= camera.ViewportSize.X or point.Y >= camera.ViewportSize.Y) then return false end
+  local touch = {id = 10001, x = point.X, y = point.Y}
+  local ok = pcall(function()
+    virtual:SendTouchEvent(touch.id, Enum.UserInputState.Begin.Value, touch.x, touch.y)
+  end)
+  if not ok then
+    touchRetryAt = t + 5
+    return false
   end
-  if fxSound and fxSound:IsA("Sound") then SoundService:PlayLocalSound(fxSound) end
+  activeTouch = touch
+  task.delay(0.012, function()
+    if activeTouch == touch then releaseTouch() end
+  end)
+  return true
 end
 local function press(t, gap, mode)
   local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
   if t - lastPress + 1e-5 < gap or t + T.DeflectInputBuffer < missReady or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") == true then return false end
+  if settings.ClickFX then
+    local ok, sent = pcall(tapBlock, t)
+    if ok and sent then
+      lastPress = t
+      return true
+    end
+  end
   local fn = resolveBackend(t)
   if not fn then return false end
   local ok, sent = pcall(fn)
@@ -216,7 +230,6 @@ local function press(t, gap, mode)
     return false
   end
   lastPress = t
-  if settings.ClickFX then task.defer(function() pcall(feedback, t, mode) end) end
   return true
 end
 local function inClash(s)
@@ -334,7 +347,7 @@ end
 local function stop()
   if not running then return end
   running = false
-  clearFX()
+  releaseTouch()
   for _, c in ipairs(connections) do c:Disconnect() end
   if gui then gui:Destroy() end
   if env.BlitzAPLabStop == stop then
@@ -381,7 +394,7 @@ local function refresh()
 end
 local function toggle(key)
   settings[key] = not settings[key]
-  if key == "ClickFX" and not settings.ClickFX then clearFX() end
+  if key == "ClickFX" and not settings.ClickFX then releaseTouch() end
   refresh()
 end
 if settings.UI then
