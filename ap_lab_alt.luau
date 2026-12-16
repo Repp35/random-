@@ -48,11 +48,12 @@ local env = getgenv and getgenv() or _G
 local uid = player.UserId
 local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
 env.BlitzAPLabSettings = settings
-local stats = { version = "Blitz-1.0.1", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
+local stats = { version = "Blitz-1.0.2", revision = loadedRevision, presses = 0, returns = 0, misses = 0, mode = "Waiting", backend = "none" }
 local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
-local ping, pingAt = 0, 0
+local ping, pingAt, jitter = 0, 0, 0
+local lastMode, lastAttemptAt = nil, -math.huge
 local updateThread, pendingUpdate, stepBusy
 local lastSerial = nil
 local now = function() return workspace:GetServerTimeNow() end
@@ -87,9 +88,10 @@ local function accept(s)
   if not valid(s) then return false end
   local old = snapshot
   if old and (s.r < old.r or (s.r == old.r and (s.l < old.l or (s.l == old.l and s.t < old.t)))) then return false end
+  if old and s.r == old.r and s.l == old.l and s.t == old.t and s.recovery == old.recovery and s.target == old.target and s.active == old.active then return false end
   if old and s.r ~= old.r then
     attempted, armUntil, nextReady, lastPress, lastSerial = nil, 0, 0, -math.huge, nil
-  elseif old and (s.l ~= old.l or s.recovery ~= old.recovery) then
+  elseif old and (s.l ~= old.l or s.recovery ~= old.recovery or s.target ~= old.target) then
     attempted, armUntil = nil, 0
     nextReady = finite(s.targetReady) and s.targetReady or 0
   end
@@ -151,7 +153,8 @@ local function resolveBackend(t)
   stats.backend = "Unavailable"
 end
 local function press(t, gap, mode)
-  if t - lastPress < gap or t < (player:GetAttribute("BlockMissCooldownEndsAt") or 0) or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") then return false end
+  local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
+  if t - lastPress + 1e-5 < gap or t + T.DeflectInputBuffer < missReady or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") == true then return false end
   local fn = resolveBackend(t)
   if not fn then return false end
   local ok, sent = pcall(fn)
@@ -165,7 +168,7 @@ local function press(t, gap, mode)
   end
   lastPress = t
   stats.presses += 1
-  stats.mode = mode
+  stats.mode, lastMode = mode, mode
   return true
 end
 local function readAim(s, me, other)
@@ -205,14 +208,9 @@ end
 -- One prediction per decision, native flight/curve/capture rules, no visual ball polling.
 local function predict(s, me, t, horizon)
   if not vec(s.p) or not vec(s.d) or not finite(s.s) or not vec(s.aim) then return false end
-  if s.serveAt then return false end
+  if s.serveAt and t < s.serveAt then return false end
   local kind = s.ability and s.ability.Kind
-  if kind then
-    -- Freeze can be blocked when approached; other scripted flights use the next normal snapshot.
-    if kind ~= "freeze" then return false end
-    local p = AbilityFlight.position(s.ability, t)
-    return vec(p) and (p - me.Position).Magnitude <= T.BodyRadius + T.BallRadius + T.DeflectReach
-  end
+  if kind then return false end -- Native predictDeflect waits for scripted flight release.
   local pos, direction, speed, sim = s.p, s.d, s.s, s.t
   local center = me.Position
   local velocity = me.AssemblyLinearVelocity
@@ -226,14 +224,16 @@ local function predict(s, me, t, horizon)
     contactRadius = Rules.clashContactRadius(separation)
   end
   local contact = s.contact
-  if finite(contact) then return t >= contact and t - contact <= T.LateWindow end
+  if finite(contact) then return contact <= t + horizon and t - contact <= T.LateWindow end
   if isClash and s.clashTrailing == uid then return false end
-  local finish = math.min(t + horizon, s.t + 0.3)
+  local finish = math.min(t + horizon, s.t + 0.5)
+  if finish <= s.t then return false end
   local duration = math.max(0, finish - s.t)
   local maxTravel = (math.max(speed, 0) + math.abs(s.backBoost or 0) + T.Acceleration * duration) * duration
-  local maxReach = math.max(T.BodyRadius + T.BallRadius + T.DeflectReach, contactRadius or 0)
+  local maxReach = math.max(T.BodyRadius + T.BallRadius + (reach or T.DeflectReach), contactRadius or 0)
   if (pos - center).Magnitude > maxReach + maxTravel + velocity.Magnitude * (duration + 0.1) then return false end
   local previousAim = s.aim
+  if Flight.canDeflect(pos, direction, speed, center, t, nil, reach) and (pos - center).Magnitude <= maxReach then return true end
   local bend = vec(s.bend) and s.bend or Vector3.zero
   local release = s.abilityRelease or 0
   local fastCatchUsed, tornadoApproach = s.fastCatchUsed, s.tornadoApproach
@@ -264,10 +264,10 @@ local function predict(s, me, t, horizon)
     if when >= release then f = Flight.legContactFraction(pos, newPos, previousAim, aim, contactRadius, age, dt) end
     if f ~= nil then
       local hitAt = sim + f * dt
-      return hitAt >= t - T.LateWindow
+      return hitAt >= t - T.LateWindow and hitAt <= t + horizon
     end
     pos, direction, speed, sim, previousAim = newPos, newDir, newSpeed, when, aim
-    if when >= t and Flight.canDeflect(pos, direction, speed, aim, when, nil, reach) then return true end
+    if when >= t and when <= finish and Flight.canDeflect(pos, direction, speed, aim, when, nil, reach) then return true end
   end
   return false
 end
@@ -279,7 +279,8 @@ local function tick()
   if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
   local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
-  local gap = clash and math.max(T.WireInputMinGap, 0.025) or T.InputMinGap
+  local gap = clash and math.max(T.WireInputMinGap, 1 / 40) or T.InputMinGap
+  if s.clashTrailing == uid then stats.mode = "Clash trailing"; return end
   if settings.Spam then
     stats.mode = "Spam"
     press(t, gap, "Spam")
@@ -287,24 +288,36 @@ local function tick()
   end
   if settings.AutoSpam and inClash(s, me) and not s.ability then
     stats.mode = "Auto Spam"
-    press(t, gap, "Auto Spam")
+    if press(t, gap, "Auto Spam") then stats.lastSpamAt = t end
     return
   end
   if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
   stats.mode = "AP"
   local key = legKey(s)
   if attempted == key and t < armUntil then return end
+  -- Discard an expired reservation; a different leg always has priority.
+  if attempted == key then attempted = nil end
   local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
-  if t + T.DeflectInputBuffer < math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0) then return end
+  local ready = math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0)
+  local buffer = clash and T.ClashInputBuffer or T.DeflectInputBuffer
+  if t + buffer < ready then stats.mode = "AP: cooldown"; return end
   if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
   if t - lastPress < gap then return end
   if t >= pingAt then
     pingAt = t + 0.5
-    pcall(function() ping = player:GetNetworkPing() end)
+    local ok, value = pcall(player.GetNetworkPing, player)
+    if ok and finite(value) then
+      jitter = jitter * 0.75 + math.abs(value - ping) * 0.25
+      ping = value
+    end
   end
-  local lead = math.clamp(ping + 2 * T.Step, 0.045, 0.17)
+  local speed = finite(s.s) and s.s or 0
+  local dynamic = math.clamp(speed / 600, 0, 1) * 0.09
+  local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
+  stats.leadMs = lead * 1000
   if predict(s, me, t, lead) and press(t, gap, "AP") then
-    attempted, armUntil = key, t + T.DeflectDuration
+    attempted, lastAttemptAt, armUntil = key, t, math.max(t, ready) + T.DeflectDuration
+    stats.lastAttempt = {leg = key, speed = speed, at = t, leadMs = stats.leadMs, clash = clash, distance = (s.p - me.Position).Magnitude}
   end
 end
 local function safeTick()
@@ -332,21 +345,31 @@ connect(Control.OnClientEvent, function(kind, a, b, c, d)
   if kind == "state" then
     accept(a)
   elseif kind == "result" and valid(c) then
-    if not accept(c) then return end
-    if finite(d) then nextReady = d end
+    local current = snapshot
+    if current and (c.r < current.r or (c.r == current.r and c.l < current.l)) then return end
+    accept(c)
+    if not snapshot or c.r ~= snapshot.r or c.l ~= snapshot.l then return end
+    if finite(d) then nextReady = math.max(nextReady, d) end
     if b == "Too early" or b == "Window missed" or b == "Too late" or b == "Cooldown" then
-      if b ~= "Cooldown" then stats.misses += 1 end
-      attempted, armUntil = nil, 0
+      if b ~= "Cooldown" then
+        stats.misses += 1
+        stats.lastMiss = {reason = b, mode = lastMode, attempt = stats.lastAttempt, leg = legKey(c), ready = nextReady}
+      end
+      if not attempted or attempted == legKey(c) then attempted, armUntil = nil, 0 end
     elseif b == "Returned" then
-      attempted, armUntil = nil, 0
+      -- A response for an older press must not clear a newer AP reservation.
+      if attempted and attempted ~= legKey(snapshot) then attempted, armUntil = nil, 0 end
     end
     stats.lastResult = b
   end
   safeTick()
 end)
 connect(Run.Heartbeat, safeTick)
+connect(Run.RenderStepped, safeTick)
 connect(player.CharacterAdded, function()
+  snapshot = nil
   attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
+  lastMode, lastAttemptAt = nil, -math.huge
   settings.Spam = false
 end)
 -- Small mobile/desktop interface. Manual Spam overrides AP and Auto Spam.
