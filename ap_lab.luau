@@ -27,17 +27,18 @@ local CONFIG = {
   autoSpamEnabled = true,
   autoUpdateInterval = 10,
   defaultCps = 50,
-  spamCps = 125,
+  spamCps = 50,
+  serverClickGap = 0.09,
   nativeClickGap = 0.008,
   muteSwordSounds = false,
   reduceCosmeticVFX = true,
   trainGap = 0.03,
-  serverWindowAllowance = 0.15, -- Server noob allowance; never infer it from cooldown.
+  serverWindowAllowance = 0, -- The new server uses a fixed native parry window.
   maxFrameCompensation = 0.1,
   matchAge = 0.5,
   trainAge = 0.6,
-  step = 1 / 128,
-  radius = 8.5,
+  step = 1 / 120,
+  radius = 9,
   maxRadius = 16,
   rallyAge = 2,
   naturalLead = 0.035,
@@ -47,7 +48,7 @@ local CONFIG = {
   clashTargetAge = 1.75,
   spamMinHits = 2,
   clashPressureEnd = 22,
-  clashActivationMaxDistance = 35,
+  clashActivationMaxDistance = 32,
 }
 
 -- helpers
@@ -236,57 +237,37 @@ local function contact(a, b, radiusSq)
   end
 end
 local function copyMotion(to, from)
-  to.p, to.d, to.speed, to.accel, to.cap = from.p, from.d, from.speed, from.accel, from.cap
-  to.curve, to.curveMax, to.axis, to.flight = from.curve, from.curveMax, from.axis, from.flight
-  to.bounces, to.grace, to.oldGrace, to.possessed, to.feel = from.bounces, from.grace, from.oldGrace, from.possessed, from.feel
-  to.returning, to.returnTime = from.returning, from.returnTime
+  to.p = from.p
+  to.native = table.clone(from.native)
 end
+
+-- Use the game's current flight integrator on a private copy. The native
+-- replicator owns its flight table; forecasting must never mutate live state.
 local function step(q, dt, goal, h)
-  local old = q.p
-  local free = q.possessed and not q.grace
-  local distance, toward
-  if not free then
-    local offset = goal - old
-    distance = offset.Magnitude
-    toward = distance > 0.01 and offset / distance or q.d
-  end
-  local travel = q.speed * h.feel(distance, h.kill, q.flight, q.speed, q.feel) * dt
-  if q.returning and not free and q.flight < q.returnTime then
-    travel = min(travel, max(0, distance - 2) * dt / max(dt, q.returnTime - q.flight))
-  end
+  local old, flight = q.p, q.native
+  local speed = flight.speed
+  local nextSpeed = min(flight.speedLimit or speed, speed + (flight.speedRate or 0) * dt)
+  nextSpeed = max(0, nextSpeed)
+  flight.speed = (speed + nextSpeed) * 0.5
   local p
-  if free then
-    p = old + q.d * travel
-  elseif q.grace then
-    p = q.oldGrace and old:Lerp(goal, min(dt * 6, 1)) or (distance <= travel and goal or old + toward * travel)
+  if flight.possessed then
+    local direction = flight.dir
+    p = vector(direction) and direction.Magnitude > 0.001 and old + direction.Unit * (flight.speed * dt) or old
+    p = Vector3.new(p.X, max(p.Y, h.config.MinHeight), p.Z)
   else
-    local direction, axis = h.steer(q.d, toward, q.curveMax > 0 and clamp(q.curve / q.curveMax, 0, 1) or 1, q.axis)
-    q.axis, direction = axis, h.descent(direction, toward)
-    if q.bounces > 0 then
-      local bounced
-      p, bounced = h.bounce(old, direction, travel, goal, h.kill)
-      if bounced then
-        q.bounces, q.d, q.axis, q.curve = q.bounces - 1, bounced, nil, 0
-        q.curveMax = h.curve(p, goal, q.speed)
-      end
-    else
-      p = old + direction * travel
-    end
-  end
-  if p.Y < 0 then
-    p = Vector3.new(p.X, 0, p.Z)
-  end
-  p = h.bounds(p, goal)
-  if not q.grace then
+    p = h.physics.step(dt, old, goal, flight)
     local delta = p - old
-    local norm = delta:Dot(delta)
-    local nearest = norm > 1e-8 and old + delta * clamp((goal - old):Dot(delta) / norm, 0, 1) or old
-    local separation = nearest - goal
-    if separation:Dot(separation) <= h.kill2 then
-      p = nearest
+    if (flight.bouncesLeft or 0) > 0 and delta.Magnitude > 0.0001 then
+      local position, direction = h.bounce(old, delta.Unit, delta.Magnitude, goal, h.kill)
+      if direction then
+        local nextFlight = h.physics.launch(position, goal, direction, nextSpeed, h.config.CurveScale, false)
+        nextFlight.id, nextFlight.speedRate, nextFlight.speedLimit = flight.id, flight.speedRate, flight.speedLimit
+        nextFlight.bouncesLeft = flight.bouncesLeft - 1
+        q.native, flight, p = nextFlight, nextFlight, position
+      end
     end
   end
-  q.p, q.speed, q.curve, q.flight = p, clamp(q.speed + q.accel * dt, 0, q.cap), min(q.curve + dt, q.curveMax), q.flight + dt
+  q.p, flight.speed = p, nextSpeed
   return old, p
 end
 local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stationaryFuture, pathPlan)
@@ -323,11 +304,7 @@ local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stat
       copyMotion(q, cache.state)
       index = cache.count
     else
-      q.p, q.d, q.speed, q.accel, q.cap =
-        s.position, s.predictDirection or (s.direction.Magnitude > 0.01 and s.direction.Unit or FORWARD), s.speed, s.accel, max(s.maxSpeed, s.speed)
-      q.curve, q.curveMax, q.axis, q.flight = s.curveTime, s.curveTimeMax, s.curveAxis, s.flightTime or INF
-      q.bounces, q.grace, q.oldGrace, q.possessed, q.feel = s.grace and 0 or s.bouncesLeft or 0, s.grace, s.oldGrace, s.possessed, not s.noSpeedFeel
-      q.returning, q.returnTime = s.returning == true, s.returnTime or 0
+      q.p, q.native = s.position, table.clone(s.nativeFlight)
     end
     while index < count do
       local goal = own
@@ -441,7 +418,7 @@ end
 local running, busy, pending, queued = true, false, false, false
 local connections, bindings, hooks, sources, accepted = {}, {}, {}, {}, {}
 local Runtime = {}
-local D = { spamMotorReady = true, version = "9.1.0-WinterUpdate", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
+local D = { spamMotorReady = true, version = "10.0.0-ParryPhysics", phase = "loading", modules = {}, matchReady = false, trainingReady = false, access = accessState }
 local S = {}
 for _, key in ipairs({
   "packets",
@@ -491,7 +468,9 @@ local mutedVisuals = setmetatable({}, { __mode = "k" })
 local specs = {
   { "aim", "Utils", "Utils", "FindClosestPlayerToCameraFromArray" },
   { "roster", "Gameplay/BGameMatch", "BGameMatch", "CGetAlivePlayers" },
-  { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Decode" },
+  { "rep", "BallReplicator/BallReplicator", "BallReplicator", "Advance", "GetVisualTargetId" },
+  { "physics", "BallReplicator/ParryPhysics", false, "step", "launch", "speedAt" },
+  { "parryConfig", "BallReplicator/ParryConfig" },
   { "client", "ClientAbilities" },
   { "clientFeel", "BallReplicator/BallFeel", false, "IsInBlockRange" },
   { "illusions", "Gameplay/IllusionBalls", false, "Step" },
@@ -499,10 +478,8 @@ local specs = {
   { "game", "Gameplay/GameBall", "GameBall", "GetKillDistance", "GetBaseSpeed", "GetMaxSpeed", "IsInClash", "GetClashMinWindow", "ApplyClashPressure" },
   { "data", "GameData", "GameData", "GetFallback" },
   { "deflectModule", "Abilities/DeflectAbility", false, "IsCloseRally" },
-  { "vectors", "Vector3Utils", "Vector3Utils", "SteerDirection", "LimitDescent" },
-  { "feel", "BallReplicator/BallSpeedFeel", false, "Multiplier" },
   { "bounds", "BallReplicator/BallBounds", false, "Clamp" },
-  { "bounce", "BallReplicator/BallBounce", false, "Move", "CurveTime" },
+  { "bounce", "BallReplicator/BallBounce", false, "Move" },
   { "enum", "Enums/MatchStatus", "MatchStatus" },
 }
 
@@ -793,13 +770,17 @@ function Game.loadModules()
     end
   end
   local missing = {}
-  for _, key in ipairs({ "rep", "client", "clientFeel", "game", "vectors", "feel", "bounds", "bounce", "deflectModule" }) do
+  for _, key in ipairs({ "rep", "client", "clientFeel", "game", "physics", "parryConfig", "bounds", "bounce", "deflectModule" }) do
     if not Game[key] then
       missing[#missing + 1] = key
     end
   end
-  if Game.rep and type(Game.rep.history) ~= "table" then
-    missing[#missing + 1] = "history"
+  if Game.rep and not remote(Game.rep.remote) then
+    missing[#missing + 1] = "BallSyncData"
+  end
+  if Game.parryConfig and (not finite(Game.parryConfig.ParryWindow) or not finite(Game.parryConfig.ParryRange)
+    or not finite(Game.parryConfig.ClickDebounce)) then
+    missing[#missing + 1] = "ParryConfig"
   end
   if Game.client and type(Game.client.Abilities) ~= "table" then
     missing[#missing + 1] = "Abilities"
@@ -810,16 +791,14 @@ function Game.loadModules()
     return
   end
   Game.baseSpeed, Game.maxSpeed = Game.game:GetBaseSpeed(), Game.game:GetMaxSpeed()
+  CONFIG.radius = Game.parryConfig.ParryRange
+  CONFIG.serverClickGap = Game.parryConfig.ClickDebounce
   local kill = Game.game:GetKillDistance()
   H = {
     kill = kill,
-    kill2 = kill * kill,
-    feel = Game.feel.Multiplier,
-    bounds = Game.bounds.Clamp,
+    physics = Game.physics,
     bounce = Game.bounce.Move,
-    curve = Game.bounce.CurveTime,
-    steer = function(...) return Game.vectors:SteerDirection(...) end,
-    descent = function(...) return Game.vectors:LimitDescent(...) end,
+    config = Game.parryConfig,
   }
   D.matchReady, D.matchPhase = true, "running"
 end
@@ -874,36 +853,26 @@ end
 
 function Game.range(who, knownRadius)
   who = who or player
+  if who == player and not knownRadius then
+    local a = Game.blockAbility()
+    if a and type(a.GetParryRange) == "function" then return a:GetParryRange() end
+  end
   local radius = knownRadius or Game.rawRange(who)
   return radius > CONFIG.radius and Game.deflectModule and Game.deflectModule.IsCloseRally(who, radius) and CONFIG.radius or radius
 end
 
--- Forecast the remaining native window at server receipt for this exchange.
-function Game.receiptWindow(baseWindow, current)
-  local started = workspace:GetAttribute("ClashStartedAt")
-  local hits = workspace:GetAttribute("ClashHits")
-  if ping <= 0 or not finite(started) or not finite(hits) or hits < 2 then return current end
-  local elapsed = max(0, Game.server() + ping - started)
-  local compressed = baseWindow - max(0, baseWindow - 0.08) * clamp((elapsed - 2) / 13, 0, 1)
-  return min(current, compressed * clamp((CONFIG.clashPressureEnd - elapsed) / 7, 0, 1))
-end
-
-function Game.deflectWindow(speed, training, atReceipt)
+function Game.deflectWindow(speed, training, _)
   if training then
     if type(T.GetBlockWindow) == "function" then
       return T.GetBlockWindow(speed)
     end
     return T.WindowSlow + (T.WindowFast - T.WindowSlow) * clamp((speed - T.BaseSpeed) / max(1, T.MaxSpeed - T.BaseSpeed), 0, 1)
   end
-  local g = Game.game
-  local base, cap = Game.baseSpeed or g:GetBaseSpeed(), Game.maxSpeed or g:GetMaxSpeed()
-  local w = 0.85 - 0.65 * clamp((speed - base) / max(cap - base, 1), 0, 1)
-  if g:IsInClash(player) then
-    local baseWindow = max(w, g:GetClashMinWindow(speed))
-    w = g:ApplyClashPressure(baseWindow, player)
-    if atReceipt then w = Game.receiptWindow(baseWindow, w) end
+  local a = Game.blockAbility()
+  if a and type(a.GetDeflectionWindow) == "function" then
+    return max(0, a:GetDeflectionWindow(speed))
   end
-  return max(0, w)
+  return Game.parryConfig.ParryWindow
 end
 
 function Game.acceptMatch(s, source)
@@ -1303,29 +1272,29 @@ end
 
 function Game.resolveTransport()
   local a = Game.blockAbility()
-  D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function"
+  D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and type(a.ClickTimestamps) == "table"
   if D.transportReady then Game.bindPressObserver(a) end
-  D.matchTransport, D.requestedCps = "native Deflect", CONFIG.spamCps
+  D.matchTransport, D.requestedCps = "native Deflect -> SendPress", CONFIG.spamCps
   return D.transportReady
 end
 
 function Game.lastClientClick(a)
-  local q = a and a.ClickInstances
+  local q = a and a.ClickTimestamps
   return type(q) == "table" and q[#q] or nil
 end
 
 -- Respect native admission without changing its state, limits or transport.
 function Game.nativePressGate(a, now)
   local last = a.LastDeflectCallAt
-  if finite(last) and now - last < CONFIG.nativeClickGap then return "native-spacing" end
-  local clicks = a.ClickInstances
+  if finite(last) and now - last < CONFIG.serverClickGap then return "native-spacing" end
+  local clicks = a.ClickTimestamps
   if type(clicks) ~= "table" then return "native-queue-unavailable" end
   if #clicks >= Game.clickLimit() then return "native-capacity" end
 end
 
 function AP:clickReadyAt(a)
   if not a then return (self.lastClickAt or -INF) + CONFIG.trainGap end
-  return finite(a.LastDeflectCallAt) and a.LastDeflectCallAt + CONFIG.nativeClickGap or -INF
+  return finite(a.LastDeflectCallAt) and a.LastDeflectCallAt + CONFIG.serverClickGap or -INF
 end
 
 function Game.deflect(a, origin, fierce)
@@ -1592,30 +1561,35 @@ function Game.bindEvents()
   end
 end
 
-local readers = {}
-for _, name in ipairs({ "BallSyncData", "BallSnapshot" }) do
-  readers[name] = function(packet)
-    if not running then
-      return
-    end
-    local ok, s = pcall(Game.rep.Decode, Game.rep, packet)
-    if not ok then
-      Runtime.report(s)
-    elseif Game.acceptMatch(s, name) then
-      if AS.state.ability then Game.invalidateClash() else Runtime.queue() end
-    end
+-- The event now carries positional arguments and a native flight table.
+-- It no longer exposes Decode, history, or a separate binary snapshot.
+function Game.readFlight(seq, stamp, position, target, highlight, flight, possessor, locked, teleported, bounced)
+  if not running or not finite(seq) or not finite(stamp) or not vector(position) or not finite(target)
+    or type(flight) ~= "table" or not finite(flight.id) or not finite(flight.speed) then return end
+  if flight.speed < 0 or (flight.speedRate ~= nil and not finite(flight.speedRate))
+    or (flight.speedLimit ~= nil and not finite(flight.speedLimit)) then return end
+  if not flight.homing and (not vector(flight.p0) or not vector(flight.p1) or not vector(flight.p2)
+    or (not flight.dribble and not vector(flight.p3)) or not finite(flight.timer)) then return end
+  local native = table.clone(flight)
+  local direction = vector(native.dir) and native.dir or FORWARD
+  local s = {
+    seq = seq % 65536, serverTime = stamp, position = position, targetId = target,
+    direction = direction, speed = native.speed, accel = native.speedRate or 0,
+    maxSpeed = native.speedLimit or native.speed, flightId = native.id,
+    curveTime = 0, curveTimeMax = 0, flightTime = INF, returnTime = 0,
+    returning = false, locked = locked == true, teleported = teleported == true,
+    possessed = (possessor or 0) ~= 0 or native.possessed == true,
+    bouncesLeft = native.bouncesLeft or 0, nativeFlight = native,
+  }
+  if Game.acceptMatch(s, "BallSyncData") then
+    if AS.state.ability then Game.invalidateClash() else Runtime.queue() end
   end
 end
+
 Game.bindReaders = function()
-  if not Game.rep then
-    return
-  end
+  if not Game.rep then return end
   Game.bindEvents()
-  local folder = child(RS, "Remotes")
-  for name, callback in pairs(readers) do
-    local r = child(folder, name) or (name == "BallSyncData" and Game.rep.remote or name == "BallSnapshot" and Game.rep.snapshotRemote)
-    Game.bindRemote(name, r, callback)
-  end
+  Game.bindRemote("BallSyncData", Game.rep.remote, Game.readFlight)
 end
 
 function Game.observeParry()
@@ -1739,17 +1713,7 @@ function AP.forecast(f, age, own, velocity, radius, horizon, helpers, movement, 
   if f.sample.training then
     return predict(f, age, own, velocity, radius, horizon, helpers, movement, stationary)
   end
-  local sample = f.sample
-  if not sample.oldGrace then
-    local _, clamped = helpers.bounds(sample.position, own)
-    if not clamped then
-      local span = min(1, age) + min(1, horizon)
-      local speed = min(max(sample.speed, sample.maxSpeed), sample.speed + max(0, sample.accel) * span)
-      local movementReach = (velocity.Magnitude + (movement and movement.Magnitude or 0)) * horizon
-      local bounceReach = (sample.bouncesLeft or 0) > 0 and math.ceil(span / CONFIG.step) * 0.15 or 0
-      if (sample.position - own).Magnitude > radius + speed * span + movementReach + bounceReach then return nil end
-    end
-  end
+  -- The native integrator handles curved, homing and dribble flights.
   if velocity.Magnitude > 0 or (movement and movement.Magnitude > 0) then
     return predict(f, age, own, velocity, radius, horizon, helpers, movement, stationary)
   end
@@ -2121,12 +2085,6 @@ function AP.evaluate()
   end
   local f, a, red
   if mode == "match" then
-    local history = Game.rep.history
-    local s = history[#history]
-    if s and s ~= lastHistory then
-      lastHistory, S.matchPacketsSeen = s, (S.matchPacketsSeen or 0) + 1
-      Game.acceptMatch(s, "history")
-    end
     red = Game.readMatch()
     Game.observeParry()
     f, a = match, Game.blockAbility()
@@ -2145,7 +2103,7 @@ function AP.evaluate()
     end
     if a and finite(a.LastDeflectCallAt) and a.LastDeflectCallAt ~= lastManual then
       local t, click = a.LastDeflectCallAt, Game.lastClientClick(a)
-      local admitted = type(a.ClickInstances) ~= "table" or (click ~= nil and click ~= lastManualClick)
+      local admitted = type(a.ClickTimestamps) ~= "table" or (click ~= nil and click ~= lastManualClick)
       lastManual, lastManualClick = t, click
       if admitted and t >= budgets.match.last and now - t <= 1 then
         local fromSpam = AS.state.ability == a and AS.state.lastSpamCall == t
@@ -2395,7 +2353,7 @@ function AS.clashExit(_, now, context)
     -- Native false also covers missing data. Require a coherent snapshot plus
     -- an explicit native distance or elapsed-time violation before ending.
     local elapsed = context.stamp - stamp
-    local expired = elapsed > 1 and (elapsed > 2.5 or context.target ~= target)
+    local expired = elapsed > 1 and (elapsed > 2 or context.target ~= target)
     local outside = (root.Position - context.other.Position).Magnitude > CONFIG.clashActivationMaxDistance
     return "native-clash-ended", coherent and (expired or outside) and "stop" or "wait"
   end
@@ -2677,23 +2635,20 @@ function AS.tick(checked)
   if not running or not a or state.busy then return end
   local flight = match.sample and match.sample.flightId
   local opening = a:IsAvailable(true)
-  if not opening and state.lastRequestFlight == flight and now + 1e-6 < state.clickAt then
+  -- Rejected server presses also advance its debounce. Never repeat into
+  -- an active cooldown or consume the next flight's available press.
+  if not opening or state.lastRequestFlight == flight then
+    if not checked then AS.checkRoute() end
+    return
+  end
+  if now + 1e-6 < (state.clickAt or 0) then
     if not checked then AS.checkRoute() end
     return
   end
   if not checked then
     if AS.checkStop(now) then return end
   end
-  local interval = max(CONFIG.nativeClickGap, 1 / CONFIG.spamCps)
-  if not opening then
-    -- Reserve capacity for the next opening. A new flight gets its own first try.
-    local limit = Game.clickLimit()
-    if type(a.ClickInstances) ~= "table" or #a.ClickInstances >= limit - 1 then
-      state.lastBlocked = "queue-reserved"
-      return
-    end
-    interval = max(interval, 1 / max(1, limit))
-  end
+  local interval = max(CONFIG.serverClickGap, 1 / max(1, Game.clickLimit()))
   if checked and not AS.checkRoute() then return end
   if epoch ~= spamEpoch or match.sample == nil or match.sample.flightId ~= flight
     or match.sample.targetId ~= uid or workspace:GetAttribute("GameBallTarget") ~= uid then return end
@@ -2719,7 +2674,7 @@ function AS.tick(checked)
   else
     state.lastBlocked = blocked or "input-declined"
     if blocked == "native-spacing" and finite(a.LastDeflectCallAt) then
-      Runtime.schedule(a.LastDeflectCallAt + CONFIG.nativeClickGap)
+      Runtime.schedule(a.LastDeflectCallAt + CONFIG.serverClickGap)
     end
   end
 end
@@ -2923,7 +2878,7 @@ end))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUntil" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.invalidateClash))
 end
--- Multiple scheduler phases share the same bounded 125 CPS cadence.
+-- Multiple scheduler phases share the same native server debounce.
 -- Event-driven evaluation can still admit or stop spam independently.
 Runtime.track(Run.PreRender:Connect(AS.pump))
 Runtime.track(Run.PreSimulation:Connect(AS.pump))
