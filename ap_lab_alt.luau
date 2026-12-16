@@ -54,9 +54,7 @@ local connections, running, gui = {}, true, nil
 local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
 local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
 local ping, pingAt, jitter = 0, 0, 0
-local apVariationKey, apVariation = nil, 0
-local rng = Random.new()
-local clashTokens, tokenAt = 4, 0
+local SPAM_GAP = 1 / 40
 local fxScale, fxBase, fxTween, fxOwned, fxSound, fxButton
 local fxAt = -math.huge
 local updateThread, pendingUpdate, stepBusy
@@ -204,15 +202,9 @@ local function feedback(t, mode)
   end
   if fxSound and fxSound:IsA("Sound") then SoundService:PlayLocalSound(fxSound) end
 end
-local function press(t, gap, mode, clash)
+local function press(t, gap, mode)
   local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
   if t - lastPress + 1e-5 < gap or t + T.DeflectInputBuffer < missReady or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") == true then return false end
-  if clash then
-    -- Mirror the native client token budget: capacity 4, replenishment 40/s.
-    clashTokens = math.min(4, clashTokens + math.max(0, t - tokenAt) * 40)
-    tokenAt = t
-    if clashTokens < 1 then return false end
-  end
   local fn = resolveBackend(t)
   if not fn then return false end
   local ok, sent = pcall(fn)
@@ -224,42 +216,11 @@ local function press(t, gap, mode, clash)
     return false
   end
   lastPress = t
-  if clash then clashTokens -= 1 end
   if settings.ClickFX then task.defer(function() pcall(feedback, t, mode) end) end
   return true
 end
-local function readAim(s, me, other)
-  local camera = workspace.CurrentCamera
-  if not camera then return nil end
-  local look = Rules.lookVector(camera.CFrame.LookVector)
-  if not look then return nil end
-  local origin = Rules.cameraOrigin(camera.CFrame.Position, me.Position)
-  local candidates = {}
-  for _, id in ipairs(s.players or {}) do
-    if id ~= uid then
-      local r = root(id)
-      if r then candidates[id] = r.Position end
-    end
-  end
-  if other and not candidates[other] then
-    local r = root(other)
-    if r then candidates[other] = r.Position end
-  end
-  if next(candidates) == nil then return nil end
-  return Rules.chooseTarget(me.Position, look, candidates, other, origin, candidates[0] ~= nil)
-end
-local function inClash(s, me)
-  if not finite(s.clash) or s.clash <= 0 then return false end
-  if s.target ~= uid and s.other ~= uid then return false end
-  if s.clashTrailing == uid then return false end
-  local id = s.target == uid and s.other or s.target
-  if id == nil or id == uid then return false end
-  local opp = root(id)
-  if not opp then return false end
-  -- Native range and next target from the LOCAL camera. Other cameras are not replicated in this dump.
-  if not Rules.inClashRange(me.Position, opp.Position) then return false end
-  local target = readAim(s, me, id)
-  return target == nil or target == id
+local function inClash(s)
+  return finite(s.clash) and s.clash > 0 and (s.target == uid or s.other == uid)
 end
 -- One prediction per decision, native flight/curve/capture rules, no visual ball polling.
 local function predict(s, me, t, horizon)
@@ -327,34 +288,29 @@ local function predict(s, me, t, horizon)
   end
   return false
 end
+-- AP decides when to press; both spam modes share the same 40 CPS cap.
 local function tick()
-  local t = now()
-  local me = living()
-  local s = snapshot
+  local t, me, s = now(), living(), snapshot
   if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
   if s.serveAt and t < s.serveAt then return end
-  local clash = (s.clash or 0) > 0 and (s.target == uid or s.other == uid)
-  local gap = clash and math.max(T.WireInputMinGap, 1 / 40) or T.InputMinGap
-  if s.clashTrailing == uid then return end
+  local clash = inClash(s)
   if settings.Spam then
-    press(t, gap, "Spam", clash)
+    press(t, SPAM_GAP, "Spam")
     return
   end
-  if settings.AutoSpam and inClash(s, me) and not s.ability then
-    press(t, gap, "Auto Spam", true)
+  if settings.AutoSpam and clash then
+    press(t, SPAM_GAP, "Auto Spam")
     return
   end
   if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
   local key = legKey(s)
   if attempted == key and t < armUntil then return end
-  -- Discard an expired reservation; a different leg always has priority.
-  if attempted == key then attempted = nil end
+  local gap = clash and SPAM_GAP or T.InputMinGap
+  if t - lastPress < gap then return end
   local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
   local ready = math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0)
-  local buffer = clash and T.ClashInputBuffer or T.DeflectInputBuffer
-  if t + buffer < ready then return end
+  if t + (clash and T.ClashInputBuffer or T.DeflectInputBuffer) < ready then return end
   if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
-  if t - lastPress < gap then return end
   if t >= pingAt then
     pingAt = t + 0.5
     local ok, value = pcall(player.GetNetworkPing, player)
@@ -363,18 +319,9 @@ local function tick()
       ping = value
     end
   end
-  local speed = finite(s.s) and s.s or 0
-  local dynamic = math.clamp(speed / T.ClashMaxSpeed, 0, 1) * 0.09
+  local dynamic = math.clamp(s.s / T.ClashMaxSpeed, 0, 1) * 0.09
   local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
-  -- A small, stable per-leg variation in normal play; never delays a defense.
-  -- Do not introduce timing variation into clash or late-contact recovery.
-  if not clash and not s.contact then
-    if apVariationKey ~= key then
-      apVariationKey, apVariation = key, rng:NextNumber(0, 0.008)
-    end
-    lead = math.min(0.28, lead + apVariation)
-  end
-  if predict(s, me, t, lead) and press(t, gap, "AP", clash) then
+  if predict(s, me, t, lead) and press(t, gap, "AP") then
     attempted, armUntil = key, math.max(t, ready) + T.DeflectDuration
   end
 end
@@ -423,8 +370,6 @@ connect(player.CharacterAdded, function()
   snapshot = nil
   attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
   settings.Spam = false
-  apVariationKey, apVariation = nil, 0
-  clashTokens, tokenAt = 4, now()
 end)
 -- Small mobile/desktop interface. Manual Spam overrides AP and Auto Spam.
 local buttons = {}
