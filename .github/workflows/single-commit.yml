@@ -1,0 +1,46 @@
+name: Single commit
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: single-commit-main
+  cancel-in-progress: false
+
+jobs:
+  squash:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 1
+      - uses: Repp35/Exodus-formatter@v1.2.0
+        with:
+          mode: write
+      - name: Normalize history
+        shell: bash
+        env:
+          COMMIT_MESSAGE: "(11) 9****-**60"
+        run: |
+          set -euo pipefail
+          old=$(git rev-parse HEAD)
+          git add -u -- '*.luau'
+          tree=$(git write-tree)
+          if git diff --cached --quiet && ! git cat-file -p "$old" | sed '/^$/q' | grep -q '^parent ' && [ "$(git log -1 --format=%B)" = "$COMMIT_MESSAGE" ]; then
+            echo "History is already normalized."
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          new=$(printf '%s\n' "$COMMIT_MESSAGE" | git commit-tree "$tree")
+          test "$(git rev-parse "$new^{tree}")" = "$tree"
+          test "$(git rev-list --count "$new")" = 1
+          git push --force-with-lease="refs/heads/main:$old" origin "$new:refs/heads/main"
