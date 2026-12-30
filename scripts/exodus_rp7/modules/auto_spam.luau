@@ -61,7 +61,9 @@ function Spam.checkExchange(a, stamp)
   local shared = (s.position - root.Position).Magnitude <= own and (s.position - other.Position).Magnitude <= theirs
   local budget = window * CONFIG.apWindowFactorMax * (shared and 1 or CONFIG.apPrecision / 100)
   local age = Game.server() - stamp
+  local continuing = shared and Spam.activeStamp == stamp
   local elapsed = s.serverTime - stamp + max(0, clock() - s.receivedAt)
+  if continuing then budget = min(window, budget + Game.frameBudget()) end
   if age < 0 or age >= window or elapsed >= budget then return false, "late" end
   local delta = other.Position - root.Position
   local drift = other.AssemblyLinearVelocity - root.AssemblyLinearVelocity
@@ -89,13 +91,20 @@ function Spam.checkExchange(a, stamp)
     return false, "no-direction"
   end
   local relative = velocity - part.AssemblyLinearVelocity
-  if not vector(relative) or offset:Dot(relative) > 0 then return false, "departing" end
+  if not vector(relative) then return false, "no-direction" end
+  if offset:Dot(relative) > 0 then
+    local nextOffset = offset + relative * Game.frameBudget()
+    if not continuing or nextOffset.Magnitude > radius then return false, "departing" end
+  end
   local horizon = min(budget - elapsed, window - age)
   local hit = contact(offset, offset + relative * horizon, radius * radius)
-  if not hit or hit * horizon + leg + margin >= horizon then return false, "miss-risk" end
+  if not hit or (not continuing and hit * horizon + leg + margin >= horizon) then return false, "miss-risk" end
   local roster, camera = AP.roster(), workspace.CurrentCamera
-  if Spam.aimedAt(player, root, camera and camera.CFrame, roster) ~= who then return false, "local-aim" end
-  if Spam.aimedAt(who, other, Game.getData(who, "CamCFrame", nil), roster) ~= player then return false, "remote-aim" end
+  local localTarget = Spam.aimedAt(player, root, camera and camera.CFrame, roster)
+  local remoteTarget = Spam.aimedAt(who, other, Game.getData(who, "CamCFrame", nil), roster)
+  if localTarget and localTarget ~= who then return false, "local-aim" end
+  if remoteTarget and remoteTarget ~= player then return false, "remote-aim" end
+  if not localTarget or not remoteTarget then return false, "await-camera" end
   return true, incoming and "incoming" or "return"
 end
 function Spam.authorize(a)
@@ -104,7 +113,8 @@ function Spam.authorize(a)
   local allowed, reason = Spam.checkExchange(a, stamp)
   if allowed then
     Spam.activeStamp = stamp
-  elseif Spam.activeStamp and reason ~= "input-busy" and reason ~= "ap-first" then
+  elseif Spam.activeStamp and (reason == "separation" or reason == "opening" or reason == "outbound"
+    or reason == "departing" or reason == "late" or reason == "local-aim" or reason == "remote-aim") then
     Spam.stoppedAt, Spam.activeStamp = Spam.activeStamp, nil
   end
   return allowed, reason
