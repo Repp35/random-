@@ -1,0 +1,9 @@
+{
+  "extensions": ["luau"],
+  "comments": "strip",
+  "sections": "keep",
+  "mergeLocals": false,
+  "organizeConfig": false,
+  "optimize": null,
+  "native": "keep"
+}

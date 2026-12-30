@@ -1,0 +1,526 @@
+--!strict
+-- [[ ap lab alt ]]
+
+-- loader
+local loadedMarker, loadedCommitDate, loadedRevision, loadedSource = ...
+local LOADER_MARKER = "AutoParryLabAltLoader:v2"
+local function httpGet(url)
+  local ok, value = pcall(function() return game:HttpGet(url, true) end)
+  if ok and type(value) == "string" and #value > 0 then return value end
+  return game:HttpGet(url)
+end
+local function downloadLatest(currentRevision, currentSource, rejected)
+  local http = game:GetService("HttpService")
+  local feed = httpGet("https://github.com/Repp35/random-/commits/main.atom?_=" .. http:GenerateGUID(false))
+  local sha = feed:match("Grit::Commit/(%x+)") or feed:match("/commit/(%x+)")
+  assert(sha and #sha == 40, "Feed de commits indisponivel")
+  if sha == currentRevision or (type(rejected) == "table" and rejected.revision == sha) then return nil, sha end
+  local source = httpGet("https://raw.githubusercontent.com/Repp35/random-/" .. sha .. "/ap_lab_alt.luau")
+  assert(type(source) == "string" and #source > 0, "Versao vazia")
+  if source == currentSource then return nil, sha end
+  local chunk, err = loadstring(source)
+  assert(type(chunk) == "function", err or "Falha ao compilar")
+  return chunk, sha, feed:match("<updated>(.-)</updated>"), source
+end
+if loadedMarker ~= LOADER_MARKER then
+  local ok, chunk, revision, date, source = pcall(downloadLatest)
+  if ok and type(chunk) == "function" then return chunk(LOADER_MARKER, date, revision, source) end
+  warn("[Auto Parry] Loader indisponivel; usando copia local: " .. tostring(chunk))
+end
+
+-- game adapter
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Run = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local Collection = game:GetService("CollectionService")
+local GuiService = game:GetService("GuiService")
+local player = Players.LocalPlayer
+local lab = RS:WaitForChild("RallyLab", 12)
+assert(lab and lab:FindFirstChild("Tuning") and lab:FindFirstChild("Flight") and lab:FindFirstChild("RallyRules"), "Blitz Ball RallyLab unavailable")
+local T = require(lab.Tuning)
+local Flight = require(lab.Flight)
+local Rules = require(lab.RallyRules)
+local AbilityFlight = require(lab:WaitForChild("AbilityFlight"))
+local Preferences = require(RS:WaitForChild("BlitzPreferences"))
+local Motion = lab:WaitForChild("Motion")
+local Control = lab:WaitForChild("Control")
+local env = getgenv and getgenv() or _G
+local uid = player.UserId
+local settings = env.BlitzAPLabSettings or { AP = true, AutoSpam = true, Spam = false, UI = true }
+if settings.ClickFX == nil then settings.ClickFX = false end
+env.BlitzAPLabSettings = settings
+local connections, running, gui = {}, true, nil
+local snapshot, attempted, armUntil, nextReady, lastPress = nil, nil, 0, 0, -math.huge
+local backendAt, backend, backendAction, callbackRetry = 0, nil, nil, 0
+local ping, pingAt, jitter = 0, 0, 0
+local SPAM_GAP = 1 / 40
+local activeTouch, touchRetryAt = nil, 0
+local updateThread, pendingUpdate, stepBusy
+local now = function() return workspace:GetServerTimeNow() end
+local function connect(signal, fn)
+  local c = signal:Connect(fn)
+  connections[#connections + 1] = c
+  return c
+end
+local function root(id)
+  local character
+  if id == 0 then
+    character = Collection:GetTagged("RallyTrainingBot")[1]
+  elseif type(id) == "number" then
+    local p = Players:GetPlayerByUserId(id)
+    character = p and p.Character
+  end
+  return character and character:FindFirstChild("HumanoidRootPart")
+end
+local function living()
+  local c = player.Character
+  local h = c and c:FindFirstChildOfClass("Humanoid")
+  return h and h.Health > 0 and root(uid)
+end
+local function finite(x) return type(x) == "number" and x == x and math.abs(x) < math.huge end
+local function vec(x) return typeof(x) == "Vector3" end
+local function valid(s) return type(s) == "table" and finite(s.r) and finite(s.l) and finite(s.t) end
+local function legKey(s) return tostring(s.r) .. ":" .. tostring(s.l) .. ":" .. tostring(s.recovery) end
+local function accept(s)
+  if not valid(s) then return false end
+  local old = snapshot
+  if old and (s.r < old.r or (s.r == old.r and (s.l < old.l or (s.l == old.l and s.t < old.t)))) then return false end
+  if old and s.r == old.r and s.l == old.l and s.t == old.t and s.recovery == old.recovery and s.target == old.target and s.active == old.active then
+    return false
+  end
+  if old and s.r ~= old.r then
+    attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
+  elseif old and (s.l ~= old.l or s.recovery ~= old.recovery or s.target ~= old.target) then
+    attempted, armUntil = nil, 0
+    nextReady = finite(s.targetReady) and s.targetReady or 0
+  end
+  if not s.active then
+    attempted, armUntil, nextReady = nil, 0, 0
+  end
+  snapshot = s
+  return true
+end
+
+-- input
+local virtual
+pcall(function() virtual = game:GetService("VirtualInputManager") end)
+local function getBlockKey()
+  for _, pref in ipairs({ "Block1", "Block2" }) do
+    local name = Preferences.clean(pref, Preferences.read(player, pref))
+    if type(name) == "string" and name ~= "" then
+      local ok, key = pcall(function() return Enum.KeyCode[name] end)
+      if ok and key and key ~= Enum.KeyCode.Unknown and key ~= Enum.KeyCode.None then return key end
+    end
+  end
+end
+local function resolveBackend(t)
+  if t < backendAt and backend and (not backendAction or backendAction.Parent) then return backend end
+  backendAt = t + 0.5
+  backend, backendAction = nil, nil
+  local ctx = player:FindFirstChild("BlitzBlock")
+  local action = ctx and ctx:FindFirstChild("Block")
+  if t >= callbackRetry and action and type(getconnections) == "function" then
+    local ok, list = pcall(getconnections, action.Pressed)
+    if ok and type(list) == "table" then
+      for _, c in ipairs(list) do
+        local good, fn = pcall(function() return c.Function end)
+        if good and type(fn) == "function" then
+          backendAction = action
+          backend = function()
+            if not ctx.Parent or not ctx.Enabled then return false end
+            fn()
+            return true
+          end
+          return backend
+        end
+      end
+    end
+  end
+  if virtual then
+    backend = function()
+      local key = getBlockKey()
+      if not key or UIS:IsKeyDown(key) then return false end
+      virtual:SendKeyEvent(true, key, false, game)
+      virtual:SendKeyEvent(false, key, false, game)
+      return true
+    end
+    return backend
+  end
+end
+
+-- effects
+local function findPath(node, ...)
+  for _, name in ipairs({ ... }) do
+    node = node and node:FindFirstChild(name)
+    if not node then return nil end
+  end
+  return node
+end
+local function visibleButton(button)
+  if not button or not button:IsA("GuiButton") or not button.Interactable then return false end
+  local node = button
+  while node do
+    if node:IsA("GuiObject") and not node.Visible then return false end
+    if node:IsA("LayerCollector") and not node.Enabled then return false end
+    node = node.Parent
+  end
+  return true
+end
+local function releaseTouch()
+  local touch = activeTouch
+  if not touch then return end
+  activeTouch = nil
+  pcall(function() virtual:SendTouchEvent(touch.id, Enum.UserInputState.End.Value, touch.x, touch.y) end)
+end
+local function tapBlock(t)
+  if not virtual or t < touchRetryAt then return false end
+  if activeTouch then releaseTouch() end
+  local pg = player:FindFirstChildOfClass("PlayerGui")
+  local ui = pg and pg:FindFirstChild("Interface")
+  local mobile = findPath(ui, "MobileUI", "Buttons", "Jump", "BLOCK", "Button")
+  local hud = findPath(ui, "HUD", "Bottom", "Abilities", "Block", "Button")
+  local button = visibleButton(mobile) and mobile or (visibleButton(hud) and hud or nil)
+  if not button then return false end
+  local size = button.AbsoluteSize
+  if size.X <= 0 or size.Y <= 0 then return false end
+  local point = button.AbsolutePosition + size * 0.5
+  local overlay = gui and gui:FindFirstChild("Controls")
+  if overlay and overlay.Visible then
+    local p, z = overlay.AbsolutePosition, overlay.AbsoluteSize
+    if point.X >= p.X and point.X <= p.X + z.X and point.Y >= p.Y and point.Y <= p.Y + z.Y then return false end
+  end
+  local layer = button:FindFirstAncestorWhichIsA("ScreenGui")
+  if layer and not layer.IgnoreGuiInset then
+    local inset = GuiService:GetGuiInset()
+    point += inset
+  end
+  local camera = workspace.CurrentCamera
+  if camera and (point.X < 0 or point.Y < 0 or point.X >= camera.ViewportSize.X or point.Y >= camera.ViewportSize.Y) then return false end
+  local touch = { id = 10001, x = point.X, y = point.Y }
+  local ok = pcall(function() virtual:SendTouchEvent(touch.id, Enum.UserInputState.Begin.Value, touch.x, touch.y) end)
+  if not ok then
+    touchRetryAt = t + 5
+    return false
+  end
+  activeTouch = touch
+  task.delay(0.012, function()
+    if activeTouch == touch then releaseTouch() end
+  end)
+  return true
+end
+local function press(t, gap, mode)
+  local missReady = player:GetAttribute("BlockMissCooldownEndsAt") or 0
+  if t - lastPress + 1e-5 < gap or t + T.DeflectInputBuffer < missReady or UIS:GetFocusedTextBox() or player:GetAttribute("CapturingCombatKey") == true then
+    return false
+  end
+  if settings.ClickFX then
+    local ok, sent = pcall(tapBlock, t)
+    if ok and sent then
+      lastPress = t
+      return true
+    end
+  end
+  local fn = resolveBackend(t)
+  if not fn then return false end
+  local ok, sent = pcall(fn)
+  if not ok or not sent then
+    if not ok then
+      if backendAction then callbackRetry = t + 5 end
+      backend, backendAt = nil, t
+    end
+    return false
+  end
+  lastPress = t
+  return true
+end
+local function inClash(s) return finite(s.clash) and s.clash > 0 and (s.target == uid or s.other == uid) end
+
+-- prediction
+local function predict(s, me, t, horizon)
+  if not vec(s.p) or not vec(s.d) or not finite(s.s) or not vec(s.aim) then return false end
+  if s.serveAt and t < s.serveAt then return false end
+  local kind = s.ability and s.ability.Kind
+  if kind then return false end
+  local pos, direction, speed, sim = s.p, s.d, s.s, s.t
+  local center = me.Position
+  local velocity = me.AssemblyLinearVelocity
+  local isClash = (s.clash or 0) > 0
+  local other = root(s.other)
+  local otherAim = other and other.Position or s.otherAim
+  local reach, contactRadius
+  if isClash and vec(otherAim) then
+    local separation = (center - otherAim).Magnitude
+    reach = Rules.clashReach(separation)
+    contactRadius = Rules.clashContactRadius(separation)
+  end
+  local contact = s.contact
+  if finite(contact) then return contact <= t + horizon and t - contact <= T.LateWindow end
+  if isClash and s.clashTrailing == uid then return false end
+  local finish = math.min(t + horizon, s.t + 0.5)
+  if finish <= s.t then return false end
+  local duration = math.max(0, finish - s.t)
+  local maxTravel = (math.max(speed, 0) + (finite(s.backBoost) and math.abs(s.backBoost) or T.CurveBackBoost) + T.Acceleration * duration) * duration
+  local maxReach = math.max(T.BodyRadius + T.BallRadius + (reach or T.DeflectReach), contactRadius or 0)
+  if (pos - center).Magnitude > maxReach + maxTravel + velocity.Magnitude * (duration + 0.1) then return false end
+  local previousAim = s.aim
+  local bend = vec(s.bend) and s.bend or Vector3.zero
+  local release = s.abilityRelease or 0
+  local fastCatchUsed, tornadoApproach = s.fastCatchUsed, s.tornadoApproach
+  local launched = s.launched or s.t
+  while sim < finish do
+    local dt = math.min(T.Step, finish - sim)
+    if dt <= 0 then break end
+    local when = sim + dt
+    local aim = center + velocity * math.clamp(when - t, -0.1, horizon)
+    local age = when - launched
+    local steer = Rules.steerPoint(aim, bend, age, (aim - pos).Magnitude)
+    local turn, boost = Rules.launchMotion(age, s.cameraLaunch, s.backBoost)
+    local newPos, newDir, newSpeed = Flight.step(pos, direction, speed, steer, dt, s.speedLimit, aim, turn, boost)
+    if contactRadius then newPos = Flight.clashTravel(pos, newPos, aim, contactRadius, age, dt) end
+    local entry
+    if tornadoApproach or (not fastCatchUsed and not isClash and newSpeed >= T.FastReturnDeflectSpeed) then
+      entry = AbilityFlight.deflectEntry(pos, newPos, previousAim, aim)
+      if entry then
+        newPos = entry
+        release = math.max(release, when + (tornadoApproach and T.TornadoDeflectGrace or T.FastReturnDeflectGrace))
+        tornadoApproach, fastCatchUsed = false, true
+      end
+    end
+    if not entry and when < release then newPos = AbilityFlight.limitApproach(pos, newPos, aim, T.BodyRadius + T.BallRadius, release - sim, dt) end
+    local f
+    if when >= release then f = Flight.legContactFraction(pos, newPos, previousAim, aim, contactRadius, age, dt) end
+    if f ~= nil then
+      local hitAt = sim + f * dt
+      return hitAt >= t - T.LateWindow and hitAt <= t + horizon
+    end
+    pos, direction, speed, sim, previousAim = newPos, newDir, newSpeed, when, aim
+    if when >= t and when <= finish and Flight.canDeflect(pos, direction, speed, aim, when, nil, reach) then return true end
+  end
+  return false
+end
+
+-- timing
+local function tick()
+  local t, me, s = now(), living(), snapshot
+  if not me or not s or not s.active or not table.find(s.players or {}, uid) or t - s.t > 0.45 then return end
+  if s.serveAt and t < s.serveAt then return end
+  local clash = inClash(s)
+  if settings.Spam then
+    press(t, SPAM_GAP, "Spam")
+    return
+  end
+  if settings.AutoSpam and clash then
+    press(t, SPAM_GAP, "Auto Spam")
+    return
+  end
+  if not settings.AP or s.target ~= uid or s.clashTrailing == uid then return end
+  local key = legKey(s)
+  if attempted == key and t < armUntil then return end
+  local gap = clash and SPAM_GAP or T.InputMinGap
+  if t - lastPress < gap then return end
+  local cooldown = clash and 0 or (player:GetAttribute("BlockCooldownEndsAt") or 0)
+  local ready = math.max(nextReady, s.targetReady or 0, cooldown, player:GetAttribute("BlockMissCooldownEndsAt") or 0)
+  if t + (clash and T.ClashInputBuffer or T.DeflectInputBuffer) < ready then return end
+  if not clash and (t < (player:GetAttribute("BlitzReturnUntil") or 0) or t < (player:GetAttribute("BlitzDrumArmedUntil") or 0)) then return end
+  if t >= pingAt then
+    pingAt = t + 0.5
+    local ok, value = pcall(player.GetNetworkPing, player)
+    if ok and finite(value) then
+      jitter = jitter * 0.75 + math.abs(value - ping) * 0.25
+      ping = value
+    end
+  end
+  local dynamic = math.clamp(s.s / T.ClashMaxSpeed, 0, 1) * 0.09
+  local lead = math.clamp(ping * 2 + jitter * 2 + 3 * T.Step + dynamic, 0.065, 0.28)
+  if predict(s, me, t, lead) and press(t, gap, "AP") then
+    attempted, armUntil = key, math.max(t, ready) + T.DeflectDuration
+  end
+end
+local function safeTick()
+  if not running or stepBusy then return end
+  stepBusy = true
+  pcall(tick)
+  stepBusy = false
+end
+local function stop()
+  if not running then return end
+  running = false
+  releaseTouch()
+  for _, c in ipairs(connections) do
+    c:Disconnect()
+  end
+  if gui then gui:Destroy() end
+  if env.BlitzAPLabStop == stop then
+    env.BlitzAPLabStop, env.BlitzAPLabStats = nil, nil
+  end
+end
+
+-- runtime
+if type(env.BlitzAPLabStop) == "function" then pcall(env.BlitzAPLabStop) end
+env.BlitzAPLabStop = stop
+env.BlitzAPLabStats = nil
+connect(Motion.OnClientEvent, function(s)
+  if accept(s) then safeTick() end
+end)
+connect(Control.OnClientEvent, function(kind, a, b, c, d)
+  if kind == "state" then
+    accept(a)
+  elseif kind == "result" and valid(c) then
+    local current = snapshot
+    if current and (c.r < current.r or (c.r == current.r and c.l < current.l)) then return end
+    accept(c)
+    if not snapshot or c.r ~= snapshot.r or c.l ~= snapshot.l then return end
+    if finite(d) then nextReady = math.max(nextReady, d) end
+    if b == "Too early" or b == "Window missed" or b == "Too late" or b == "Cooldown" then
+      if not attempted or attempted == legKey(c) then
+        attempted, armUntil = nil, 0
+      end
+    elseif b == "Returned" then
+      if attempted and attempted ~= legKey(snapshot) then
+        attempted, armUntil = nil, 0
+      end
+    end
+  end
+  safeTick()
+end)
+connect(Run.Heartbeat, safeTick)
+connect(Run.RenderStepped, safeTick)
+connect(player.CharacterAdded, function()
+  snapshot = nil
+  attempted, armUntil, nextReady, lastPress = nil, 0, 0, -math.huge
+  settings.Spam = false
+end)
+
+-- interface
+local buttons = {}
+local function refresh()
+  for key, b in pairs(buttons) do
+    b.Text = (key == "AutoSpam" and "Auto Spam" or key == "ClickFX" and "Click FX" or key) .. (settings[key] and " ON" or " OFF")
+    b.BackgroundColor3 = settings[key] and Color3.fromRGB(35, 103, 79) or Color3.fromRGB(44, 46, 55)
+  end
+end
+local function toggle(key)
+  settings[key] = not settings[key]
+  if key == "ClickFX" and not settings.ClickFX then releaseTouch() end
+  refresh()
+end
+if settings.UI then
+  gui = Instance.new("ScreenGui")
+  gui.Name = "BlitzAPLabALT"
+  gui.ResetOnSpawn = false
+  gui.DisplayOrder = 15
+  gui.Parent = player:WaitForChild("PlayerGui")
+  local frame = Instance.new("Frame")
+  frame.Name = "Controls"
+  frame.Size = UDim2.fromOffset(112, 173)
+  frame.Position = typeof(settings.UIPosition) == "UDim2" and settings.UIPosition or UDim2.new(0, 10, 0.5, -86)
+  frame.BackgroundColor3 = Color3.fromRGB(25, 27, 32)
+  frame.Parent = gui
+  local corner = Instance.new("UICorner", frame)
+  corner.CornerRadius = UDim.new(0, 8)
+  local handle = Instance.new("TextLabel")
+  handle.Name = "DragHandle"
+  handle.Size = UDim2.new(1, 0, 0, 22)
+  handle.BackgroundTransparency = 1
+  handle.Text = "AP Lab"
+  handle.TextColor3 = Color3.fromRGB(180, 184, 195)
+  handle.Font = Enum.Font.GothamMedium
+  handle.TextSize = 11
+  handle.Active = true
+  handle.Parent = frame
+  local controls = Instance.new("Frame")
+  controls.BackgroundTransparency = 1
+  controls.Position = UDim2.fromOffset(0, 22)
+  controls.Size = UDim2.new(1, 0, 1, -22)
+  controls.Parent = frame
+  local layout = Instance.new("UIListLayout", controls)
+  layout.Padding = UDim.new(0, 3)
+  layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+  layout.VerticalAlignment = Enum.VerticalAlignment.Center
+  for _, key in ipairs({ "AP", "AutoSpam", "Spam", "ClickFX" }) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(102, 32)
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 12
+    b.AutoButtonColor = true
+    b.Parent = controls
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    buttons[key] = b
+    connect(b.Activated, function() toggle(key) end)
+  end
+  local dragInput, dragStart, startPosition
+  local function moveTo(x, y)
+    frame.Position = UDim2.fromOffset(x, y)
+    settings.UIPosition = frame.Position
+  end
+  connect(handle.InputBegan, function(input)
+    if dragInput then return end
+    local kind = input.UserInputType
+    if kind ~= Enum.UserInputType.Touch and kind ~= Enum.UserInputType.MouseButton1 then return end
+    dragInput, dragStart, startPosition = input, input.Position, frame.AbsolutePosition - gui.AbsolutePosition
+  end)
+  connect(UIS.InputChanged, function(input)
+    if not dragInput then return end
+    if input ~= dragInput and not (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then
+      return
+    end
+    local delta = input.Position - dragStart
+    moveTo(startPosition.X + delta.X, startPosition.Y + delta.Y)
+  end)
+  connect(UIS.InputEnded, function(input)
+    if input == dragInput then dragInput = nil end
+  end)
+  refresh()
+end
+connect(UIS.InputBegan, function(input, processed)
+  if processed or UIS:GetFocusedTextBox() then return end
+  if input.KeyCode == Enum.KeyCode.F6 then
+    toggle("AP")
+  elseif input.KeyCode == Enum.KeyCode.F7 then
+    toggle("AutoSpam")
+  elseif input.KeyCode == Enum.KeyCode.F8 then
+    toggle("Spam")
+  elseif input.KeyCode == Enum.KeyCode.F9 then
+    toggle("ClickFX")
+  end
+end)
+Control:FireServer("sync")
+
+-- updates
+updateThread = task.spawn(function()
+  local known = loadedRevision
+  while running do
+    task.wait(10)
+    if not running then break end
+    local ok, chunk, revision, date, text = pcall(downloadLatest, known, loadedSource, env.AutoParryLabAltFailedUpdate)
+    if ok then
+      if chunk then
+        pendingUpdate = { chunk, revision, date, text }
+        known = revision
+      elseif revision then
+        known = revision
+      end
+    else
+      warn("[AP Lab ALT] Update unavailable: " .. tostring(chunk))
+    end
+    if pendingUpdate and (not snapshot or not snapshot.active) then
+      local u = pendingUpdate
+      pendingUpdate = nil
+      local success, err = pcall(u[1], LOADER_MARKER, u[3], u[2], u[4])
+      if success and env.BlitzAPLabStop ~= stop then
+        env.AutoParryLabAltFailedUpdate = nil
+        break
+      end
+      env.AutoParryLabAltFailedUpdate = { revision = u[2], error = tostring(err) }
+      warn("[AP Lab ALT] Update failed: " .. tostring(err))
+      if not running and type(loadedSource) == "string" then
+        local rollback = loadstring(loadedSource)
+        if rollback then pcall(rollback, LOADER_MARKER, loadedCommitDate, loadedRevision, loadedSource) end
+      end
+    end
+  end
+end)
+
+return stop
