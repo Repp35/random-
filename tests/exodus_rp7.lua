@@ -562,6 +562,24 @@ do
   expect(false,"projected separation")
   other.AssemblyLinearVelocity=vec(0)
   world.LastParryAt,s.serverTime=10.065,10.07
+  s.nativeFlight={bufferSnapshot=true,direction=s.direction}
+  expect(true,"first decoded outgoing packet has direction without dir")
+  env.CONFIG.clickMethod="Button"
+  g.rp7Click=function() return false end
+  now=10.08
+  expect(true,"missing button uses native input")
+  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=1,1,2,1
+  world.LastParryAt,s.serverTime,s.receivedAt=10.07,10.08,10.08
+  s.direction,s.flightId=vec(-1),4
+  f.blockedFlight=nil
+  expect(false,"new flight waits for AP")
+  f.blockedFlight=4
+  env.CONFIG.apPrecision=10
+  expect(true,"direct contact even with low AP anticipation")
+  g.inputBusy=true
+  expect(false,"AP owns input")
+  g.inputBusy=false
+  expect(true,"transient input conflict does not cancel exchange")
   f.sample=nil
   expect(false,"reset")
 end

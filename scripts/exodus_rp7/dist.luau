@@ -2372,6 +2372,7 @@ function Spam.aimedAt(who, part, view, roster)
   return Game.aim:FindClosestPlayerToCameraFromArray(who, origin, view.LookVector, roster, teams)
 end
 function Spam.checkExchange(a, stamp)
+  if Game.inputBusy then return false, "input-busy" end
   local s = match.sample
   if
     not AP.enabled
@@ -2380,7 +2381,6 @@ function Spam.checkExchange(a, stamp)
     or not s
     or not a
     or not a:IsOwnerAlive()
-    or Game.inputBusy
     or Game.frozenUntil()
     or AP:missed(a)
     or AP.pendingPull(clock())
@@ -2411,7 +2411,8 @@ function Spam.checkExchange(a, stamp)
   local mine = Game.deflectWindow(s.speed)
   local window = min(mine, Game.deflectWindow(s.speed, false, nil, who))
   local net = (Game.apPing or ping) + jitter + Game.frameBudget()
-  local budget = window * CONFIG.apWindowFactorMax * CONFIG.apPrecision / 100
+  local shared = (s.position - root.Position).Magnitude <= own and (s.position - other.Position).Magnitude <= theirs
+  local budget = window * CONFIG.apWindowFactorMax * (shared and 1 or CONFIG.apPrecision / 100)
   local age = Game.server() - stamp
   local elapsed = s.serverTime - stamp + max(0, clock() - s.receivedAt)
   if age < 0 or age >= window or elapsed >= budget then return false, "late" end
@@ -2427,7 +2428,7 @@ function Spam.checkExchange(a, stamp)
     if last and last.stamp == stamp then last = match.previousParry end
     if not last or last.by ~= uid or last.target ~= by or last.stamp >= stamp or stamp - last.stamp > budget then return false, "unconfirmed-return" end
   end
-  if not incoming and ((s.position - root.Position).Magnitude > own or (s.position - other.Position).Magnitude > theirs) then return false, "outbound" end
+  if not incoming and not shared then return false, "outbound" end
   local part, radius = incoming and root or other, incoming and own or theirs
   local offset = s.position - part.Position
   local velocity
@@ -2435,7 +2436,7 @@ function Spam.checkExchange(a, stamp)
     velocity = (s.position - s.previousPosition) * (1 / s.sampleInterval)
   elseif s.contact and offset.Magnitude <= radius then
     velocity = part.AssemblyLinearVelocity
-  elseif vector(s.direction) and s.direction.Magnitude > 0 and (not s.nativeFlight or s.nativeFlight.dir) then
+  elseif vector(s.direction) and s.direction.Magnitude > 0 and (not s.nativeFlight or s.nativeFlight.bufferSnapshot or s.nativeFlight.dir) then
     velocity = s.direction.Unit * s.speed
   else
     return false, "no-direction"
@@ -2456,7 +2457,7 @@ function Spam.authorize(a)
   local allowed, reason = Spam.checkExchange(a, stamp)
   if allowed then
     Spam.activeStamp = stamp
-  elseif Spam.activeStamp then
+  elseif Spam.activeStamp and reason ~= "input-busy" and reason ~= "ap-first" then
     Spam.stoppedAt, Spam.activeStamp = Spam.activeStamp, nil
   end
   return allowed, reason
@@ -2650,7 +2651,12 @@ task.spawn(function()
       ok = pcall(ability.Deflect, ability)
       fired = ok and (ability.LastDeflectCallAt ~= before or Game.lastClientClick(ability) ~= last)
     else
+      local before = known and known.LastDeflectCallAt
       ok, fired = pcall(Game.rp7Click, nil, false)
+      if known and ok and fired == false and known.LastDeflectCallAt == before then
+        ok = pcall(known.Deflect, known)
+        fired = ok and known.LastDeflectCallAt ~= before
+      end
     end
     D.manualSpamStatus = ok and fired and CONFIG.clickMethod or "input-unavailable"
     return ok and fired == true

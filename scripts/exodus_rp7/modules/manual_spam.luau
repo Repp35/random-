@@ -19,7 +19,12 @@ task.spawn(function()
       ok = pcall(ability.Deflect, ability)
       fired = ok and (ability.LastDeflectCallAt ~= before or Game.lastClientClick(ability) ~= last)
     else
+      local before = known and known.LastDeflectCallAt
       ok, fired = pcall(Game.rp7Click, nil, false)
+      if known and ok and fired == false and known.LastDeflectCallAt == before then
+        ok = pcall(known.Deflect, known)
+        fired = ok and known.LastDeflectCallAt ~= before
+      end
     end
     D.manualSpamStatus = ok and fired and CONFIG.clickMethod or "input-unavailable"
     return ok and fired == true
