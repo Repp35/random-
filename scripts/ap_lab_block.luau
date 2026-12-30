@@ -495,6 +495,8 @@ return (function()
   local loading, lockout, trainPending, timer, timerAt = false, 0, 0, nil, INF
   local lastManual, lastAbility, lastManualClick, lastTarget
   local Spam, AP = { state = {} }, {}
+  AP.enabled = true
+  Spam.manualEnabled = false
   local spamEpoch = 0
   local cosmeticWatches = {}
   local savedSwordSounds, savedWeaponVFX, savedShowAuras
@@ -609,6 +611,8 @@ return (function()
   Runtime.stop = function()
     if not running then return end
     running, queued, D.spamming = false, false, false
+    Spam.manualEnabled = false
+    if Game.uiWindow then pcall(Game.uiWindow.Destroy, Game.uiWindow) Game.uiWindow = nil end
     if Runtime.updater and Runtime.updater ~= coroutine.running() then pcall(task.cancel, Runtime.updater) end
     Runtime.updater = nil
     Runtime.cancel()
@@ -1399,88 +1403,24 @@ return (function()
     return ok, result, reason
   end
   function Game.inputFallbacks(a, previous, origin)
-    local chat = Game.chatInput
-    if not chat or not chat.Parent then
-      chat = game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
-      Game.chatInput = chat
-    end
+    local chat = Game.chatInput or game:GetService("TextChatService"):FindFirstChild("ChatInputBarConfiguration")
+    Game.chatInput = chat
     if UIS:GetFocusedTextBox() or (chat and chat.IsFocused) then return false, "keyboard-text-focused" end
-    local flight = match.sample and match.sample.flightId
-    local before, serial = a.LastDeflectCallAt, Game.pressSerial[a] or 0
-    local ready = a:IsAvailable(true)
-    local function changed() return (Game.pressSerial[a] or 0) ~= serial or a.LastDeflectCallAt ~= before or Game.lastClientClick(a) ~= previous end
-    local function safe()
-      return running
-        and mode == "match"
-        and Game.blockAbility() == a
-        and a:IsOwnerAlive()
-        and (origin == "spam" or a:IsAvailable(true))
-        and not Game.frozenUntil()
-        and not AP:missed(a)
-        and not UIS:GetFocusedTextBox()
-        and not (chat and chat.IsFocused)
-        and match.sample
-        and match.sample.flightId == flight
-        and AP:inputTargetReady(origin)
-        and not Game.nativePressGate(a, clock())
+    if not running or mode ~= "match" or Game.blockAbility() ~= a or not a:IsOwnerAlive()
+      or Game.frozenUntil() or AP:missed(a) or not AP:inputTargetReady(origin) then
+      return false, "button-gate"
     end
-    if type(a.Deflect) == "function" then
-      local ok = Game.inputAttempt("Deflect", a.Deflect, a)
-      if changed() then
-        if
-          not ok
-          and ready
-          and Game.pressObservers[a] == "hooked"
-          and (Game.pressSerial[a] or 0) == serial
-          and Game.lastClientClick(a) ~= previous
-          and a.LastDeflectCallAt ~= before
-          and type(a.SendPress) == "function"
-          and running
-          and mode == "match"
-          and not Game.frozenUntil()
-          and a:IsOwnerAlive()
-          and match.sample
-          and match.sample.flightId == flight
-          and AP:inputTargetReady(origin)
-          and not UIS:GetFocusedTextBox()
-          and not (chat and chat.IsFocused)
-        then
-          local recovered = Game.inputAttempt("SendPress (native admitted-click recovery)", a.SendPress, a, 1)
-          return recovered, recovered and nil or "native-send-error"
-        end
-        return ok, ok and nil or "native-call-error"
-      end
-      if not safe() then return false, "native-input-declined" end
-    end
-    if safe() then
-      local ok, result = Game.inputAttempt("RP7 GUI", Game.rp7Click, changed, false)
-      if changed() then return ok and result == true, ok and nil or "rp7-input-error" end
-      if not safe() then return false, "native-input-declined" end
-    end
-    if Game.desktopInput() and type(a.OnKeyDown) == "function" and safe() then
-      local key = Game.desktopKey(a)
-      if key then
-        local ok = Game.inputAttempt("OnKeyDown", a.OnKeyDown, a, { KeyCode = key, UserInputType = Enum.UserInputType.Keyboard }, false)
-        if changed() then return ok, ok and nil or "native-call-error" end
-      end
-    end
-    if safe() then
-      local ok, result, reason = Game.inputAttempt("TouchTap", Game.matchTouchTap, a, previous)
-      if changed() then return ok and result == true, reason end
-      if ok and reason ~= "touch-tap-unavailable" then return false, reason or "native-input-unobserved" end
-      if not ok then return false, "native-input-uncertain" end
-    end
-    if Game.desktopInput() and safe() then
-      local ok, result, reason = Game.inputAttempt("configured keyboard", Game.keyboardPress, a, previous)
-      return ok and result == true, reason or (not ok and "keyboard-api-error" or nil)
-    end
-    return false, "input-unavailable"
+    local before = a.LastDeflectCallAt
+    local function changed() return a.LastDeflectCallAt ~= before or Game.lastClientClick(a) ~= previous end
+    local ok, fired = Game.inputAttempt("RP7 button", Game.rp7Click, changed, false)
+    if not ok or not fired then return false, "button-unavailable" end
+    return changed(), changed() and nil or "button-input-unobserved"
   end
   function Game.resolveTransport()
     local a = Game.blockAbility()
     D.transportReady = a ~= nil and type(a.Deflect) == "function" and type(a.SendPress) == "function" and Game.clickQueue(a) ~= nil
     if D.transportReady then Game.bindPressObserver(a) end
-    D.matchTransport, D.requestedCps = "native input fallbacks", CONFIG.spamCps
+    D.matchTransport, D.requestedCps = "RP7 button", CONFIG.spamCps
     return D.transportReady
   end
   function Game.clickQueue(a)
@@ -1506,11 +1446,10 @@ return (function()
   end
   function Game.deflect(a, origin, fierce)
     if mode == "training" then
-      if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return false end
       local now = clock()
       if now < AP:clickReadyAt(nil) then return false, "ap-click-gap" end
+      if not Game.rp7Click(nil, false) then return false, "button-unavailable" end
       AP.lastClickAt = now
-      tap:Fire()
       return true
     end
     if not running or not a or Game.blockAbility() ~= a then return false end
@@ -2237,7 +2176,6 @@ return (function()
     local b = budgets[mode]
     local at
     if training then
-      if not tap or not tap.Parent or not tap:IsA("BindableEvent") then return end
       at = max(now, b.last + CONFIG.trainGap, lockout, trainPending, AP:clickReadyAt(nil))
     else
       if f ~= match or Game.observeMatch() ~= true or not a or (type(a.IsOwnerAlive) == "function" and not a:IsOwnerAlive()) then return end
@@ -2261,7 +2199,7 @@ return (function()
     local ok, result, reason
     if training then
       ok, result, reason = pcall(Game.deflect, a)
-      D.trainingTransport = "TouchTap"
+      D.trainingTransport = "RP7 button"
       if ok and result then trainPending = now + T.MissCooldown end
     else
       ok, result, reason = pcall(Game.deflect, a)
@@ -2315,6 +2253,7 @@ return (function()
     AP.prediction = nil
     D.predictedTarget, D.effectiveTarget = nil, workspace:GetAttribute("GameBallTarget")
     D.predictionEvidence, D.predictionSelection, D.predictionStatus = nil, nil, "not-evaluated"
+    if not AP.enabled then D.status = "auto parry desativado" Runtime.cancel() return end
     local chosen, zone = Game.choose()
     D.mode = chosen or "idle"
     if chosen ~= mode or zone ~= area then
@@ -2637,6 +2576,43 @@ return (function()
   for _, who in ipairs(Players:GetPlayers()) do
     Game.watchCosmetics(who)
   end
+
+  -- ExodusUI: one persistent worker; the floating mini and menu share state.
+  task.spawn(function()
+    while running do
+      if Spam.manualEnabled then
+        local ok, fired = pcall(Game.rp7Click, nil, false)
+        D.manualSpamStatus = ok and fired and "button" or "button-unavailable"
+        task.wait(1 / max(1, CONFIG.spamCps))
+      else
+        task.wait(0.05)
+      end
+    end
+  end)
+  task.spawn(function()
+    local ok, err = pcall(function()
+      local source = httpGet("https://raw.githubusercontent.com/Repp35/ExodusUI/main/dist/main.luau")
+      local chunk, compileError = loadstring(source)
+      assert(chunk, compileError)
+      local ui = chunk()
+      if not running then return end
+      local window = ui:CreateWindow({ Title = "AP Lab Block" })
+      Game.uiWindow = window
+      window:AddToggle("AutoParry", { Title = "Auto Parry", Default = true, Callback = function(value)
+        AP.enabled = value == true
+        Runtime.queue()
+      end })
+      window:AddToggle("ManualSpam", { Title = "Manual Spam", Default = false, Callback = function(value)
+        Spam.manualEnabled = value == true
+      end })
+      window:AddSlider("SpamCPS", { Title = "Spam CPS", Default = CONFIG.spamCps, Min = 1, Max = 1000, Step = 1, Suffix = "CPS", Callback = function(value)
+        if finite(value) then CONFIG.spamCps = clamp(value, 1, 1000) end
+      end })
+      local mini = window:AddMini("ManualSpamMini", { Title = "Spam", Shape = "panel", Bind = "ManualSpam", Config = false })
+      mini:Show()
+    end)
+    if not ok then D.uiError = tostring(err) Runtime.report(err) end
+  end)
 
   -- startup
   env.AutoParryLabDiagnostics = function()
