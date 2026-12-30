@@ -1,0 +1,16 @@
+config.luau
+helpers.luau
+flights.luau
+trajectory.luau
+context.luau
+scheduler.luau
+gameinfo.luau
+click_method.luau
+telemetry.luau
+returns.luau
+auto_parry.luau
+auto_spam.luau
+runtime.luau
+manual_spam.luau
+interface.luau
+startup.luau
