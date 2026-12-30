@@ -49,6 +49,9 @@ local CONFIG = {
   naturalLead = 0.035,
   apWindowFactorMax = 0.4,
   auxWindowFactor = 0.45,
+  targetPredictionMaxAge = 0.10,
+  targetPredictionAngleGap = 0.06,
+  targetPredictionDistanceGap = 2,
 }
 
 -- helpers
@@ -74,6 +77,78 @@ local function path(p, names)
   return p
 end
 local function remote(r) return r and r.Parent and (r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent")) end
+
+-- target-prediction-core: begin
+-- Input is an observed roster, not an authoritative copy of server state.  A
+-- decision is returned only when camera selection and Spatial Awareness's
+-- nearest-target selection agree; otherwise the caller must use the server.
+local function selectPredictedTarget(casterId, roster, teamGame, cameraPosition, cameraDirection)
+  if not vector(cameraPosition) or not vector(cameraDirection) or cameraDirection.Magnitude < 0.5 then return nil, "camera" end
+  local caster
+  for _, entry in ipairs(roster) do
+    if entry.id == casterId then caster = entry break end
+  end
+  if not caster or not vector(caster.position) or (teamGame and caster.team == nil) then return nil, "caster" end
+  local aim, nearest, aimScore, nextAim, nearDistance, nextNear = nil, nil, -INF, -INF, INF, INF
+  local aimSeal, nearSeal, aimSealCount, nearSealCount = nil, nil, 0, 0
+  local direction = cameraDirection.Unit
+  for _, entry in ipairs(roster) do
+    if not finite(entry.id) or not vector(entry.position) or (teamGame and entry.team == nil) then return nil, "roster" end
+    if entry.id ~= casterId and (not teamGame or entry.team ~= caster.team) then
+      local distance = (entry.position - caster.position).Magnitude
+      if not finite(distance) then return nil, "distance" end
+      if distance < nearDistance then
+        nearest, nearDistance, nextNear = entry, distance, nearDistance
+      elseif distance < nextNear then
+        nextNear = distance
+      end
+      if not teamGame and entry.sealed then
+        nearSeal, nearSealCount = entry, nearSealCount + 1
+      end
+      if not entry.cloaked then
+        local ray = entry.position - cameraPosition
+        if ray.Magnitude < 0.001 then return nil, "camera-overlap" end
+        local score = direction:Dot(ray.Unit)
+        if not finite(score) then return nil, "camera" end
+        if score > aimScore then
+          aim, aimScore, nextAim = entry, score, aimScore
+        elseif score > nextAim then
+          nextAim = score
+        end
+        if entry.sealed then aimSeal, aimSealCount = entry, aimSealCount + 1 end
+      end
+    end
+  end
+  if aimSealCount > 1 or nearSealCount > 1 then return nil, "multiple-seals" end
+  if aimSeal then
+    aim = aimSeal
+  elseif aim and nextAim > -INF and aimScore - nextAim < CONFIG.targetPredictionAngleGap then
+    return nil, "camera-ambiguous"
+  end
+  if nearSeal then
+    nearest = nearSeal
+  elseif nearest and nextNear < INF and nextNear - nearDistance < CONFIG.targetPredictionDistanceGap then
+    return nil, "distance-ambiguous"
+  end
+  -- The ordinary path falls back to nearest if no camera candidate exists.
+  aim = aim or nearest
+  if not aim or not nearest or aim.id ~= nearest.id then return nil, "selection-disagrees" end
+  return aim.id, aimSeal and "dark-seal-and-nearest" or "camera-and-nearest"
+end
+
+-- A sent click remains reserved while the official target catches up.  Flight
+-- attributes can arrive before target attributes, so a flight change alone
+-- is not evidence that the prediction was wrong.
+local function predictionTransition(attempt, now, officialTarget, sample)
+  if not attempt then return "none" end
+  if now > attempt.expires then return "expired" end
+  if officialTarget ~= attempt.sourceTarget and officialTarget ~= attempt.target then return "contradicted" end
+  if sample and officialTarget == attempt.target and sample.targetId == attempt.target and sample.serverTime >= attempt.sourceStamp then
+    return "confirmed"
+  end
+  return "pending"
+end
+-- target-prediction-core: end
 
 -- flights
 local function feed() return { epoch = 0, floor = -INF, spent = false, shots = {} } end
@@ -374,7 +449,7 @@ return (function()
   local Runtime = {}
   local D = {
     spamMotorReady = true,
-    version = "10.1.1-FlightReset",
+    version = "10.2.0-TargetPrediction",
     phase = "loading",
     modules = {},
     matchReady = false,
@@ -774,7 +849,7 @@ return (function()
     local radius = knownRadius or Game.rawRange(who)
     return radius > base and Game.deflectModule and Game.deflectModule.IsCloseRally(who, radius) and base or radius
   end
-  function Game.deflectWindow(speed, training, _)
+  function Game.deflectWindow(speed, training, _, who)
     if training then
       if type(T.GetBlockWindow) == "function" then return T.GetBlockWindow(speed) end
       return T.WindowSlow + (T.WindowFast - T.WindowSlow) * clamp((speed - T.BaseSpeed) / max(1, T.MaxSpeed - T.BaseSpeed), 0, 1)
@@ -783,16 +858,19 @@ return (function()
     local base, cap = Game.baseSpeed or T.BaseSpeed, Game.maxSpeed or T.MaxSpeed
     local ratio = clamp((speed - base) / max(1, cap - base), 0, 1)
     local window = 0.85 + (0.2 - 0.85) * ratio
-    if gameBall and gameBall:IsInClash(player) then window = gameBall:ApplyClashPressure(max(window, gameBall:GetClashMinWindow(speed)), player) end
+    who = who or player
+    if gameBall and gameBall:IsInClash(who) then window = gameBall:ApplyClashPressure(max(window, gameBall:GetClashMinWindow(speed)), who) end
     return max(0, window)
   end
   function Game.restartFlight(s, reason)
+    local predictedAttempt = AP.predictionAttempt and AP.attempt
+      and AP.attempt.call == AP.predictionAttempt.call and AP.attempt or nil
     match.epoch, match.spent, match.shot = match.epoch + 1, false, nil
     match.blockedFlight, match.redirectFlight = nil, nil
     match.fierceFlight, match.fierceUsedFlight = nil, nil
     match.departureFloor, match.cache, match.forecast = nil, nil, nil
     match.incomingAt = s.targetId == uid and clock() or nil
-    AP.targetLatched, AP.attempt, AP.missReceipt = false, nil, nil
+    AP.targetLatched, AP.attempt, AP.missReceipt = false, predictedAttempt, nil
     D.missLockout, D.missSource = false, nil
     Spam.state.lastRequestFlight = nil
     S.newFlights = S.newFlights + 1
@@ -1105,7 +1183,11 @@ return (function()
     end
     local wrapper = function(self, value, ...)
       Game.pressSerial[self] = (Game.pressSerial[self] or 0) + 1
-      return finish(self, value, original(self, value, ...))
+      local camera = value == 1 and workspace.CurrentCamera and workspace.CurrentCamera.CFrame or nil
+      local results = table.pack(original(self, value, ...))
+      finish(self, value)
+      if value == 1 and AP.attempt and AP.attempt.call == self.LastDeflectCallAt then AP.attempt.camera = camera end
+      return table.unpack(results, 1, results.n)
     end
     local ok, reason = pcall(function() a.SendPress = wrapper end)
     if ok then
@@ -1339,7 +1421,7 @@ return (function()
         and not (chat and chat.IsFocused)
         and match.sample
         and match.sample.flightId == flight
-        and (origin == "illusion" or Game.targetConfirmed(match, uid))
+        and AP:inputTargetReady(origin)
         and not Game.nativePressGate(a, clock())
     end
     if type(a.Deflect) == "function" then
@@ -1359,7 +1441,7 @@ return (function()
           and a:IsOwnerAlive()
           and match.sample
           and match.sample.flightId == flight
-          and (origin == "illusion" or Game.targetConfirmed(match, uid))
+          and AP:inputTargetReady(origin)
           and not UIS:GetFocusedTextBox()
           and not (chat and chat.IsFocused)
         then
@@ -1440,7 +1522,7 @@ return (function()
     if AP:missed(a) then return false end
     if origin == "illusion" then
       if not a:IsOwnerAlive() or not a:IsAvailable(true) then return false end
-    elseif origin ~= "spam" and not AP:pressReady(a) then
+    elseif origin ~= "spam" and not AP:pressReady(a, origin == "prediction") then
       return false
     end
     if Game.inputBusy then return false, "input-busy" end
@@ -1515,6 +1597,236 @@ return (function()
     end
     return list
   end
+
+  -- target-prediction-integration: begin
+  -- Keep the speculative target separate from replicated game state.  The
+  -- source snapshot remains authoritative for every other consumer.
+  Game.predictionAnimations = { ids = {}, nextRefresh = 0 }
+  function Game.predictionBlock(who, now, window)
+    local char = who and who.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return nil end
+    local cache = Game.predictionAnimations
+    if now >= cache.nextRefresh then
+      cache.nextRefresh = now + 2
+      table.clear(cache.ids)
+      local folder = path(RS, "Animations/Deflect")
+      if folder then
+        for _, item in ipairs(folder:GetDescendants()) do
+          if item:IsA("Animation") and item.AnimationId ~= "" and (item.Name == "BlockStart" or item.Name == "BlockLoop" or item.Name == "Parry") then
+            cache.ids[item.AnimationId] = item.Name
+          end
+        end
+      end
+    end
+    local ok, tracks = pcall(animator.GetPlayingAnimationTracks, animator)
+    if not ok or type(tracks) ~= "table" then return nil end
+    local result
+    for _, track in ipairs(tracks) do
+      local animation = track.Animation
+      local kind = animation and (cache.ids[animation.AnimationId] or animation.Name)
+      local speed, position = abs(track.Speed), track.TimePosition
+      if finite(speed) and speed > 0.01 and finite(position) and position >= 0 then
+        local age = position / speed
+        if kind == "Parry" and age <= 0.15 then return "parry", age end
+        if (kind == "BlockStart" or kind == "BlockLoop") and age <= min(window, 0.25) then
+          result = { kind, age }
+        end
+      end
+    end
+    if result then return result[1], result[2] end
+  end
+
+  function AP.predictionRoster(caster, teamGame)
+    if not Game.roster or type(Game.roster.CGetAlivePlayers) ~= "function" then return nil, "roster-unavailable" end
+    local ok, list = pcall(Game.roster.CGetAlivePlayers, Game.roster)
+    if not ok or type(list) ~= "table" then return nil, "roster-unavailable" end
+    local entries, seen, objects = {}, {}, {}
+    for _, who in ipairs(list) do
+      local id, char = who.UserId, who.Character
+      local part = char and child(char, "HumanoidRootPart")
+      local team = who:GetAttribute("PlayerTeam")
+      if not finite(id) or seen[id] or not part or not vector(part.Position) or (teamGame and team == nil) then
+        return nil, "roster-incomplete"
+      end
+      seen[id], objects[id] = true, who
+      entries[#entries + 1] = {
+        id = id,
+        position = part.Position,
+        team = team,
+        cloaked = who:GetAttribute("IsCloaked") == true,
+        sealed = who:GetAttribute("DarkSealed") == true,
+      }
+    end
+    if not caster or not seen[caster.UserId] or not seen[uid] then return nil, "roster-incomplete" end
+    return entries, nil, objects
+  end
+
+  function AP.predictionBall(s, targetRoot, age)
+    if not H or not s.nativeFlight or age < -0.02 or age > CONFIG.targetPredictionMaxAge then return nil end
+    local state = { p = s.position, native = table.clone(s.nativeFlight) }
+    local velocity = targetRoot.AssemblyLinearVelocity
+    if not vector(velocity) then return nil end
+    local elapsed = 0
+    age = max(age, 0)
+    while elapsed < age - 0.000001 do
+      local dt = min(CONFIG.step, age - elapsed)
+      elapsed = elapsed + dt
+      local goal = targetRoot.Position - velocity * max(0, age - elapsed)
+      step(state, dt, goal, H)
+      if not vector(state.p) then return nil end
+    end
+    return state.p
+  end
+
+  function AP.computePrediction(now)
+    local s = match.sample
+    local official = workspace:GetAttribute("GameBallTarget")
+    local currentFlight = workspace:GetAttribute("GameBallFlight")
+    local data = child(workspace, "BallData")
+    if mode ~= "match" or not s or not root or not data or data:GetAttribute("Frozen") == true or Game.frozenUntil() then return nil, "frozen-or-unavailable" end
+    if workspace:GetAttribute("MatchStatus") ~= (Game.enum and Game.enum.InGame or 6) then return nil, "match-ended" end
+    if not finite(official) or official == 0 or s.targetId ~= official or not finite(currentFlight) or s.flightId ~= currentFlight then return nil, "target-or-flight-conflict" end
+    if s.locked or s.teleported or s.bounced or s.possessed or (s.bouncesLeft or 0) > 0 or s.speed <= 0 then return nil, "trajectory-invalid" end
+    if workspace:GetAttribute("BallBounceMode") == true or AP.pendingPull(now) or next(Game.illusionShots) ~= nil then return nil, "redirect-uncertain" end
+    local age = Game.server() - s.serverTime
+    if not Game.fresh(s, now, Game.server()) or age < -0.02 or age > CONFIG.targetPredictionMaxAge then return nil, "snapshot-stale" end
+    local lastParryAt = workspace:GetAttribute("LastParryAt")
+    if finite(lastParryAt) and lastParryAt > s.serverTime then return nil, "snapshot-before-parry" end
+    local rep = Game.rep
+    local sync = rep and rep.hasState == true and finite(rep.lastSeq) and finite(s.nativeSeq)
+      and (rep.lastSeq - s.nativeSeq) % 65536 <= 32768 and rep.syncData
+    if sync and (sync.Locked or (finite(sync.TargetPlayerID) and sync.TargetPlayerID ~= official)) then return nil, "native-conflict" end
+    local gameMode = workspace:GetAttribute("CurGamemode")
+    if gameMode ~= -1 and gameMode ~= 0 and gameMode ~= 1 and gameMode ~= 2 and gameMode ~= 3
+      and gameMode ~= 4 and gameMode ~= 6 and gameMode ~= 7 and gameMode ~= 8 then
+      return nil, "unsupported-gamemode"
+    end
+    local teamGame = gameMode == 1 or gameMode == 2
+    local incoming = official ~= uid
+    local caster = incoming and Game.opponent(official) or player
+    local casterRoot = caster and child(caster.Character, "HumanoidRootPart")
+    if not casterRoot or not vector(casterRoot.Position) then return nil, "caster-unavailable" end
+    if not incoming and (not AP.attempt or now >= AP.attempt.untilAt or AP.attempt.flightId ~= s.flightId) then return nil, "local-block-unavailable" end
+    -- Reject distant incoming players before examining every candidate.
+    if incoming then
+      local localRadius, opponentRadius = Game.range(player), Game.range(caster)
+      local localWindow = Game.deflectWindow(s.speed, false, nil, player)
+      local opponentWindow = Game.deflectWindow(s.speed, false, nil, caster)
+      if not finite(localRadius) or not finite(opponentRadius) or not finite(localWindow) or not finite(opponentWindow)
+        or localRadius <= 0 or opponentRadius <= 0 or localWindow <= 0 or opponentWindow <= 0 then return nil, "range-unavailable" end
+      local overlap = localRadius + s.speed * (localWindow * 0.4 + max(0, ping)) + opponentRadius + s.speed * opponentWindow
+      if (root.Position - casterRoot.Position).Magnitude > overlap then return nil, "radii-separated" end
+    end
+    local entries, rosterError, objects = AP.predictionRoster(caster, teamGame)
+    if not entries then return nil, rosterError end
+    local camera
+    if incoming then camera = caster:GetAttribute("CamCFrame") else camera = AP.attempt.camera end
+    if typeof(camera) ~= "CFrame" or not vector(camera.Position) or not vector(camera.LookVector) then return nil, "camera-unavailable" end
+    local cameraPosition = (camera.Position - casterRoot.Position).Magnitude <= 64 and camera.Position or casterRoot.Position
+    local target, selection = selectPredictedTarget(caster.UserId, entries, teamGame, cameraPosition, camera.LookVector)
+    if not target then return nil, selection end
+    if (incoming and target ~= uid) or (not incoming and target == uid) then return nil, "other-target" end
+    if not incoming then
+      local liveCamera = workspace.CurrentCamera and workspace.CurrentCamera.CFrame
+      if typeof(liveCamera) ~= "CFrame" or not vector(liveCamera.Position) or not vector(liveCamera.LookVector) then return nil, "camera-unavailable" end
+      local livePosition = (liveCamera.Position - casterRoot.Position).Magnitude <= 64 and liveCamera.Position or casterRoot.Position
+      local liveTarget = selectPredictedTarget(caster.UserId, entries, teamGame, livePosition, liveCamera.LookVector)
+      if liveTarget ~= target then return nil, "camera-changed" end
+    end
+    local other = incoming and caster or objects[target]
+    local otherRoot = other and child(other.Character, "HumanoidRootPart")
+    if not otherRoot or not vector(otherRoot.Position) then return nil, "other-unavailable" end
+    local ownRadius, otherRadius = Game.range(player), Game.range(other)
+    local ownWindow = Game.deflectWindow(s.speed, false, nil, player)
+    local otherWindow = Game.deflectWindow(s.speed, false, nil, other)
+    if not finite(ownRadius) or not finite(otherRadius) or not finite(ownWindow) or not finite(otherWindow)
+      or ownRadius <= 0 or otherRadius <= 0 or ownWindow <= 0 or otherWindow <= 0 then return nil, "range-unavailable" end
+    local ownFull = ownRadius + s.speed * (ownWindow * 0.4 + max(0, ping))
+    local otherFull = otherRadius + s.speed * otherWindow
+    if (root.Position - otherRoot.Position).Magnitude > ownFull + otherFull then return nil, "radii-separated" end
+    local ballPosition = AP.predictionBall(s, casterRoot, age)
+    if not ballPosition then return nil, "ball-estimate-unavailable" end
+    local casterRadius = incoming and otherRadius or ownRadius
+    local casterDistance = (ballPosition - casterRoot.Position).Magnitude
+    local ownDistance = (ballPosition - root.Position).Magnitude
+    if casterDistance > casterRadius or (incoming and ownDistance > ownFull) then return nil, "ball-out-of-range" end
+    local toward = casterRoot.Position - s.position
+    if toward.Magnitude > 0.001 and (s.direction.Magnitude < 0.001 or s.direction.Unit:Dot(toward.Unit) <= 0.25) then
+      return nil, "ball-not-approaching"
+    end
+    local animation, animationAge
+    if incoming then
+      animation, animationAge = Game.predictionBlock(caster, now, otherWindow)
+      if not animation then return nil, "block-not-observed" end
+    else
+      local localAnimation, localAge = Game.predictionBlock(caster, now, ownWindow)
+      animation, animationAge = localAnimation or "local-press", localAnimation and localAge or now - AP.attempt.call
+    end
+    return {
+      direction = incoming and "incoming" or "outgoing",
+      target = target,
+      sourceTarget = official,
+      sourceFlight = s.flightId,
+      sourceStamp = s.serverTime,
+      observedAt = now,
+      animation = animation,
+      animationAge = animationAge,
+      selection = selection,
+      ownDistance = ownDistance,
+      casterDistance = casterDistance,
+      ownFullRadius = ownFull,
+      otherFullRadius = otherFull,
+    }
+  end
+
+  function AP.refreshPrediction(now)
+    local ok, candidate, reason = pcall(AP.computePrediction, now)
+    if not ok then
+      D.predictionError = tostring(candidate)
+      candidate, reason = nil, "prediction-error"
+    else
+      D.predictionError = nil
+    end
+    AP.prediction = candidate
+    D.predictionStatus = candidate and candidate.direction or reason
+    D.predictedTarget = candidate and candidate.target or nil
+    D.effectiveTarget = candidate and candidate.target or workspace:GetAttribute("GameBallTarget")
+    D.predictionEvidence = candidate and candidate.animation or nil
+    D.predictionSelection = candidate and candidate.selection or nil
+    return candidate
+  end
+  function AP:predictionValid()
+    local prior = self.prediction
+    if not prior or prior.direction ~= "incoming" then return false end
+    local current = AP.refreshPrediction(clock())
+    return current ~= nil and current.direction == "incoming" and current.target == uid
+      and current.sourceTarget == prior.sourceTarget and current.sourceFlight == prior.sourceFlight
+  end
+  function AP:inputTargetReady(origin)
+    return origin == "illusion" or Game.targetConfirmed(match, uid) or (origin == "prediction" and self:predictionValid())
+  end
+
+  function AP.reconcilePrediction(now)
+    local attempt = AP.predictionAttempt
+    if not attempt or not attempt.sent then return end
+    local transition = predictionTransition(attempt, now, workspace:GetAttribute("GameBallTarget"), match.sample)
+    D.predictionResolution = transition
+    if transition == "confirmed" then
+      local s = match.sample
+      local shot = reserve(match, attempt.at, attempt.serverAt)
+      shot.flightId, shot.predicted = s.flightId, true
+      match.blockedFlight, AP.targetLatched = s.flightId, true
+      if AP.attempt and AP.attempt.call == attempt.call then AP.attempt.flightId = s.flightId end
+      S.predictionConfirmations = (S.predictionConfirmations or 0) + 1
+      AP.predictionAttempt = nil
+    elseif transition ~= "pending" then
+      S.predictionRejections = (S.predictionRejections or 0) + 1
+      AP.predictionAttempt = nil
+    end
+  end
+  -- target-prediction-integration: end
   function AP.manifest(caster)
     if not running or mode ~= "match" then return end
     local id, best, nextBest = nil, INF, INF
@@ -1703,6 +2015,8 @@ return (function()
   end
   function Game.resetMatch()
     AP.pull = nil
+    AP.prediction, AP.predictionAttempt = nil, nil
+    D.predictedTarget, D.effectiveTarget, D.predictionStatus = nil, nil, nil
     table.clear(Game.illusionShots)
     AP.lastClickAt, AP.targetLatched = nil, false
     AP.attempt, AP.missReceipt = nil, nil
@@ -1737,6 +2051,7 @@ return (function()
       call = call,
       flightId = match.sample and match.sample.flightId,
       untilAt = call + self:window(),
+      camera = workspace.CurrentCamera and workspace.CurrentCamera.CFrame or nil,
     }
   end
   function AP:missed(a)
@@ -1864,7 +2179,7 @@ return (function()
     local receipt = self.missReceipt
     return self:missed(a) and not receipt.attempted and a:IsOwnerAlive() and (receipt.source == "window-expired" or receipt.nonfatal == true)
   end
-  function AP:pressReady(a)
+  function AP:pressReady(a, predicted)
     local reason
     if not running or not a or Game.blockAbility() ~= a or not a:IsOwnerAlive() then
       reason = "owner-unavailable"
@@ -1876,11 +2191,44 @@ return (function()
       reason = "illusion-frozen"
     elseif AP.pendingPull(clock()) and AP.pull.id ~= uid then
       reason = "manifest-redirect"
-    elseif not self:targetConfirmed(match) then
+    elseif not self:targetConfirmed(match) and not (predicted and self:predictionValid()) then
       reason = "target-unconfirmed"
     end
     D.lastPressGateReason = reason
     return reason == nil
+  end
+  function AP.dispatchPredicted(candidate, a)
+    if not candidate or candidate.direction ~= "incoming" or AP.predictionAttempt or not AP:pressReady(a, true) then return false end
+    local now = clock()
+    local readyAt = AP:clickReadyAt(a)
+    if now < readyAt then
+      Runtime.schedule(readyAt)
+      return false
+    end
+    local attempt = {
+      at = now,
+      serverAt = Game.server(),
+      expires = now + clamp(ping * 3 + jitter * 4 + Game.frameBudget() * 3, 0.25, 1),
+      sourceTarget = candidate.sourceTarget,
+      sourceFlight = candidate.sourceFlight,
+      sourceStamp = candidate.sourceStamp,
+      target = candidate.target,
+      sent = false,
+    }
+    AP.predictionAttempt = attempt
+    D.decisionReadyAt = now
+    local ok, result, reason = pcall(Game.deflect, a, "prediction")
+    if not ok or result ~= true then
+      if AP.predictionAttempt == attempt then AP.predictionAttempt = nil end
+      if not ok then Runtime.report(result) end
+      D.predictionResolution = reason or "input-declined"
+      return false
+    end
+    attempt.sent, attempt.call = true, a.LastDeflectCallAt
+    lastManual, lastAbility, lastManualClick = a.LastDeflectCallAt, a, Game.lastClientClick(a)
+    S.calls, S.predictionCalls = S.calls + 1, (S.predictionCalls or 0) + 1
+    D.predictionResolution, D.status = "pending", "defesa antecipada solicitada"
+    return true
   end
   function AP.dispatch(f, a, impactAt)
     if f.red ~= true or not running then return end
@@ -1964,10 +2312,15 @@ return (function()
   end
   function AP.evaluate()
     local now = clock()
+    AP.prediction = nil
+    D.predictedTarget, D.effectiveTarget = nil, workspace:GetAttribute("GameBallTarget")
+    D.predictionEvidence, D.predictionSelection, D.predictionStatus = nil, nil, "not-evaluated"
     local chosen, zone = Game.choose()
     D.mode = chosen or "idle"
     if chosen ~= mode or zone ~= area then
       mode, area, active = chosen, zone, nil
+      AP.prediction, AP.predictionAttempt = nil, nil
+      D.predictedTarget, D.effectiveTarget, D.predictionStatus = nil, nil, nil
       AP.targetLatched = false
       AP.attempt, AP.missReceipt = nil, nil
       Runtime.cancel()
@@ -1982,6 +2335,7 @@ return (function()
     if mode == "match" then
       red = Game.readMatch()
       Game.observeParry()
+      AP.reconcilePrediction(now)
       f, a = match, Game.blockAbility()
       if not a then
         AP.pause("native match ability unavailable")
@@ -1989,6 +2343,8 @@ return (function()
       end
       local frozenUntil = Game.frozenUntil()
       if frozenUntil then
+        AP.prediction, D.predictedTarget = nil, nil
+        D.effectiveTarget, D.predictionStatus = workspace:GetAttribute("GameBallTarget"), "illusion-frozen"
         AP.pause("congelado por ilusao", now + max(0, frozenUntil - Game.server()))
         return
       end
@@ -2022,11 +2378,17 @@ return (function()
         end
       end
       active = f
+      local candidate = AP.refreshPrediction(now)
       if f.spent or (f.sample and f.blockedFlight == f.sample.flightId) then
         AP.pause("aguardando nova trajetoria")
         return
       end
+      if AP.predictionAttempt then
+        AP.pause("aguardando confirmacao do alvo previsto")
+        return
+      end
       if red ~= true then
+        if candidate and candidate.direction == "incoming" and AP.dispatchPredicted(candidate, a) then return end
         AP.pause("aguardando alvo")
         return
       end
@@ -2300,6 +2662,17 @@ return (function()
       abilitySource = D.abilitySource,
       abilityQueryStatus = D.abilityQueryStatus,
       targetGate = D.targetGate,
+      officialTarget = workspace:GetAttribute("GameBallTarget"),
+      effectiveTarget = D.effectiveTarget,
+      predictedTarget = D.predictedTarget,
+      predictionStatus = D.predictionStatus,
+      predictionEvidence = D.predictionEvidence,
+      predictionSelection = D.predictionSelection,
+      predictionResolution = D.predictionResolution,
+      predictionError = D.predictionError,
+      predictionCalls = S.predictionCalls or 0,
+      predictionConfirmations = S.predictionConfirmations or 0,
+      predictionRejections = S.predictionRejections or 0,
       matchStatus = workspace:GetAttribute("MatchStatus"),
       lives = player:GetAttribute("Lives"),
       nativeRepState = Game.rep and Game.rep.hasState,
@@ -2395,3 +2768,4 @@ return (function()
   end)
   return Runtime.stop
 end)()
+
