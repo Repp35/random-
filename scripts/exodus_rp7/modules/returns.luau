@@ -42,6 +42,7 @@ function AP.readBlock(track)
     local first, second = Game.rp7BlockButtons()
     AP.hint.first, AP.hint.second = first, second
   end
+  if Spam.opponentId then Spam.recheck() end
   if candidate == player and Spam.enabled and Spam.tryBlock then Spam.tryBlock(AP.hint) end
 end
 function AP.blockHint(track)

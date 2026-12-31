@@ -118,9 +118,31 @@ Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(func
 end))
 Runtime.track(workspace:GetAttributeChangedSignal("ClashHits"):Connect(Game.queueEvaluation))
 Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Game.queueEvaluation))
+function Spam.bindViews(who, camera)
+  if who == Spam.boundWho and camera == Spam.boundCamera then return end
+  Spam.boundWho, Spam.boundCamera = who, camera
+  Runtime.bind("as-view", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Spam.recheck)
+  Runtime.bind("as-remote", who, who and who:GetAttributeChangedSignal("CamCFrame"), Spam.recheck)
+  Runtime.bind("as-dash", who, who and who:GetAttributeChangedSignal("IsDashing"), Spam.recheck)
+  Runtime.bind("as-dark", who, who and who:GetAttributeChangedSignal("DarkSealed"), Spam.recheck)
+end
+Runtime.track(player:GetAttributeChangedSignal("IsDashing"):Connect(Spam.recheck))
+Runtime.track(player:GetAttributeChangedSignal("DarkSealed"):Connect(Spam.recheck))
+Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(Spam.recheck))
+Runtime.track(Run.PostSimulation:Connect(function()
+  if Spam.opponentId and root and Spam.dashPart then
+    local a = Game.blockAbility()
+    if a and Spam.dashRisk(a, Spam.dashWho, Spam.dashPart, workspace:GetAttribute("GameBallTarget")) then
+      Spam.stopExchange("dash-return")
+    end
+  end
+end))
 function Game.bindSpamExitSignals()
   local data = child(workspace, "BallData")
-  Runtime.bind("spam-frozen", data, data and data:GetAttributeChangedSignal("Frozen"), Game.queueEvaluation)
+  Runtime.bind("spam-frozen", data, data and data:GetAttributeChangedSignal("Frozen"), function()
+    Spam.recheck()
+    Game.queueEvaluation()
+  end)
 end
 Game.bindSpamExitSignals()
 Runtime.track(workspace.ChildAdded:Connect(function(object)

@@ -75,7 +75,7 @@ function Spam.checkExchange(a, stamp, hint)
   local leg = max(0, span - own - theirs) / s.speed
   local margin = jitter + Game.frameBudget()
   if not finite(span) or not finite(budget) or 2 * leg + margin >= budget then return false, "separation" end
-  if player:GetAttribute("DarkSealed") or who:GetAttribute("DarkSealed") then return false, "dark-seal" end
+  if Spam.frozen() then return false, "ball-frozen" end
   if hint and delta:Dot(drift) > 0 and not shared then return false, "opening" end
   if leg > 0 and not hint then
     if not incoming or delta:Dot(drift) > 0 then return false, "opening" end
@@ -111,23 +111,134 @@ function Spam.checkExchange(a, stamp, hint)
   local roster, camera = AP.roster(), workspace.CurrentCamera
   if Spam.activeAim(player, root, camera and camera.CFrame, roster) ~= who then return false, "local-aim" end
   if Spam.activeAim(who, other, Game.getData(who, "CamCFrame", nil), roster) ~= player then return false, "remote-aim" end
+  if hint and Spam.dashRisk(a, who, other, s.targetId, true) then return false, "dash-return" end
   return true, incoming and "incoming" or "return"
 end
 function Spam.activeAim(who, part, view, roster)
   local selected = Spam.aimedAt(who, part, view, roster)
-  if not selected then return nil end
+  if not selected or selected:GetAttribute("DarkSealed") == true then return selected end
   local origin = (view.Position - part.Position).Magnitude > 64 and part.Position or view.Position
   local char = selected and selected.Character
   local target = char and child(char, "HumanoidRootPart")
   if target and (target.Position - origin):Dot(view.LookVector) < 0 then return nil end
   return selected
 end
+function Spam.frozen()
+  local data = child(workspace, "BallData")
+  return data and data:GetAttribute("Frozen") == true
+end
+
+function Spam.dashVelocity(who, part)
+  if who == player and Game.client and Game.client.Abilities then
+    for _, ability in pairs(Game.client.Abilities) do
+      if type(ability) == "table" and ability.DashRoot == part and vector(ability.MoveDir) then
+        return ability.MoveDir * 120
+      end
+    end
+  end
+  local v = part.AssemblyLinearVelocity
+  if not vector(v) then return nil end
+  local speed = v.Magnitude
+  if speed > 0 and speed <= 121 and (Game.getData(who, "IsDashing", false) == true or math.abs(speed - 120) <= 1) then
+    return v
+  end
+end
+
+function Spam.dashRisk(a, who, part, target, preview)
+  local mine, theirs = Spam.dashVelocity(player, root), Spam.dashVelocity(who, part)
+  local now = clock()
+  if not preview then
+    Spam.myDash = mine and (Spam.myDash or now) or nil
+    Spam.theirDash = theirs and (Spam.theirDash or now) or nil
+  end
+  if not mine and not theirs then return false end
+  local s = match.sample
+  if not s or s.targetId ~= target or s.pendingFrom or s.unaligned or s.bounced or s.speed <= 0
+    or not Game.targetConfirmed(match, target) then return false end
+  local t1 = mine and max(0, 0.2 - (now - (Spam.myDash or now))) or 0
+  local t2 = theirs and max(0, 0.2 - (now - (Spam.theirDash or now))) or 0
+  if max(t1, t2) <= 0 then return false end
+  local finish = mine and root.Position + mine * t1 or root.Position
+  local enemy = theirs and part.Position + theirs * t2 or part.Position
+  local span = (finish - enemy).Magnitude
+  if span <= (root.Position - part.Position).Magnitude then return false end
+  local own, other = Game.range(player, nil, a), Game.range(who)
+  local gap = span - own - other
+  if gap <= 0 then return false end
+  local net, step = Game.apPing or ping, Game.frameBudget()
+  local age = max(0, Game.server() - s.serverTime)
+  local bonus = Game.game and Game.game.GetSpeedOnDeflect and Game.game:GetSpeedOnDeflect() or 0
+  local cap = max(s.speed, s.maxSpeed or Game.maxSpeed or math.huge)
+  local acceleration = max(0, s.accel or 0)
+  local speed = min(cap, s.speed + max(0, bonus) + acceleration * (max(t1, t2) + age + net))
+  local window = min(Game.deflectWindow(speed), Game.deflectWindow(speed, false, nil, who))
+  local budget = min(window, net + jitter + step + window * CONFIG.apWindowFactorMax * CONFIG.apPrecision / 100)
+  -- Estimate the moving contact point, then the next return after separation.
+  local incoming = target == uid
+  local receiver = incoming and root.Position or part.Position
+  local motion = incoming and mine or (not incoming and theirs)
+  local duration = incoming and t1 or t2
+  local radius = incoming and own or other
+  local arrival = 0
+  for _ = 1, 3 do
+    local at = motion and receiver + motion * min(duration, arrival) or receiver
+    local distance = max(0, (at - s.position).Magnitude - radius)
+    local rate = min(cap, s.speed + 0.5 * acceleration * (arrival + age))
+    arrival = max(0, distance / rate - age)
+  end
+  local eta = arrival + (incoming and 0 or gap / speed)
+  D.dashReturnMs, D.dashBudgetMs = eta * 1000, budget * 1000
+  return gap / speed > budget or eta > budget
+end
+
+function Spam.checkActive(a)
+  local id = Spam.opponentId
+  if not id then return false end
+  if Spam.frozen() then return Spam.stopExchange("ball-frozen") end
+  local target = workspace:GetAttribute("GameBallTarget")
+  if target == 0 or target == -1 or target == -99999 then return Spam.stopExchange("reset") end
+  local redirect = finite(target) and target ~= uid and target ~= id
+  if redirect then id = target end
+  local who, other = Game.liveOpponent(id)
+  if not other then return Spam.stopExchange("opponent") end
+  local redirected = redirect or Spam.redirectId == id
+  if redirected and (other.Position - root.Position).Magnitude > Game.range(player, nil, a) then
+    return Spam.stopExchange("third-range")
+  end
+  local roster, camera = AP.roster(), workspace.CurrentCamera
+  local remote = Game.getData(who, "CamCFrame", nil)
+  local back = Spam.aimedAt(who, other, remote, roster)
+  if (back and back ~= player) or (redirected and back ~= player) then return Spam.stopExchange("remote-aim") end
+  if redirect then
+    Spam.opponentId, Spam.redirectId, Spam.theirDash = id, id, nil
+  end
+  if not redirected or target == uid then
+    local selected = Spam.aimedAt(player, root, camera and camera.CFrame, roster)
+    if selected and selected ~= who then return Spam.stopExchange("local-aim") end
+    Spam.redirectId = nil
+  end
+  if Spam.dashRisk(a, who, other, target) then return Spam.stopExchange("dash-return") end
+  Spam.checkedTarget, Spam.checked = target, true
+  Spam.dashWho, Spam.dashPart = who, other
+  if Spam.bindViews then Spam.bindViews(who, camera) end
+  return true, "exchange"
+end
+
+function Spam.recheck()
+  if not running or not Spam.opponentId or not root then return end
+  local a = Game.blockAbility()
+  if a then Spam.checkActive(a) end
+end
+
 function Spam.stopExchange(reason)
   local stamp = workspace:GetAttribute("LastParryAt")
   if finite(stamp) and (not Spam.activeStamp or stamp > Spam.activeStamp) then Spam.activeStamp = stamp end
   D.lastSpamExit, D.spamGateReason, D.spamming = reason, reason, false
   Spam.stoppedAt, Spam.activeStamp, Spam.opponentId = Spam.activeStamp, nil, nil
-  Spam.exchangeBall = nil
+  Spam.dashWho, Spam.dashPart = nil, nil
+  Spam.checked = false
+  Spam.exchangeBall, Spam.redirectId, Spam.myDash, Spam.theirDash = nil, nil, nil, nil
+  if Spam.bindViews then Spam.bindViews(nil, nil) end
   Spam.state.pendingButton = nil
   Spam.state.allowed = false
   return false, reason
@@ -150,13 +261,15 @@ function Spam.authorize(a)
       Spam.activeStamp, Spam.exchangeBall = stamp, Game.currentBall()
       Spam.opponentId = match.sample.targetId == uid and workspace:GetAttribute("LastParryBy") or match.sample.targetId
     end
+    if allowed then return Spam.checkActive(a) end
     return allowed, reason
   end
   if not Spam.enabled or Spam.manualEnabled or not AP.enabled or mode ~= "match" then return Spam.stopExchange("disabled") end
   if not root or not a or not a:IsOwnerAlive() then return Spam.stopExchange("inactive") end
   if not Spam.exchangeBall or Game.currentBall() ~= Spam.exchangeBall then return Spam.stopExchange("ball-removed") end
+  if Spam.frozen() then return Spam.stopExchange("ball-frozen") end
   local target = workspace:GetAttribute("GameBallTarget")
-  if target == 0 or target == -1 or target == -99999 then return Spam.stopExchange("reset") end
+  if target ~= Spam.checkedTarget or not Spam.checked then return Spam.checkActive(a) end
   local _, other = Game.liveOpponent(id)
   if not other then return Spam.stopExchange("opponent") end
   return true, "exchange"

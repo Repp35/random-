@@ -500,12 +500,13 @@ do
   local a={IsOwnerAlive=function() return true end}
   local ap={enabled=true,simpleLatched=true,missed=no,pendingPull=no,roster=function() return roster end}
   local g={aim={FindClosestPlayerToCameraFromArray=function(_,owner,origin,look)
+      for _,who in ipairs(roster) do if who~=owner and who.DarkSealed then return who end end
       if owner==me then return look.x>0 and them or third end
       return look.x<0 and me or third
     end},getData=function() return remote end,server=function() return now end,frameBudget=function() return 0.016 end,
     clickQueue=function() return {} end,clickLimit=function() return cap end,blockAbility=function() return a end,
     targetConfirmed=function(_,id) return world.GameBallTarget==id and f.sample==s end,
-    liveOpponent=function(id) if id==2 then return them,other end end,
+    liveOpponent=function(id) if id==2 then return them,other elseif id==3 then return third,cross end end,
     deflectWindow=function() return 0.4 end,frozenUntil=no,range=function() return 9 end,
     lastClientClick=function() return a.token end}
   local ball={}
@@ -544,10 +545,19 @@ do
   expect(true,"oscillation keeps active exchange")
   s.previousPosition,s.unaligned,s.bounced=vec(8),false,false
   camera.LookVector,remote.LookVector=vec(-1),vec(1)
-  expect(true,"both cameras turn")
+  expect(false,"both cameras turn")
   camera.LookVector,remote.LookVector=vec(1),vec(-1)
+  world.LastParryAt,s.serverTime=9.95,9.96
+  expect(true,"fresh exchange after turn")
   world.GameBallTarget=3
-  expect(true,"third target keeps active exchange")
+  expect(true,"near third returning to me keeps active exchange")
+  check(env.Spam.opponentId==3,"track the redirected opponent")
+  remote.LookVector=vec(1)
+  env.Spam.recheck()
+  check(not env.Spam.opponentId,"new opponent changes aim")
+  remote.LookVector=vec(-1)
+  world.GameBallTarget,world.LastParryAt,s.serverTime=1,9.955,9.965
+  expect(true,"new pair after redirect")
   world.GameBallTarget=0
   expect(false,"reset ends exchange")
   world.GameBallTarget=1
@@ -612,10 +622,67 @@ do
     expect(true,"unchanged shared-contact entry")
   end
   exchange()
+  other.AssemblyLinearVelocity=vec(120)
+  expect(false,"remote dash creates unsafe slow return")
+  check(env.D.lastSpamExit=="dash-return","dash reason")
+  exchange()
+  own.AssemblyLinearVelocity=vec(-120)
+  expect(false,"local dash creates unsafe slow return")
+  exchange()
+  s.speed=600
+  other.AssemblyLinearVelocity=vec(120)
+  expect(true,"fast return survives identical dash")
+  own.AssemblyLinearVelocity=vec(120)
+  expect(true,"parallel dashes preserve gap")
+  own.AssemblyLinearVelocity,other.AssemblyLinearVelocity=vec(0),vec(0)
+  g.client={Abilities={{DashRoot=own,MoveDir=vec(-1)}}}
+  s.speed=40
+  env.Spam.recheck()
+  check(not env.Spam.opponentId,"local dash caught before velocity replication")
+  g.client=nil
+  exchange()
+  own.AssemblyLinearVelocity,other.AssemblyLinearVelocity=vec(0),vec(0)
+  camera.LookVector=vec(-1)
+  them.DarkSealed=true
+  expect(true,"Dark forces local selection behind camera")
+  them.DarkSealed=false
+  env.Spam.recheck()
+  check(not env.Spam.opponentId and env.D.lastSpamExit=="local-aim","local turn after Dark expires")
+  camera.LookVector=vec(1)
+  exchange()
+  me.DarkSealed=true
+  remote.LookVector=vec(1)
+  expect(true,"Dark forces opponent to return")
+  me.DarkSealed=false
+  env.Spam.recheck()
+  check(not env.Spam.opponentId and env.D.lastSpamExit=="remote-aim","remote turn after Dark expires")
+  remote.LookVector=vec(-1)
+  exchange()
+  third.DarkSealed=true
+  expect(false,"another Dark target interrupts")
+  third.DarkSealed=false
+  exchange()
+  world.GameBallTarget=3
+  remote.LookVector=vec(1)
+  expect(false,"near third aiming elsewhere")
+  remote.LookVector=vec(-1)
+  exchange()
+  cross.Position=vec(12)
+  world.GameBallTarget=3
+  env.Spam.recheck()
+  check(not env.Spam.opponentId and env.D.lastSpamExit=="third-range","distant third stops on signal")
+  cross.Position=vec(6,3)
+  exchange()
+  world.BallData={GetAttribute=attr,Frozen=true}
+  env.Spam.recheck()
+  check(not env.Spam.opponentId and env.D.lastSpamExit=="ball-frozen","freeze stops on signal")
+  expect(false,"frozen cannot restart")
+  world.BallData.Frozen=false
+  exchange()
   own.Position=vec(-18)
   expect(true,"distance no longer hands off to AP")
   other.AssemblyLinearVelocity=vec(500)
-  expect(true,"dash does not end active exchange")
+  expect(true,"unrelated velocity spike is not a dash")
   a.Cooldown=1
   ap.missed=function() return true end
   g.frozenUntil=function() return now+1 end
@@ -730,6 +797,13 @@ do
     a.Deflect=normalDeflect
   end
   interrupt(function() world.GameBallTarget=3 end,"third player keeps full batch",10)
+  world.GameBallTarget=0
+  expect(false,"clear redirected pair")
+  cross.Position=vec(40)
+  interrupt(function() world.GameBallTarget=3 end,"distant third blocks second request")
+  cross.Position=vec(6,3)
+  interrupt(function() world.BallData.Frozen=true end,"freeze blocks second request")
+  world.BallData.Frozen=false
   interrupt(function() ball=nil end,"ball removal blocks second request")
   ball={}
   interrupt(function() g.liveOpponent=no end,"dead opponent blocks second request")

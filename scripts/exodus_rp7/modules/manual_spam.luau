@@ -124,6 +124,7 @@ task.spawn(function()
     local boss = enabled and not manual and child(workspace, "BossRaidState")
     raid = boss and boss:GetAttribute("Active") == true
     if raid and Spam.opponentId then Spam.stopExchange("boss-start") end
+    Spam.checked = false
     if Spam.opponentId then
       if manual or not Spam.enabled then
         Spam.stopExchange("disabled")
