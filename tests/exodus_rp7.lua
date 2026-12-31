@@ -1121,6 +1121,72 @@ do
   signals["as-opponent-view"]()
   check(not env.Spam.opponentId and not signals["as-view"],"remote change ends spam and removes listeners")
   remote.LookVector=vec(-1)
+  do
+    now=now+1
+    env.CONFIG.targetPredictionMaxAge=0.1
+    s.sampleInterval=0.02
+    g.nativePressGate=no
+    world.GameBallTarget,world.LastParryBy,world.LastParryTarget=2,1,2
+    world.LastParryAt,s.serverTime,s.receivedAt=now-0.04,now-0.03,now
+    s.targetId,s.position,s.previousPosition,s.direction,s.speed=2,vec(10),vec(8),vec(1),100
+    own.Position,other.Position=vec(0),vec(20)
+    own.AssemblyLinearVelocity,other.AssemblyLinearVelocity=vec(0),vec(0)
+    local hint={by=2,target=1,flight=s.flightId,at=now,track={IsPlaying=true}}
+    ap.hint=hint
+    local before=calls
+    local function preview(label)
+      env.Spam.tryBlock(hint)
+      check(calls==before,label)
+    end
+    remote.LookVector=vec(1)
+    preview("block with remote turn")
+    remote.LookVector=vec(-1)
+    camera.LookVector=vec(-1)
+    preview("block with local turn")
+    camera.LookVector=vec(1)
+    hint.track.IsPlaying=false
+    preview("cancelled block")
+    hint.track.IsPlaying=true
+    hint.flight=s.flightId+1
+    preview("different flight")
+    hint.flight=s.flightId
+    hint.at=now-0.11
+    preview("expired block")
+    hint.at=now
+    s.previousPosition=vec(12)
+    preview("departing ball")
+    s.previousPosition=vec(8)
+    world.GameBallTarget=3
+    preview("third target")
+    world.GameBallTarget=2
+    other.Position=vec(40)
+    preview("long return")
+    other.Position=vec(20)
+    env.Spam.tryBlock(hint)
+    check(calls==before+1 and hint.sent and not env.Spam.opponentId,"one early input before target change / "..tostring(env.D.spamGateReason))
+    before=calls
+    preview("no duplicate animation press")
+    expect(false,"no burst on predicted flight")
+    now=now+0.05
+    s.flightId=s.flightId+1
+    world.GameBallFlight=s.flightId
+    world.LastParryAt,s.serverTime,s.receivedAt=now-0.04,now-0.03,now
+    hint={by=2,target=1,flight=s.flightId,at=now,track={IsPlaying=true}}
+    ap.hint=hint
+    env.CONFIG.clickMethod="Button"
+    local clicks=0
+    g.rp7Click=function(_,_,prepared)
+      if prepared==hint then clicks=clicks+1 end
+      env.Spam.state.pendingButton={at=now}
+      return nil
+    end
+    env.Spam.tryBlock(hint)
+    env.Spam.tryBlock(hint)
+    check(clicks==1 and hint.sent and calls==before,"async button pending counts once without native fallback")
+    env.Spam.state.pendingButton=nil
+    env.CONFIG.clickMethod="Nativo"
+    ap.hint=nil
+  end
   world.BossRaidState={GetAttribute=attr,Active=true}
   env.mode,f.sample,world.LastParryAt=nil,nil,nil
   expect(false,"raid waits for boss hook")

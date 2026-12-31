@@ -28,7 +28,7 @@ task.spawn(function()
     if not finite(distance) or distance < 0 or distance >= 10000 or distance > Game.range(player, nil, a) + hook.Speed * lead then return false, "boss-wait" end
     return true, "boss-incoming"
   end
-  local function permitted(a)
+  local function permitted(a, hint)
     local state = Spam.state
     state.allowed = false
     if not running or Spam.manualEnabled or not Spam.enabled or not a or Game.blockAbility() ~= a or Game.inputBusy then return false end
@@ -37,13 +37,21 @@ task.spawn(function()
       D.spamGateReason = "reserve-ap"
       return false
     end
-    local ok, allowed, reason = pcall(raid and bossReady or Spam.authorize, a)
+    local ok, allowed, reason
+    if hint then
+      local stamp = workspace:GetAttribute("LastParryAt")
+      if raid or Spam.opponentId or Spam.locked(a) or not finite(stamp)
+        or (Spam.stoppedAt and stamp <= Spam.stoppedAt) or Game.nativePressGate(a, clock()) then return false end
+      ok, allowed, reason = pcall(Spam.checkExchange, a, stamp, hint)
+    else
+      ok, allowed, reason = pcall(raid and bossReady or Spam.authorize, a)
+    end
     D.spamGateReason = ok and reason or tostring(allowed)
     if not ok or not allowed then return false end
     state.ability, state.sample, state.allowed = a, match.sample, true
     return true
   end
-  local function sendInput(known)
+  local function sendInput(known, hint)
     local ok, fired
     if CONFIG.clickMethod == "Nativo" then
       local ability = known or Game.blockAbility()
@@ -56,9 +64,9 @@ task.spawn(function()
       fired = ok and (ability.LastDeflectCallAt ~= before or Game.lastClientClick(ability) ~= last)
     else
       local before = known and known.LastDeflectCallAt
-      ok, fired = pcall(Game.rp7Click, nil, false)
+      ok, fired = pcall(Game.rp7Click, nil, false, hint)
       if known and ok and fired == false and known.LastDeflectCallAt == before then
-        if not Spam.state.allowed or not permitted(known) then return false end
+        if not Spam.state.allowed or not permitted(known, hint) then return false end
         ok = pcall(known.Deflect, known)
         fired = ok and known.LastDeflectCallAt ~= before
       end
@@ -66,15 +74,20 @@ task.spawn(function()
     D.manualSpamStatus = ok and fired and CONFIG.clickMethod or "input-unavailable"
     return ok and fired == true
   end
-  local function send(manual)
+  local function send(manual, hint)
     if not running or Spam.manualEnabled ~= manual then return false end
     if manual then return sendInput() end
     if not Spam.enabled then return false end
     local state, a = Spam.state, Game.blockAbility()
-    if not permitted(a) then return false end
+    if not hint and AP.hint and AP.hint.sent and match.sample and match.sample.targetId == AP.hint.by
+      and match.sample.flightId == AP.hint.flight and not Spam.opponentId then
+      state.allowed = false
+      return false
+    end
+    if not permitted(a, hint) then return false end
     local before, token = S.spamCalls, Game.lastClientClick(a)
     S.spamAttempts, state.busy = S.spamAttempts + 1, true
-    local ok, fired = pcall(sendInput, a)
+    local ok, fired = pcall(sendInput, a, hint)
     state.busy = false
     local current = Game.lastClientClick(a)
     if current and current ~= token then
@@ -85,6 +98,22 @@ task.spawn(function()
     end
     D.spamming = state.allowed and (ok and fired or D.spamming) or false
     return ok and fired
+  end
+  function Spam.tryBlock(hint)
+    if not hint or not running or not Spam.enabled or Spam.manualEnabled or Spam.opponentId
+      or Spam.state.busy or hint.sent or hint.target ~= uid or hint.resolved then return end
+    local now, current = clock(), CONFIG.spamMode
+    if now - hint.at > CONFIG.targetPredictionMaxAge then return end
+    local interval = current == "MS" and CONFIG.spamMs / 1000 or current == "CPS" and 1 / CONFIG.spamCps or 0
+    if Spam.lastPreview and now - Spam.lastPreview < interval then return end
+    if current == "Automático" and #automaticClicks >= Game.clickLimit() then return end
+    local pending = Spam.state.pendingButton
+    if pending and now - pending.at < CONFIG.nativeClickGap then return end
+    if send(false, hint) or (Spam.state.pendingButton and Spam.state.pendingButton ~= pending) then
+      hint.sent, Spam.lastPreview = true, now
+      if current == "Automático" then automaticClicks[#automaticClicks + 1] = now end
+      D.spamGateReason = "block-preview"
+    end
   end
   while running do
     local dt = Run.Heartbeat:Wait()
@@ -114,6 +143,7 @@ task.spawn(function()
       credit, lastMode = 0, currentMode
     end
     if enabled then
+      if not manual and not raid and not Spam.opponentId and AP.hint then Spam.tryBlock(AP.hint) end
       local count = 0
       if currentMode == "CPF" then
         count = CONFIG.spamCpf

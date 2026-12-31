@@ -18,7 +18,7 @@ function Spam.aimedAt(who, part, view, roster)
   end
   return Game.aim:FindClosestPlayerToCameraFromArray(who, origin, view.LookVector, roster, teams)
 end
-function Spam.checkExchange(a, stamp)
+function Spam.checkExchange(a, stamp, hint)
   if Game.inputBusy then return false, "input-busy" end
   local s = match.sample
   if
@@ -50,6 +50,12 @@ function Spam.checkExchange(a, stamp)
   then
     return false, "pair"
   end
+  if hint then
+    local age = clock() - hint.at
+    if incoming or hint ~= AP.hint or hint.resolved or hint.by ~= s.targetId or hint.target ~= uid
+      or hint.flight ~= s.flightId or not hint.track or not hint.track.IsPlaying
+      or age < 0 or age > CONFIG.targetPredictionMaxAge then return false, "stale-block" end
+  end
   if incoming and (match.blockedFlight ~= s.flightId or not AP.simpleLatched) then return false, "ap-first" end
   local id = incoming and by or s.targetId
   local who, other = Game.liveOpponent(id)
@@ -69,13 +75,15 @@ function Spam.checkExchange(a, stamp)
   local leg = max(0, span - own - theirs) / s.speed
   local margin = jitter + Game.frameBudget()
   if not finite(span) or not finite(budget) or 2 * leg + margin >= budget then return false, "separation" end
-  if leg > 0 then
+  if player:GetAttribute("DarkSealed") or who:GetAttribute("DarkSealed") then return false, "dark-seal" end
+  if hint and delta:Dot(drift) > 0 and not shared then return false, "opening" end
+  if leg > 0 and not hint then
     if not incoming or delta:Dot(drift) > 0 then return false, "opening" end
     local last = match.latestParry
     if last and last.stamp == stamp then last = match.previousParry end
     if not last or last.by ~= uid or last.target ~= by or last.stamp >= stamp or stamp - last.stamp > budget then return false, "unconfirmed-return" end
   end
-  if not incoming and not shared then return false, "outbound" end
+  if not incoming and not shared and not hint then return false, "outbound" end
   local part, radius = incoming and root or other, incoming and own or theirs
   local offset = s.position - part.Position
   local velocity
@@ -93,9 +101,16 @@ function Spam.checkExchange(a, stamp)
   local horizon = min(budget - elapsed, window - age)
   local hit = contact(offset, offset + relative * horizon, radius * radius)
   if not hit or hit * horizon + leg + margin >= horizon then return false, "miss-risk" end
+  if hint then
+    local eta = hit * horizon
+    local turn = s.position + velocity * eta
+    local back = max(0, (turn - root.Position - root.AssemblyLinearVelocity * eta).Magnitude - own)
+    local remaining = eta + back / s.speed - max(0, Game.server() - s.serverTime)
+    if remaining > min(net, horizon - margin) or eta > net then return false, "early-block" end
+  end
   local roster, camera = AP.roster(), workspace.CurrentCamera
-  if Spam.aimedAt(player, root, camera and camera.CFrame, roster) ~= who then return false, "local-aim" end
-  if Spam.aimedAt(who, other, Game.getData(who, "CamCFrame", nil), roster) ~= player then return false, "remote-aim" end
+  if Spam.activeAim(player, root, camera and camera.CFrame, roster) ~= who then return false, "local-aim" end
+  if Spam.activeAim(who, other, Game.getData(who, "CamCFrame", nil), roster) ~= player then return false, "remote-aim" end
   return true, incoming and "incoming" or "return"
 end
 function Spam.activeAim(who, part, view, roster)

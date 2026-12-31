@@ -37,11 +37,12 @@ function AP.readBlock(track)
   D.predictedTarget, D.predictionEvidence = candidate.UserId, name
   D.predictionStatus, D.predictionResolution, D.predictionError = "camera", nil, nil
   S.predictionCalls = (S.predictionCalls or 0) + 1
-  AP.hint = { by = watch.id, flight = s.flightId, target = D.predictedTarget, at = clock() }
+  AP.hint = { track = track, by = watch.id, flight = s.flightId, target = D.predictedTarget, at = clock() }
   if candidate == player and CONFIG.clickMethod == "Button" then
     local first, second = Game.rp7BlockButtons()
     AP.hint.first, AP.hint.second = first, second
   end
+  if candidate == player and Spam.enabled and Spam.tryBlock then Spam.tryBlock(AP.hint) end
 end
 function AP.blockHint(track)
   local ok, err = pcall(AP.readBlock, track)
