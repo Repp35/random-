@@ -674,14 +674,14 @@ do
     g.game=nil
     s.speed,s.accel,s.serverTime,s.position=100,0,now,vec(0)
     local function risk() return spam.windowRisk(a,them,other,s.targetId) end
-    other.Position=vec(65.99)
-    check(not risk(),"outbound just below 65 percent")
-    other.Position=vec(66)
-    check(risk(),"outbound exactly 65 percent")
+    other.Position=vec(68.99)
+    check(not risk(),"outbound just below 80 percent")
+    other.Position=vec(69)
+    check(risk(),"outbound exactly 80 percent")
     check(math.abs(env.D.spamOpponentRadius-46)<1e-6,"remote range + 0.8 window + ping")
-    check(math.abs(env.D.spamOutboundMs-200)<1e-6 and math.abs(env.D.spamReturnMs-110)<1e-6,"round trip at radius boundary")
-    other.Position=vec(66.01)
-    check(risk(),"outbound just above 65 percent")
+    check(math.abs(env.D.spamOutboundMs-230)<1e-6 and math.abs(env.D.spamReturnMs-140)<1e-6,"round trip at radius boundary")
+    other.Position=vec(69.01)
+    check(risk(),"outbound just above 80 percent")
     s.serverTime=now-0.01
     check(not risk(),"packet age compensated once")
     s.serverTime=now
@@ -694,11 +694,11 @@ do
     s.position=vec(30)
     check(not risk() and env.D.spamOutboundMs==0,"no repeated outbound leg inside remote radius")
     world.GameBallTarget,s.targetId=1,1
-    s.position=vec(39.99)
+    s.position=vec(45.99)
     check(not risk(),"incoming just below threshold")
-    s.position=vec(40)
+    s.position=vec(46)
     check(risk(),"incoming boundary without outbound leg")
-    s.position=vec(40.01)
+    s.position=vec(46.01)
     check(risk(),"incoming above threshold")
     s.accel=100
     check(not risk(),"acceleration keeps fast incoming return")

@@ -2334,7 +2334,7 @@ function Spam.windowRisk(a, who, part, target)
   local age = max(0, Game.server() - s.serverTime)
   local remaining = max(0, outbound + back - age - net)
   local pressSpeed = min(cap, speed + accel * max(0, age + net - outbound))
-  local limit = Game.deflectWindow(pressSpeed) * 0.65
+  local limit = Game.deflectWindow(pressSpeed) * 0.8
   if not finite(remaining) or not finite(limit) or limit <= 0 then return false end
   D.spamOpponentRadius, D.spamOutboundMs, D.spamReturnMs = full, outbound * 1000, back * 1000
   D.spamRemainingMs, D.spamLimitMs = remaining * 1000, limit * 1000
