@@ -40,6 +40,29 @@ check(runLoader() == "loaded" and entryUrl:find("/exodus_rp7/dist.luau", 1, true
 local runLegacy = assert(load(read("scripts/ap_lab_block.luau"), "legacy", "t", entryEnv))
 check(runLegacy() == "loaded" and entryUrl:find("/exodus_rp7/loader.luau", 1, true) ~= nil, "old entry uses the new loader")
 
+do
+  local first,second,lookups=nil,nil,0
+  local t={Game={},spamEpoch=1,player={},child=function() return {} end,
+    path=function(_,key)
+      lookups=lookups+1
+      if key:find("MobileSmall") then return first end
+      return second
+    end}
+  local buttons=dist:match("(function Game.rp7BlockButtons.-)function Game.rp7Click")
+  assert(load(buttons,"button-cache","t",t))()
+  local function button() return {IsDescendantOf=function(self) return not self.removed end} end
+  second=button()
+  for i=1,17 do local _,found=t.Game.rp7BlockButtons() assert(found==second) end
+  check(lookups==2,"two HUD lookups per batch")
+  second.removed=true
+  second=button()
+  local _,found=t.Game.rp7BlockButtons()
+  check(found==second and lookups==4,"replaced button reloaded immediately")
+  t.spamEpoch=2
+  first=button()
+  check(t.Game.rp7BlockButtons()==first,"new HUD takes priority next frame")
+end
+
 -- Exercise the real updater without accessing the network or Roblox.
 local updater = read(root .. "updater.luau")
 local sha = string.rep("a", 40)
@@ -523,7 +546,7 @@ do
   env.clamp=function(x,lo,hi) return math.max(lo,math.min(hi,x)) end
   local radiusSource=read(root.."modules/auto_parry.luau"):match("(function AP.matchRadius.-)function AP.evaluate")
   assert(load(radiusSource,"match-radius","t",env))()
-  local geom=read(root.."modules/trajectory.luau"):match("(local function contact.-)local function copyMotion")
+  local geom=read(root.."modules/trajectory.luau")
   assert(load(geom.."\n"..read(root.."modules/auto_spam.luau").."\n"..read(root.."modules/manual_spam.luau"),"clash","t",env))()
   function a:Deflect()
     calls=calls+1
@@ -538,6 +561,29 @@ do
   end
   expect(false,"off")
   env.Spam.enabled=true
+  if arg and arg[1]=="--bench" then
+    if arg[2]=="button" then
+      env.CONFIG.clickMethod="Button"
+      g.rp7Click=function() a:Deflect() return true end
+    end
+    for _,fps in ipairs({30,60,120}) do
+      local dt=1/fps
+      env.Spam.boundCamera,env.Spam.boundWho=world.CurrentCamera,them
+      local onView=env.Spam.localViewChanged or env.Spam.recheck
+      local start=os.clock()
+      local prev,accepted=calls,env.S.spamCalls
+      for i=1,6000 do
+        now=now+dt
+        world.LastParryAt,s.serverTime,s.receivedAt=now-0.04,now-0.03,now
+        onView()
+        local ok,err=coroutine.resume(worker,dt)
+        assert(ok,err)
+      end
+      print(fps,calls-prev,env.S.spamCalls-accepted,os.clock()-start)
+      assert(calls-prev==6000000/fps and env.S.spamCalls-accepted==6000)
+    end
+    return
+  end
   expect(true,"close pair")
   check(env.S.spamAttempts==10 and env.S.spamCalls==1,"native debounce vs attempts")
   now=10.01
@@ -691,7 +737,8 @@ do
   them.DarkSealed=true
   expect(true,"Dark forces local selection behind camera")
   them.DarkSealed=false
-  env.Spam.recheck()
+  env.Spam.boundCamera,env.Spam.boundWho=world.CurrentCamera,them
+  env.Spam.localViewChanged()
   check(not env.Spam.opponentId and env.D.lastSpamExit=="local-aim","local turn after Dark expires")
   camera.LookVector=vec(1)
   exchange()
@@ -699,7 +746,7 @@ do
   remote.LookVector=vec(1)
   expect(true,"Dark forces opponent to return")
   me.DarkSealed=false
-  env.Spam.recheck()
+  env.Spam.remoteViewChanged()
   check(not env.Spam.opponentId and env.D.lastSpamExit=="remote-aim","remote turn after Dark expires")
   remote.LookVector=vec(-1)
   exchange()

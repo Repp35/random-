@@ -121,8 +121,8 @@ Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Game
 function Spam.bindViews(who, camera)
   if who == Spam.boundWho and camera == Spam.boundCamera then return end
   Spam.boundWho, Spam.boundCamera = who, camera
-  Runtime.bind("as-view", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Spam.recheck)
-  Runtime.bind("as-remote", who, who and who:GetAttributeChangedSignal("CamCFrame"), Spam.recheck)
+  Runtime.bind("as-view", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Spam.localViewChanged)
+  Runtime.bind("as-remote", who, who and who:GetAttributeChangedSignal("CamCFrame"), Spam.remoteViewChanged)
   Runtime.bind("as-dash", who, who and who:GetAttributeChangedSignal("IsDashing"), Spam.recheck)
   Runtime.bind("as-dark", who, who and who:GetAttributeChangedSignal("DarkSealed"), Spam.recheck)
 end
@@ -165,6 +165,7 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUnti
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.queueEvaluation))
 end
 Runtime.track(Run.Heartbeat:Connect(function(dt)
+  spamEpoch = spamEpoch + 1
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
   if dt >= 0.05 then S.frameStalls = (S.frameStalls or 0) + 1 end
   Game.lastFrame = clamp(dt, 0.001, 0.25)
@@ -173,7 +174,7 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     local ok, e = pcall(Game.maintenance)
     if not ok then Runtime.report(e) end
   end
-  Runtime.queue()
+  if AP.enabled then Runtime.queue() end
 end))
 Runtime.track(Players.PlayerAdded:Connect(Game.watchCosmetics))
 Runtime.track(Players.PlayerRemoving:Connect(function(who)

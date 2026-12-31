@@ -91,7 +91,7 @@ function Spam.checkExchange(a, stamp, hint)
     velocity = (s.position - s.previousPosition) * (1 / s.sampleInterval)
   elseif s.contact and offset.Magnitude <= radius then
     velocity = part.AssemblyLinearVelocity
-  elseif vector(s.direction) and s.direction.Magnitude > 0 and (not s.nativeFlight or s.nativeFlight.bufferSnapshot or s.nativeFlight.dir) then
+  elseif vector(s.direction) and s.direction.Magnitude > 0 and not s.missingDirection then
     velocity = s.direction.Unit * s.speed
   else
     return false, "no-direction"
@@ -279,6 +279,21 @@ function Spam.checkActive(a)
   return true, "exchange"
 end
 
+function Spam.localViewChanged()
+  if not running or not Spam.opponentId or not root or Spam.redirectId then return end
+  local camera = workspace.CurrentCamera
+  if camera ~= Spam.boundCamera then return Spam.recheck() end
+  local selected = Spam.aimedAt(player, root, camera and camera.CFrame, AP.roster())
+  if selected and selected ~= Spam.boundWho then Spam.stopExchange("local-aim") end
+end
+
+function Spam.remoteViewChanged()
+  if not running or not Spam.opponentId or not Spam.dashPart or not Spam.boundWho then return end
+  local who = Spam.boundWho
+  local back = Spam.aimedAt(who, Spam.dashPart, Game.getData(who, "CamCFrame", nil), AP.roster())
+  if (back and back ~= player) or (Spam.redirectId and back ~= player) then Spam.stopExchange("remote-aim") end
+end
+
 function Spam.recheck()
   if not running or not Spam.opponentId or not root then return end
   local a = Game.blockAbility()
@@ -325,7 +340,7 @@ function Spam.authorize(a)
   if Spam.frozen() then return Spam.stopExchange("ball-frozen") end
   local target = workspace:GetAttribute("GameBallTarget")
   if target ~= Spam.checkedTarget or not Spam.checked then return Spam.checkActive(a) end
-  local _, other = Game.liveOpponent(id)
+  local _, other = Game.liveOpponent(id, Spam.dashWho)
   if not other then return Spam.stopExchange("opponent") end
   return true, "exchange"
 end

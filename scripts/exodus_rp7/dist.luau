@@ -219,138 +219,6 @@ local function contact(a, b, radiusSq)
   local t = (-ab - sqrt(discriminant)) / aa
   if t >= 0 and t <= 1 then return t end
 end
-local function copyMotion(to, from)
-  to.p = from.p
-  to.native = table.clone(from.native)
-end
-local function step(q, dt, goal, h)
-  local old, flight = q.p, q.native
-  if flight.bufferSnapshot then
-    flight.position = old
-    h.sim.Step(flight, goal, dt, h.kill, false)
-    q.p = flight.position
-    return old, q.p
-  end
-  local speed = flight.speed
-  local nextSpeed = min(flight.speedLimit or speed, speed + (flight.speedRate or 0) * dt)
-  nextSpeed = max(0, nextSpeed)
-  flight.speed = (speed + nextSpeed) * 0.5
-  local p
-  if flight.possessed then
-    local direction = flight.dir
-    p = vector(direction) and direction.Magnitude > 0.001 and old + direction.Unit * (flight.speed * dt) or old
-    p = Vector3.new(p.X, max(p.Y, h.config.MinHeight), p.Z)
-  else
-    p = h.physics.step(dt, old, goal, flight)
-    local delta = p - old
-    if (flight.bouncesLeft or 0) > 0 and delta.Magnitude > 0.0001 then
-      local position, direction = h.bounce(old, delta.Unit, delta.Magnitude, goal, h.kill)
-      if direction then
-        local nextFlight = h.physics.launch(position, goal, direction, nextSpeed, h.config.CurveScale, false)
-        nextFlight.id, nextFlight.speedRate, nextFlight.speedLimit = flight.id, flight.speedRate, flight.speedLimit
-        nextFlight.bouncesLeft = flight.bouncesLeft - 1
-        q.native, flight, p = nextFlight, nextFlight, position
-      end
-    end
-  end
-  q.p, flight.speed = p, nextSpeed
-  return old, p
-end
-local function predict(f, age, own, velocity, radius, horizon, h, apMotion, stationaryFuture, pathPlan)
-  local s = f.sample
-  age, horizon = clamp(age, 0, 1), clamp(horizon, 0, 1)
-  local radiusSq = radius * radius
-  if s.training then
-    local elapsed = min(age, 0.25)
-    local previous = s.position - (own - velocity * elapsed)
-    local p = s.position + s.velocity * elapsed - own
-    if s.targetId ~= 0 and contact(previous, p, radiusSq) ~= nil then return 0 end
-    local hit = contact(p, p + (s.velocity - velocity) * horizon, radiusSq)
-    return hit and hit * horizon
-  end
-  local cache = f.cache
-  if not cache then
-    cache = { state = {}, work = {} }
-    f.cache = cache
-  end
-  local q, count, index = cache.work, floor(age / CONFIG.step), 0
-  local movingHistory = (apMotion ~= nil or pathPlan ~= nil) and velocity.Magnitude > 0.01
-  local reusable = not movingHistory and cache.sample == s and cache.root == own and cache.helpers == h and cache.count <= count
-  local sameHistory = cache.historySample == s
-    and cache.historyRoot == own
-    and cache.historyHelpers == h
-    and cache.historyAge == age
-    and cache.historyVelocity == (movingHistory and velocity or ZERO)
-  if sameHistory then
-    copyMotion(q, cache.historyState)
-  else
-    if reusable then
-      copyMotion(q, cache.state)
-      index = cache.count
-    else
-      q.p, q.native = s.position, table.clone(s.nativeFlight)
-    end
-    while index < count do
-      local goal = own
-      if movingHistory then goal = own - velocity * max(0, age - (index + 1) * CONFIG.step) end
-      step(q, CONFIG.step, goal, h)
-      index = index + 1
-    end
-    if not movingHistory and (not reusable or cache.count ~= count) then
-      copyMotion(cache.state, q)
-      cache.sample, cache.root, cache.helpers, cache.count = s, own, h, count
-    end
-    local remainder = age - count * CONFIG.step
-    if remainder > 0.0001 then step(q, remainder, own, h) end
-    cache.historyState = cache.historyState or {}
-    copyMotion(cache.historyState, q)
-    cache.historySample, cache.historyRoot, cache.historyHelpers, cache.historyAge = s, own, h, age
-    cache.historyVelocity = movingHistory and velocity or ZERO
-  end
-  local delta = q.p - own
-  local earliest = pathPlan and pathPlan.earliest or 0
-  local release = pathPlan and pathPlan.release or 0
-  local buffered = earliest <= 0 and delta:Dot(delta) <= radiusSq
-  if buffered and release <= 0 then
-    if pathPlan then pathPlan.contact = q.p end
-    return 0
-  end
-  local t, startRoot = 0, own
-  while t < horizon - 0.000001 do
-    local dt = min(CONFIG.step, horizon - t)
-    local elapsed = t + dt
-    local endRoot
-    if pathPlan then
-      endRoot = own + pathPlan.velocity * min(elapsed, pathPlan.duration)
-    elseif stationaryFuture then
-      endRoot = own
-    elseif apMotion then
-      endRoot = own + apMotion * elapsed + Vector3.new(0, velocity.Y * min(elapsed, 0.12), 0)
-    else
-      endRoot = own + velocity * min(elapsed, 0.12)
-    end
-    local a, b = step(q, dt, endRoot, h)
-    if not buffered and elapsed >= earliest then
-      local first = max(t, earliest)
-      local rel, finish = a - startRoot, b - endRoot
-      if first > t then rel = rel:Lerp(finish, (first - t) / dt) end
-      local hit = contact(rel, finish, radiusSq)
-      if hit then
-        local at = first + (elapsed - first) * hit
-        if at >= release then
-          if pathPlan then pathPlan.contact = a:Lerp(b, clamp((at - t) / dt, 0, 1)) end
-          return at
-        end
-        buffered = true
-      end
-    end
-    if buffered and elapsed >= release then
-      pathPlan.contact = a:Lerp(b, clamp((release - t) / dt, 0, 1))
-      return release
-    end
-    t, startRoot = t + dt, endRoot
-  end
-end
 
 return (function()
 
@@ -1216,143 +1084,6 @@ CONFIG.clickMethod = "Button"
 
 -- input
 local UIS = game:GetService("UserInputService")
-local virtualInput
-do
-  local ok, service = pcall(game.GetService, game, "VirtualInputManager")
-  if ok then virtualInput = service end
-end
-function Game.desktopInput()
-  if Game.input and Game.input.InputMethod == 1 then return true end
-  if Game.input and (Game.input.InputMethod == 2 or Game.input.InputMethod == 3) then return false end
-  return UIS.KeyboardEnabled and (not UIS.TouchEnabled or UIS:GetLastInputType() == Enum.UserInputType.Keyboard)
-end
-local virtualKeys = {
-  Zero = 0x30,
-  One = 0x31,
-  Two = 0x32,
-  Three = 0x33,
-  Four = 0x34,
-  Five = 0x35,
-  Six = 0x36,
-  Seven = 0x37,
-  Eight = 0x38,
-  Nine = 0x39,
-  Space = 0x20,
-  Tab = 0x09,
-  Return = 0x0D,
-  Backspace = 0x08,
-  LeftShift = 0xA0,
-  RightShift = 0xA1,
-  LeftControl = 0xA2,
-  RightControl = 0xA3,
-  LeftAlt = 0xA4,
-  RightAlt = 0xA5,
-  Insert = 0x2D,
-  Delete = 0x2E,
-  Home = 0x24,
-  End = 0x23,
-  PageUp = 0x21,
-  PageDown = 0x22,
-  Left = 0x25,
-  Up = 0x26,
-  Right = 0x27,
-  Down = 0x28,
-  Semicolon = 0xBA,
-  Equals = 0xBB,
-  Comma = 0xBC,
-  Minus = 0xBD,
-  Period = 0xBE,
-  Slash = 0xBF,
-  Backquote = 0xC0,
-  LeftBracket = 0xDB,
-  BackSlash = 0xDC,
-  RightBracket = 0xDD,
-  Quote = 0xDE,
-}
-local function virtualKey(key)
-  local name = key.Name
-  if name:match("^[A-Z]$") then return string.byte(name) end
-  local f = tonumber(name:match("^F(%d+)$"))
-  if f and f >= 1 and f <= 24 then return 0x6F + f end
-  local n = tonumber(name:match("^Keypad(%d)$"))
-  if n then return 0x60 + n end
-  return virtualKeys[name]
-end
-function Game.desktopKey(a)
-  local function valid(key)
-    return typeof(key) == "EnumItem"
-      and key.EnumType == Enum.KeyCode
-      and key ~= Enum.KeyCode.Unknown
-      and not key.Name:match("^Button")
-      and not key.Name:match("^DPad")
-  end
-  local function choose(bind)
-    if type(bind) ~= "table" then return nil end
-    if valid(bind.Key) then return bind.Key end
-    if valid(bind.AlternateKey) then return bind.AlternateKey end
-  end
-  if type(a.GetKeybindBySlotID) == "function" then
-    local ok, value = pcall(a.GetKeybindBySlotID, a)
-    if ok and choose(value) then return choose(value) end
-  end
-  if Game.keybinds then
-    local ok, value = pcall(Game.keybinds.Get, Game.keybinds, "Blocking")
-    if ok then return choose(value) end
-  end
-end
-function Game.keyboardPress(a, previous)
-  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
-  local key = Game.desktopKey(a)
-  D.desktopKey = key and key.Name or nil
-  if not key then return false, "keyboard-unbound" end
-  if UIS:IsKeyDown(key) then return false, "keyboard-already-held" end
-  local sent, failure
-  if virtualInput then
-    sent, failure = pcall(function() virtualInput:SendKeyEvent(true, key, false, game) end)
-    if sent then
-      D.keyboardBackend = "VirtualInputManager"
-      task.wait()
-      pcall(function() virtualInput:SendKeyEvent(false, key, false, game) end)
-    end
-  end
-  if not sent then
-    local press, release = env.keypress or keypress, env.keyrelease or keyrelease
-    local vk = virtualKey(key)
-    if type(press) == "function" and type(release) == "function" and vk then
-      sent, failure = pcall(press, vk)
-      if sent then
-        D.keyboardBackend = "keypress/keyrelease"
-        task.wait()
-        pcall(release, vk)
-      end
-    end
-  end
-  if not sent then
-    D.keyboardError = tostring(failure or "keyboard API unavailable")
-    return false, "keyboard-api-unavailable"
-  end
-  local deadline = clock() + 0.07
-  while running and Game.lastClientClick(a) == previous and clock() < deadline do
-    task.wait()
-  end
-  D.keyboardError = nil
-  return true
-end
-function Game.matchTouchTap(a, previous)
-  local event = child(RS, "TouchTap")
-  if not event or not event:IsA("BindableEvent") then return false, "touch-tap-unavailable" end
-  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
-  local before = a.LastDeflectCallAt
-  event:Fire()
-  D.keyboardBackend = "native TouchTap"
-  local deadline = clock() + 0.07
-  while running and Game.lastClientClick(a) == previous and a.LastDeflectCallAt == before and clock() < deadline do
-    task.wait()
-  end
-  if Game.lastClientClick(a) ~= previous then return true end
-  if a.LastDeflectCallAt ~= before then return false, "native-input-declined" end
-  return false, "native-input-unobserved"
-end
 function Game.rp7FireConnections(instance, signalName)
   if not instance or type(getconnections) ~= "function" then return false end
   local fired = false
@@ -1361,15 +1092,22 @@ function Game.rp7FireConnections(instance, signalName)
     if not signal then return end
     for _, connection in pairs(getconnections(signal)) do
       if type(connection.Fire) == "function" then
-        if pcall(function() connection:Fire() end) then fired = true end
+        if pcall(connection.Fire, connection) then fired = true end
       end
     end
   end)
   return ok and fired
 end
 function Game.rp7BlockButtons()
+  local first, second = Game.blockFirst, Game.blockSecond
+  if Game.buttonsEpoch == spamEpoch and (not first or first:IsDescendantOf(player))
+    and (not second or second:IsDescendantOf(player)) then return first, second end
+  Game.buttonsEpoch = spamEpoch
   local pg = child(player, "PlayerGui")
-  return path(pg, "HUD/MobileSmall/Block/Detection"), path(pg, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  first = path(pg, "HUD/MobileSmall/Block/Detection")
+  second = path(pg, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  Game.blockFirst, Game.blockSecond = first, second
+  return first, second
 end
 function Game.rp7Click(observed, allowRemote, prepared)
   local state = Spam.state
@@ -1641,6 +1379,7 @@ function Game.bindEvents()
   end
 end
 function Game.readFlight(seq, stamp, position, target, highlight, flight, possessor, locked, teleported, bounced)
+  if not running or not AP.enabled then return end
   if typeof(seq) == "buffer" then
     if not running or not Game.rep or not Game.sim then return end
     if buffer.len(seq) < 96 then return Game.rejectBall("short-buffer") end
@@ -1659,10 +1398,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     if not ok or type(decoded) ~= "table" then return Game.rejectBall("decode") end
     local flightId = workspace:GetAttribute("GameBallFlight")
     if not finite(flightId) then return Game.rejectBall("flight") end
-    local native = table.clone(decoded)
-    native.bufferSnapshot = true
     decoded.flightId, decoded.nativeSeq, decoded.returnTime, decoded.returning = flightId, decoded.seq, 0, false
-    decoded.nativeFlight = native
     if Game.acceptMatch(decoded, "decoded-buffer") then
       if Spam.opponentId then Spam.packetGate(decoded) end
       Runtime.ballChanged(decoded)
@@ -1695,7 +1431,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
   then
     return Game.rejectBall("invalid-sync")
   end
-  local native = table.clone(flight)
+  local native = flight
   local direction = vector(native.dir) and native.dir or FORWARD
   local s = {
     seq = seq % 65536,
@@ -1718,7 +1454,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     possessed = (possessor or 0) ~= 0 or native.possessed == true,
     bouncesLeft = native.bouncesLeft or 0,
     bounced = bounced == true,
-    nativeFlight = native,
+    missingDirection = native.dir == nil,
   }
   if Game.acceptMatch(s, "BallSyncData") then
     if Spam.opponentId then Spam.packetGate(s) end
@@ -2506,7 +2242,7 @@ function Spam.checkExchange(a, stamp, hint)
     velocity = (s.position - s.previousPosition) * (1 / s.sampleInterval)
   elseif s.contact and offset.Magnitude <= radius then
     velocity = part.AssemblyLinearVelocity
-  elseif vector(s.direction) and s.direction.Magnitude > 0 and (not s.nativeFlight or s.nativeFlight.bufferSnapshot or s.nativeFlight.dir) then
+  elseif vector(s.direction) and s.direction.Magnitude > 0 and not s.missingDirection then
     velocity = s.direction.Unit * s.speed
   else
     return false, "no-direction"
@@ -2694,6 +2430,21 @@ function Spam.checkActive(a)
   return true, "exchange"
 end
 
+function Spam.localViewChanged()
+  if not running or not Spam.opponentId or not root or Spam.redirectId then return end
+  local camera = workspace.CurrentCamera
+  if camera ~= Spam.boundCamera then return Spam.recheck() end
+  local selected = Spam.aimedAt(player, root, camera and camera.CFrame, AP.roster())
+  if selected and selected ~= Spam.boundWho then Spam.stopExchange("local-aim") end
+end
+
+function Spam.remoteViewChanged()
+  if not running or not Spam.opponentId or not Spam.dashPart or not Spam.boundWho then return end
+  local who = Spam.boundWho
+  local back = Spam.aimedAt(who, Spam.dashPart, Game.getData(who, "CamCFrame", nil), AP.roster())
+  if (back and back ~= player) or (Spam.redirectId and back ~= player) then Spam.stopExchange("remote-aim") end
+end
+
 function Spam.recheck()
   if not running or not Spam.opponentId or not root then return end
   local a = Game.blockAbility()
@@ -2740,7 +2491,7 @@ function Spam.authorize(a)
   if Spam.frozen() then return Spam.stopExchange("ball-frozen") end
   local target = workspace:GetAttribute("GameBallTarget")
   if target ~= Spam.checkedTarget or not Spam.checked then return Spam.checkActive(a) end
-  local _, other = Game.liveOpponent(id)
+  local _, other = Game.liveOpponent(id, Spam.dashWho)
   if not other then return Spam.stopExchange("opponent") end
   return true, "exchange"
 end
@@ -2868,8 +2619,8 @@ Runtime.track(workspace:GetAttributeChangedSignal("ClashStartedAt"):Connect(Game
 function Spam.bindViews(who, camera)
   if who == Spam.boundWho and camera == Spam.boundCamera then return end
   Spam.boundWho, Spam.boundCamera = who, camera
-  Runtime.bind("as-view", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Spam.recheck)
-  Runtime.bind("as-remote", who, who and who:GetAttributeChangedSignal("CamCFrame"), Spam.recheck)
+  Runtime.bind("as-view", camera, camera and camera:GetPropertyChangedSignal("CFrame"), Spam.localViewChanged)
+  Runtime.bind("as-remote", who, who and who:GetAttributeChangedSignal("CamCFrame"), Spam.remoteViewChanged)
   Runtime.bind("as-dash", who, who and who:GetAttributeChangedSignal("IsDashing"), Spam.recheck)
   Runtime.bind("as-dark", who, who and who:GetAttributeChangedSignal("DarkSealed"), Spam.recheck)
 end
@@ -2912,6 +2663,7 @@ for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUnti
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.queueEvaluation))
 end
 Runtime.track(Run.Heartbeat:Connect(function(dt)
+  spamEpoch = spamEpoch + 1
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
   if dt >= 0.05 then S.frameStalls = (S.frameStalls or 0) + 1 end
   Game.lastFrame = clamp(dt, 0.001, 0.25)
@@ -2920,7 +2672,7 @@ Runtime.track(Run.Heartbeat:Connect(function(dt)
     local ok, e = pcall(Game.maintenance)
     if not ok then Runtime.report(e) end
   end
-  Runtime.queue()
+  if AP.enabled then Runtime.queue() end
 end))
 Runtime.track(Players.PlayerAdded:Connect(Game.watchCosmetics))
 Runtime.track(Players.PlayerRemoving:Connect(function(who)
@@ -2965,10 +2717,10 @@ task.spawn(function()
     if not finite(distance) or distance < 0 or distance >= 10000 or distance > Game.range(player, nil, a) + hook.Speed * lead then return false, "boss-wait" end
     return true, "boss-incoming"
   end
-  local function permitted(a, hint)
+  local function permitted(a, hint, revalidate)
     local state = Spam.state
     state.allowed = false
-    if not running or Spam.manualEnabled or not Spam.enabled or not a or Game.blockAbility() ~= a or Game.inputBusy then return false end
+    if not running or Spam.manualEnabled or not Spam.enabled or not a or (revalidate and Game.blockAbility() ~= a) or Game.inputBusy then return false end
     local queue = Game.clickQueue(a)
     if not queue or #queue >= Game.clickLimit() - 1 then
       D.spamGateReason = "reserve-ap"
@@ -2986,7 +2738,7 @@ task.spawn(function()
     D.spamGateReason = ok and reason or tostring(allowed)
     if not ok or not allowed then return false end
     state.ability, state.sample, state.allowed = a, match.sample, true
-    return true
+    return queue
   end
   local function sendInput(known, hint)
     local ok, fired
@@ -3003,7 +2755,7 @@ task.spawn(function()
       local before = known and known.LastDeflectCallAt
       ok, fired = pcall(Game.rp7Click, nil, false, hint)
       if known and ok and fired == false and known.LastDeflectCallAt == before then
-        if not Spam.state.allowed or not permitted(known, hint) then return false end
+        if not Spam.state.allowed or not permitted(known, hint, true) then return false end
         ok = pcall(known.Deflect, known)
         fired = ok and known.LastDeflectCallAt ~= before
       end
@@ -3021,12 +2773,23 @@ task.spawn(function()
       state.allowed = false
       return false
     end
-    if not permitted(a, hint) then return false end
-    local before, token = S.spamCalls, Game.lastClientClick(a)
+    local queue = permitted(a, hint)
+    if not queue then return false end
+    local before, token = S.spamCalls, queue[#queue] or Game.lastClientClick(a)
     S.spamAttempts, state.busy = S.spamAttempts + 1, true
-    local ok, fired = pcall(sendInput, a, hint)
-    state.busy = false
-    local current = Game.lastClientClick(a)
+    local ok, fired, current
+    if CONFIG.clickMethod == "Nativo" then
+      local last = a.LastDeflectCallAt
+      ok = pcall(a.Deflect, a)
+      state.busy = false
+      current = Game.lastClientClick(a)
+      fired = ok and (last ~= a.LastDeflectCallAt or current ~= token)
+      D.manualSpamStatus = fired and "Nativo" or "input-unavailable"
+    else
+      ok, fired = pcall(sendInput, a, hint)
+      state.busy = false
+      current = Game.lastClientClick(a)
+    end
     if current and current ~= token then
       state.lastSpamCall = a.LastDeflectCallAt
       if before == S.spamCalls then

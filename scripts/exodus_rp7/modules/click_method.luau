@@ -5,143 +5,6 @@ CONFIG.clickMethod = "Button"
 
 -- input
 local UIS = game:GetService("UserInputService")
-local virtualInput
-do
-  local ok, service = pcall(game.GetService, game, "VirtualInputManager")
-  if ok then virtualInput = service end
-end
-function Game.desktopInput()
-  if Game.input and Game.input.InputMethod == 1 then return true end
-  if Game.input and (Game.input.InputMethod == 2 or Game.input.InputMethod == 3) then return false end
-  return UIS.KeyboardEnabled and (not UIS.TouchEnabled or UIS:GetLastInputType() == Enum.UserInputType.Keyboard)
-end
-local virtualKeys = {
-  Zero = 0x30,
-  One = 0x31,
-  Two = 0x32,
-  Three = 0x33,
-  Four = 0x34,
-  Five = 0x35,
-  Six = 0x36,
-  Seven = 0x37,
-  Eight = 0x38,
-  Nine = 0x39,
-  Space = 0x20,
-  Tab = 0x09,
-  Return = 0x0D,
-  Backspace = 0x08,
-  LeftShift = 0xA0,
-  RightShift = 0xA1,
-  LeftControl = 0xA2,
-  RightControl = 0xA3,
-  LeftAlt = 0xA4,
-  RightAlt = 0xA5,
-  Insert = 0x2D,
-  Delete = 0x2E,
-  Home = 0x24,
-  End = 0x23,
-  PageUp = 0x21,
-  PageDown = 0x22,
-  Left = 0x25,
-  Up = 0x26,
-  Right = 0x27,
-  Down = 0x28,
-  Semicolon = 0xBA,
-  Equals = 0xBB,
-  Comma = 0xBC,
-  Minus = 0xBD,
-  Period = 0xBE,
-  Slash = 0xBF,
-  Backquote = 0xC0,
-  LeftBracket = 0xDB,
-  BackSlash = 0xDC,
-  RightBracket = 0xDD,
-  Quote = 0xDE,
-}
-local function virtualKey(key)
-  local name = key.Name
-  if name:match("^[A-Z]$") then return string.byte(name) end
-  local f = tonumber(name:match("^F(%d+)$"))
-  if f and f >= 1 and f <= 24 then return 0x6F + f end
-  local n = tonumber(name:match("^Keypad(%d)$"))
-  if n then return 0x60 + n end
-  return virtualKeys[name]
-end
-function Game.desktopKey(a)
-  local function valid(key)
-    return typeof(key) == "EnumItem"
-      and key.EnumType == Enum.KeyCode
-      and key ~= Enum.KeyCode.Unknown
-      and not key.Name:match("^Button")
-      and not key.Name:match("^DPad")
-  end
-  local function choose(bind)
-    if type(bind) ~= "table" then return nil end
-    if valid(bind.Key) then return bind.Key end
-    if valid(bind.AlternateKey) then return bind.AlternateKey end
-  end
-  if type(a.GetKeybindBySlotID) == "function" then
-    local ok, value = pcall(a.GetKeybindBySlotID, a)
-    if ok and choose(value) then return choose(value) end
-  end
-  if Game.keybinds then
-    local ok, value = pcall(Game.keybinds.Get, Game.keybinds, "Blocking")
-    if ok then return choose(value) end
-  end
-end
-function Game.keyboardPress(a, previous)
-  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
-  local key = Game.desktopKey(a)
-  D.desktopKey = key and key.Name or nil
-  if not key then return false, "keyboard-unbound" end
-  if UIS:IsKeyDown(key) then return false, "keyboard-already-held" end
-  local sent, failure
-  if virtualInput then
-    sent, failure = pcall(function() virtualInput:SendKeyEvent(true, key, false, game) end)
-    if sent then
-      D.keyboardBackend = "VirtualInputManager"
-      task.wait()
-      pcall(function() virtualInput:SendKeyEvent(false, key, false, game) end)
-    end
-  end
-  if not sent then
-    local press, release = env.keypress or keypress, env.keyrelease or keyrelease
-    local vk = virtualKey(key)
-    if type(press) == "function" and type(release) == "function" and vk then
-      sent, failure = pcall(press, vk)
-      if sent then
-        D.keyboardBackend = "keypress/keyrelease"
-        task.wait()
-        pcall(release, vk)
-      end
-    end
-  end
-  if not sent then
-    D.keyboardError = tostring(failure or "keyboard API unavailable")
-    return false, "keyboard-api-unavailable"
-  end
-  local deadline = clock() + 0.07
-  while running and Game.lastClientClick(a) == previous and clock() < deadline do
-    task.wait()
-  end
-  D.keyboardError = nil
-  return true
-end
-function Game.matchTouchTap(a, previous)
-  local event = child(RS, "TouchTap")
-  if not event or not event:IsA("BindableEvent") then return false, "touch-tap-unavailable" end
-  if UIS:GetFocusedTextBox() then return false, "keyboard-text-focused" end
-  local before = a.LastDeflectCallAt
-  event:Fire()
-  D.keyboardBackend = "native TouchTap"
-  local deadline = clock() + 0.07
-  while running and Game.lastClientClick(a) == previous and a.LastDeflectCallAt == before and clock() < deadline do
-    task.wait()
-  end
-  if Game.lastClientClick(a) ~= previous then return true end
-  if a.LastDeflectCallAt ~= before then return false, "native-input-declined" end
-  return false, "native-input-unobserved"
-end
 function Game.rp7FireConnections(instance, signalName)
   if not instance or type(getconnections) ~= "function" then return false end
   local fired = false
@@ -150,15 +13,22 @@ function Game.rp7FireConnections(instance, signalName)
     if not signal then return end
     for _, connection in pairs(getconnections(signal)) do
       if type(connection.Fire) == "function" then
-        if pcall(function() connection:Fire() end) then fired = true end
+        if pcall(connection.Fire, connection) then fired = true end
       end
     end
   end)
   return ok and fired
 end
 function Game.rp7BlockButtons()
+  local first, second = Game.blockFirst, Game.blockSecond
+  if Game.buttonsEpoch == spamEpoch and (not first or first:IsDescendantOf(player))
+    and (not second or second:IsDescendantOf(player)) then return first, second end
+  Game.buttonsEpoch = spamEpoch
   local pg = child(player, "PlayerGui")
-  return path(pg, "HUD/MobileSmall/Block/Detection"), path(pg, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  first = path(pg, "HUD/MobileSmall/Block/Detection")
+  second = path(pg, "Interface/MobileUI/Buttons/Jump/BLOCK/Button")
+  Game.blockFirst, Game.blockSecond = first, second
+  return first, second
 end
 function Game.rp7Click(observed, allowRemote, prepared)
   local state = Spam.state

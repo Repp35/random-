@@ -28,10 +28,10 @@ task.spawn(function()
     if not finite(distance) or distance < 0 or distance >= 10000 or distance > Game.range(player, nil, a) + hook.Speed * lead then return false, "boss-wait" end
     return true, "boss-incoming"
   end
-  local function permitted(a, hint)
+  local function permitted(a, hint, revalidate)
     local state = Spam.state
     state.allowed = false
-    if not running or Spam.manualEnabled or not Spam.enabled or not a or Game.blockAbility() ~= a or Game.inputBusy then return false end
+    if not running or Spam.manualEnabled or not Spam.enabled or not a or (revalidate and Game.blockAbility() ~= a) or Game.inputBusy then return false end
     local queue = Game.clickQueue(a)
     if not queue or #queue >= Game.clickLimit() - 1 then
       D.spamGateReason = "reserve-ap"
@@ -49,7 +49,7 @@ task.spawn(function()
     D.spamGateReason = ok and reason or tostring(allowed)
     if not ok or not allowed then return false end
     state.ability, state.sample, state.allowed = a, match.sample, true
-    return true
+    return queue
   end
   local function sendInput(known, hint)
     local ok, fired
@@ -66,7 +66,7 @@ task.spawn(function()
       local before = known and known.LastDeflectCallAt
       ok, fired = pcall(Game.rp7Click, nil, false, hint)
       if known and ok and fired == false and known.LastDeflectCallAt == before then
-        if not Spam.state.allowed or not permitted(known, hint) then return false end
+        if not Spam.state.allowed or not permitted(known, hint, true) then return false end
         ok = pcall(known.Deflect, known)
         fired = ok and known.LastDeflectCallAt ~= before
       end
@@ -84,12 +84,23 @@ task.spawn(function()
       state.allowed = false
       return false
     end
-    if not permitted(a, hint) then return false end
-    local before, token = S.spamCalls, Game.lastClientClick(a)
+    local queue = permitted(a, hint)
+    if not queue then return false end
+    local before, token = S.spamCalls, queue[#queue] or Game.lastClientClick(a)
     S.spamAttempts, state.busy = S.spamAttempts + 1, true
-    local ok, fired = pcall(sendInput, a, hint)
-    state.busy = false
-    local current = Game.lastClientClick(a)
+    local ok, fired, current
+    if CONFIG.clickMethod == "Nativo" then
+      local last = a.LastDeflectCallAt
+      ok = pcall(a.Deflect, a)
+      state.busy = false
+      current = Game.lastClientClick(a)
+      fired = ok and (last ~= a.LastDeflectCallAt or current ~= token)
+      D.manualSpamStatus = fired and "Nativo" or "input-unavailable"
+    else
+      ok, fired = pcall(sendInput, a, hint)
+      state.busy = false
+      current = Game.lastClientClick(a)
+    end
     if current and current ~= token then
       state.lastSpamCall = a.LastDeflectCallAt
       if before == S.spamCalls then

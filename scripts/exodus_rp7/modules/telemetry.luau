@@ -67,6 +67,7 @@ function Game.bindEvents()
   end
 end
 function Game.readFlight(seq, stamp, position, target, highlight, flight, possessor, locked, teleported, bounced)
+  if not running or not AP.enabled then return end
   if typeof(seq) == "buffer" then
     if not running or not Game.rep or not Game.sim then return end
     if buffer.len(seq) < 96 then return Game.rejectBall("short-buffer") end
@@ -85,10 +86,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     if not ok or type(decoded) ~= "table" then return Game.rejectBall("decode") end
     local flightId = workspace:GetAttribute("GameBallFlight")
     if not finite(flightId) then return Game.rejectBall("flight") end
-    local native = table.clone(decoded)
-    native.bufferSnapshot = true
     decoded.flightId, decoded.nativeSeq, decoded.returnTime, decoded.returning = flightId, decoded.seq, 0, false
-    decoded.nativeFlight = native
     if Game.acceptMatch(decoded, "decoded-buffer") then
       if Spam.opponentId then Spam.packetGate(decoded) end
       Runtime.ballChanged(decoded)
@@ -121,7 +119,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
   then
     return Game.rejectBall("invalid-sync")
   end
-  local native = table.clone(flight)
+  local native = flight
   local direction = vector(native.dir) and native.dir or FORWARD
   local s = {
     seq = seq % 65536,
@@ -144,7 +142,7 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     possessed = (possessor or 0) ~= 0 or native.possessed == true,
     bouncesLeft = native.bouncesLeft or 0,
     bounced = bounced == true,
-    nativeFlight = native,
+    missingDirection = native.dir == nil,
   }
   if Game.acceptMatch(s, "BallSyncData") then
     if Spam.opponentId then Spam.packetGate(s) end
