@@ -2565,7 +2565,6 @@ function Spam.authorize(a)
   if not Spam.exchangeBall or Game.currentBall() ~= Spam.exchangeBall then return Spam.stopExchange("ball-removed") end
   local target = workspace:GetAttribute("GameBallTarget")
   if target == 0 or target == -1 or target == -99999 then return Spam.stopExchange("reset") end
-  if finite(target) and target ~= uid and target ~= id then return Spam.stopExchange("third-target") end
   local _, other = Game.liveOpponent(id)
   if not other then return Spam.stopExchange("opponent") end
   return true, "exchange"

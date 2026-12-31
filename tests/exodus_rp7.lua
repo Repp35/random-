@@ -547,7 +547,9 @@ do
   expect(true,"both cameras turn")
   camera.LookVector,remote.LookVector=vec(1),vec(-1)
   world.GameBallTarget=3
-  expect(false,"third target immediately ends exchange")
+  expect(true,"third target keeps active exchange")
+  world.GameBallTarget=0
+  expect(false,"reset ends exchange")
   world.GameBallTarget=1
   expect(false,"same parry cannot restart")
   check(env.D.spamGateReason=="await-parry","exit latch")
@@ -645,7 +647,7 @@ do
   env.Spam.enabled=true
   exchange()
   -- No overlap: 10 studs of free travel after both players' 9-stud ranges.
-  world.GameBallTarget=3
+  world.GameBallTarget=0
   expect(false,"finish previous test pair")
   now=now+1
   world.GameBallTarget,world.LastParryBy,world.LastParryTarget=2,1,2
@@ -666,8 +668,8 @@ do
   remote.LookVector=vec(-1)
   expect(false,"original entry rejects outbound without overlap")
   expect(false,"pair history cannot bypass overlap")
-  world.GameBallTarget=3
-  expect(false,"redirect ends ranged clash")
+  world.GameBallTarget=0
+  expect(false,"reset ends ranged clash")
   now=now+0.06
   world.GameBallTarget,world.LastParryBy,world.LastParryTarget=1,2,1
   world.LastParryAt,s.serverTime,s.receivedAt,s.receivedAtServer=now-0.04,now-0.03,now,now
@@ -681,7 +683,7 @@ do
   f.latestParry.stamp=world.LastParryAt-0.03
   s.position=vec(8)
   expect(true,"original entry accepts confirmed inbound return")
-  world.GameBallTarget=3
+  world.GameBallTarget=0
   expect(false,"clear ranged exchange before raid")
   -- Repeated pressure cycles with alternating targets and real heartbeat batches.
   env.CONFIG.clickMethod="Nativo"
@@ -710,11 +712,11 @@ do
   end
   check(continuous,"24 successive close returns across changing flights")
   a.Cooldown,a.PendingPredictUntil=0,nil
-  world.GameBallTarget=3
+  world.GameBallTarget=0
   expect(false,"end simulated rally")
   env.CONFIG.clickMethod="Nativo"
   local normalDeflect=a.Deflect
-  local function interrupt(change,label)
+  local function interrupt(change,label,expected)
     exchange()
     local n=0
     function a:Deflect()
@@ -724,17 +726,17 @@ do
     end
     now=now+0.02
     assert(coroutine.resume(worker,0.01))
-    check(n==1,label.." / "..n.." calls")
+    check(n==(expected or 1),label.." / "..n.." calls")
     a.Deflect=normalDeflect
   end
-  interrupt(function() world.GameBallTarget=3 end,"third player blocks second request")
+  interrupt(function() world.GameBallTarget=3 end,"third player keeps full batch",10)
   interrupt(function() ball=nil end,"ball removal blocks second request")
   ball={}
   interrupt(function() g.liveOpponent=no end,"dead opponent blocks second request")
   g.liveOpponent=live
   interrupt(function() cap=1 end,"reserve checked for each request")
   cap=50
-  world.GameBallTarget=3
+  world.GameBallTarget=0
   expect(false,"clear active exchange")
   exchange()
   env.CONFIG.clickMethod="Button"
