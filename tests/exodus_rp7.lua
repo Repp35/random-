@@ -508,6 +508,8 @@ do
     liveOpponent=function(id) if id==2 then return them,other end end,
     deflectWindow=function() return 0.4 end,frozenUntil=no,range=function() return 9 end,
     lastClientClick=function() return a.token end}
+  local ball={}
+  g.currentBall=function() return ball end
   local worker
   local env=setmetatable({Spam={state={},manualEnabled=false},Game=g,AP=ap,D={},S={spamCalls=0,spamAttempts=0,calls=0},
     child=function(obj,key) return obj[key] end,match=f,root=own,player=me,uid=1,mode="match",running=true,workspace=world,
@@ -539,25 +541,11 @@ do
   check(env.S.spamAttempts==10 and env.S.spamCalls==1,"native debounce vs attempts")
   now=10.01
   s.previousPosition,s.unaligned,s.bounced=vec(4),true,true
-  expect(false,"no unverified press: ball oscillation cannot interrupt active exchange")
-  check(env.Spam.opponentId==2,"ball oscillation cannot interrupt active exchange")
+  expect(true,"oscillation keeps active exchange")
   s.previousPosition,s.unaligned,s.bounced=vec(8),false,false
-  world.CurrentCamera=nil
-  expect(false,"no unverified press: missing camera is not a different target")
-  check(env.Spam.opponentId==2,"missing camera is not a different target")
-  world.CurrentCamera={CFrame=camera}
-  camera.LookVector=vec(-1)
-  expect(false,"local aim selects third player")
-  camera.LookVector=vec(1)
-  expect(false,"restored camera cannot rearm same parry")
-  world.LastParryAt,s.serverTime=9.95,9.96
-  expect(true,"new exchange")
-  remote.LookVector=vec(1)
-  expect(false,"remote aim selects third player")
-  remote.LookVector=vec(-1)
-  expect(false,"remote aim cannot rearm same parry")
-  world.LastParryAt,s.serverTime=9.96,9.97
-  expect(true,"fresh pair before redirect")
+  camera.LookVector,remote.LookVector=vec(-1),vec(1)
+  expect(true,"both cameras turn")
+  camera.LookVector,remote.LookVector=vec(1),vec(-1)
   world.GameBallTarget=3
   expect(false,"third target immediately ends exchange")
   world.GameBallTarget=1
@@ -602,95 +590,8 @@ do
   world.ClashHits=0
   expect(true,"counter alone cannot end exchange")
   them.DarkSealed=true
-  expect(false,"opponent Dark Seal ends exchange")
-  check(env.D.spamGateReason=="dark-seal","confirmed Dark Seal")
+  expect(true,"seal does not end an active exchange")
   them.DarkSealed=false
-  world.ClashHits=1
-  other.Position=vec(10)
-  expect(false,"closing gap cannot restart old parry")
-  world.LastParryAt,s.serverTime=9.99,10
-  s.previousPosition,s.direction,s.contact=nil,nil,true
-  env.ping=0.18
-  expect(true,"confirmed contact without direction")
-  now=10.07
-  expect(true,"fast exchange still within interval")
-  ap.missed=function() return true end
-  expect(false,"confirmed miss ends exchange")
-  ap.missed=no
-  check(env.D.spamGateReason=="inactive","miss receipt")
-  world.LastParryAt,s.serverTime,s.receivedAt=10.04,10.05,10.07
-  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=2,2,1,2
-  s.direction,s.contact=vec(1),false
-  expect(true,"outbound reach")
-  s.position,other.Position=vec(10),vec(15)
-  expect(true,"outbound ball can leave own radius")
-  world.GameBallTarget=0
-  expect(false,"cleared target ends exchange")
-  world.GameBallTarget=2
-  s.position=vec(8)
-  expect(false,"outbound cannot rearm on same stamp")
-  world.LastParryAt,s.serverTime=10.055,10.06
-  expect(true,"fresh shared contact")
-  other.AssemblyLinearVelocity=vec(40)
-  expect(true,"projected separation alone cannot stop exchange")
-  other.AssemblyLinearVelocity=vec(0)
-  own.Position=vec(-13)
-  expect(true,"fast ball still covers the gap")
-  s.speed=40
-  expect(true,"high latency keeps a reachable return active")
-  me.DarkSealed=true
-  expect(false,"local Dark Seal ends exchange")
-  me.DarkSealed=false
-  expect(false,"same parry stays stopped after Dark Seal")
-  own.Position,s.speed=vec(0),300
-  world.LastParryAt,s.serverTime=10.065,10.07
-  s.nativeFlight={bufferSnapshot=true,direction=s.direction}
-  expect(true,"first decoded outgoing packet has direction without dir")
-  env.CONFIG.clickMethod="Button"
-  g.rp7Click=function() return false end
-  now=10.08
-  expect(true,"missing button uses native input")
-  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=1,1,2,1
-  world.LastParryAt,s.serverTime,s.receivedAt=10.07,10.08,10.08
-  s.direction,s.flightId=vec(-1),4
-  f.blockedFlight=nil
-  expect(true,"same pair reversal stays active")
-  f.blockedFlight=4
-  env.CONFIG.apPrecision=10
-  expect(true,"direct contact even with low AP anticipation")
-  g.inputBusy=true
-  expect(false,"AP owns input")
-  g.inputBusy=false
-  expect(true,"transient input conflict does not cancel exchange")
-  f.sample=nil
-  expect(false,"no unverified press: packet gap does not break pair")
-  check(env.Spam.opponentId==2,"packet gap does not break pair")
-  world.LastParryAt,world.LastParryBy=10.09,3
-  expect(false,"new attacker ends pair immediately")
-  f.sample=s
-  world.LastParryAt,world.LastParryBy,s.serverTime,s.receivedAt,now=10.1,2,10.11,10.11,10.11
-  world.ClashHits=0
-  expect(true,"original entry does not require clash counter")
-  world.ClashHits=2
-  now=10.21
-  expect(true,"replication delay is not a stalled exchange")
-  world.LastParryAt,s.serverTime,s.receivedAt,now=10.22,10.23,10.23,10.23
-  expect(true,"120ms return keeps active pair")
-  s.speed=110
-  expect(true,"close pair survives borderline travel time")
-  s.speed=300
-  now=10.43
-  expect(true,"parry age alone cannot stop exchange")
-  world.LastParryAt,s.serverTime,s.receivedAt=10.42,10.43,10.43
-  expect(true,"late reversal stays active")
-  s.speed=0
-  expect(false,"no unverified press: zero speed sample cannot end exchange")
-  check(env.Spam.opponentId==2,"zero speed sample cannot end exchange")
-  g.frozenUntil=function() return 11 end
-  expect(false,"confirmed illusion freeze ends exchange")
-  g.frozenUntil=no
-  expect(false,"same parry stays stopped after freeze")
-  -- Use the real worker: the exit must happen before the first click in a batch.
   local function exchange()
     now=now+1
     env.ping,env.jitter,g.apPing=0.05,0,nil
@@ -710,269 +611,39 @@ do
   end
   exchange()
   own.Position=vec(-18)
-  expect(false,"walking away from slow ball yields to AP before another press")
-  check(env.D.spamGateReason=="ap-handoff","distinct handoff reason")
-  own.Position=vec(0)
-  expect(false,"handoff cannot restart without new parry")
+  expect(true,"distance no longer hands off to AP")
+  other.AssemblyLinearVelocity=vec(500)
+  expect(true,"dash does not end active exchange")
+  a.Cooldown=1
+  ap.missed=function() return true end
+  g.frozenUntil=function() return now+1 end
+  expect(true,"cooldown, freeze and miss do not end exchange")
+  a.Cooldown,ap.missed,g.frozenUntil=0,no,no
+  world.GameBallTarget=nil
+  expect(true,"temporary missing target")
+  ball=nil
+  expect(false,"ball removed")
+  ball={}
   exchange()
-  own.Position,s.speed=vec(-18),300
-  expect(true,"same separation keeps fast exchange")
-  s.speed,env.ping=40,0.18
-  expect(true,"high round-trip cost keeps reachable exchange")
-  g.apPing=0.05
-  own.AssemblyLinearVelocity=vec(35)
-  expect(true,"closing players can still meet in time")
-  own.AssemblyLinearVelocity=vec(0)
-  g.range=function() return 14 end
-  expect(true,"overlapping effective ranges prevent handoff")
-  g.range=function() return 9 end
-  s.bounced=true
-  expect(false,"no unverified press: bounce cannot prove separation")
-  check(env.Spam.opponentId==2,"bounce cannot prove separation")
-  s.bounced,s.unaligned=false,true
-  expect(false,"no unverified press: unaligned flight cannot prove separation")
-  check(env.Spam.opponentId==2,"unaligned flight cannot prove separation")
-  s.unaligned,s.pendingFrom=false,2
-  expect(false,"no unverified press: pending redirect cannot prove separation")
-  check(env.Spam.opponentId==2,"pending redirect cannot prove separation")
-  s.pendingFrom=nil
-  s.serverTime=world.LastParryAt-0.01
-  expect(false,"no unverified press: previous flight speed cannot force handoff")
-  check(env.Spam.opponentId==2,"previous flight speed cannot force handoff")
-  s.serverTime=now-0.03
-  f.sample=nil
-  expect(false,"no unverified press: missing packet retains exchange")
-  check(env.Spam.opponentId==2,"missing packet retains exchange")
-  f.sample=s
-  expect(false,"confirmed separation requires no additional frame")
+  ball={}
+  expect(false,"ball replaced")
   exchange()
-  other.Position=vec(24)
-  s.position=vec(999)
-  expect(false,"no unverified press: single position spike is not evidence of separation")
-  check(env.Spam.opponentId==2,"single position spike is not evidence of separation")
-  s.position=vec(6)
-  s.speed=40
-  g.game.GetSpeedOnDeflect=function() return 0 end
-  expect(false,"return impulse matters at the boundary")
+  world.GameBallTarget=-1
+  expect(false,"ball reset")
   exchange()
-  other.Position=vec(28)
-  env.ping=0.18
-  g.deflectWindow=function() return 0.12 end
-  expect(false,"defense window limits the benefit of network latency")
+  local live=g.liveOpponent
+  g.liveOpponent=function() return nil end
+  expect(false,"opponent dead or left")
+  g.liveOpponent=live
   exchange()
-  other.Position=vec(28)
-  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=1,1,2,1
-  world.LastParryAt,s.serverTime=now-0.02,now-0.01
-  f.blockedFlight,ap.simpleLatched=nil,false
-  expect(true,"never abandon imminent incoming contact before AP")
-  s.position=vec(25)
-  expect(false,"new incoming flight with room for AP")
-  expect(false,"handoff latches the newest parry")
-  check(env.D.lastSpamExit=="ap-handoff" and env.D.spamHandoffGap>env.D.spamHandoffReach,"exit evidence survives await-parry")
+  a.IsOwnerAlive=no
+  expect(false,"local death")
+  a.IsOwnerAlive=function() return true end
   exchange()
-  other.Position=vec(24)
-  s.position=vec(10)
-  s.maxSpeed=40
-  g.maxSpeed=600
-  expect(true,"current flight cap does not erase next deflect bonus")
-  g.maxSpeed=nil
-  other.Position=vec(28)
-  world.GameBallFlight=6
-  g.targetConfirmed=function(_,id)
-    return world.GameBallTarget==id and f.sample==s and s.flightId==world.GameBallFlight
-  end
-  expect(false,"no unverified press: flight replicated before motion cannot cause handoff")
-  check(env.Spam.opponentId==2,"flight replicated before motion cannot cause handoff")
-  world.GameBallFlight=5
-  s.accel,s.maxSpeed=600,600
-  expect(true,"accelerating return can bridge gap")
-  s.maxSpeed=45
-  expect(false,"acceleration stops at speed cap")
+  env.Spam.enabled=false
+  expect(false,"toggle off")
+  env.Spam.enabled=true
   exchange()
-  other.Position=vec(28)
-  s.position=vec(15.5)
-  g.frameBudget=function() return 0.05 end
-  expect(false,"slow frame cannot extend a premature click")
-  exchange()
-  other.Position,s.position=vec(28),vec(15.5)
-  g.frameBudget=function() return 0.016 end
-  expect(false,"same gap can be handled by AP at faster frame rate")
-
-  -- Same players and speed, different time to the next local deflection.
-  exchange()
-  other.Position,s.position,s.speed,s.accel=vec(30),vec(10),80,0
-  env.CONFIG.apPrecision=100
-  expect(false,"outgoing 10/30 must count travel to opponent plus return")
-  check(math.abs(env.D.spamOutboundMs-1000*11/80)<0.001,"earliest opponent range contact")
-  check(math.abs(env.D.spamReturnMs-1000*12/92)<0.001,"boost applies only after turn")
-  check(math.abs(env.D.spamEarlyMs-1000*(11/80+12/92-0.03-0.05))<0.001,"age and input transit counted once")
-  check(math.abs(env.D.spamFullRadius-(9+92*(0.05+0.03+0.016*2)))<0.001,"projected full radius includes ping once")
-  expect(false,"early stop stays latched")
-  exchange()
-  other.Position,s.position,s.speed,s.accel=vec(30),vec(10),300,0
-  expect(true,"fast ball still covers both legs")
-  s.speed,s.position=80,vec(20)
-  expect(true,"same separation with imminent opponent contact")
-  s.position=vec(10)
-  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=1,1,2,1
-  expect(true,"do not add an outbound leg to incoming flight")
-  s.targetId,world.GameBallTarget,world.LastParryBy,world.LastParryTarget=2,2,1,2
-  other.Position,s.position=vec(19),vec(8)
-  expect(true,"small separation after overlap does not stop spam")
-  other.Position,s.position=vec(30),vec(10)
-  other.AssemblyLinearVelocity=vec(-24)
-  expect(true,"approaching opponent shortens both legs")
-  other.AssemblyLinearVelocity=vec(0)
-  s.accel=350
-  expect(true,"acceleration can make return timely")
-  s.accel,s.maxSpeed=0,600
-  s.position=vec(-500)
-  expect(false,"no unverified press: impossible single sample cannot justify a stop")
-  check(env.Spam.opponentId==2,"impossible single sample cannot justify a stop")
-  s.position=vec(10)
-  g.deflectWindow=function() return 0.8 end
-  expect(true,"same path is safe in a wider defense window")
-  g.deflectWindow=function() return 0.25 end
-  s.previousPosition,s.sampleInterval=vec(13),0.01
-  expect(false,"no unverified press: inconsistent outward snapshot cannot force an exit")
-  check(env.Spam.opponentId==2,"inconsistent outward snapshot cannot force an exit")
-  s.previousPosition,s.sampleInterval=nil,nil
-  expect(false,"shortened defense window rejects premature input")
-  exchange()
-  other.Position,s.position,s.speed,s.accel=vec(30),vec(10),80,0
-  local ranges=read(root.."modules/gameinfo.luau"):match("(function Game.rawRange.-)function Game.deflectWindow")
-  env.T,env.CONFIG.maxRadius={DeflectDistance=8.5},16
-  assert(load(ranges,"effective-ranges","t",env))()
-  me.DeflectRange,them.DeflectRange=13,12
-  g.deflectModule={IsCloseRally=function() return false end}
-  expect(true,"published Resilience range shortens the return")
-  other.Position,s.speed=vec(22),25
-  me.DeflectRange,them.DeflectRange=16,16
-  g.deflectModule.IsCloseRally=function(_,radius) return other.Position.Magnitude<=math.max(20,radius+8) end
-  expect(false,"native close rally base range takes precedence")
-  check(math.abs(env.D.spamOutboundMs-1000*3.5/25)<0.001,"close rally uses 8.5 base reach")
-  me.DeflectRange,them.DeflectRange=nil,nil
-  g.deflectModule=nil
-  local dash = read(root.."modules/runtime.luau"):match("(function Spam.dashMotion.-)Runtime.track%(Run.PostSimulation")
-  local miss = read(root.."modules/gameinfo.luau"):match("(function Game.matchMiss.-)function Game.bindRemote")
-  assert(load(dash..miss,"dash and miss","t",env))()
-  own.GetAttribute,other.GetAttribute=attr,attr
-  env.Runtime={queue=function() end}
-  env.S.misses=0
-  env.INF=math.huge
-  world.MatchStatus=6
-  g.oldFlight=function(id) return id and id<world.GameBallFlight end
-  exchange()
-  other.AssemblyLinearVelocity=vec(-120)
-  env.Spam.checkDash()
-  expect(true,"inward dash keeps clash")
-  other.AssemblyLinearVelocity=vec(120)
-  own.AssemblyLinearVelocity=vec(120)
-  env.Spam.checkDash()
-  expect(true,"parallel dash keeps clash")
-  own.AssemblyLinearVelocity=vec(0)
-  s.speed=400
-  env.Spam.checkDash()
-  expect(true,"fast return covers dash")
-  s.speed=40
-  env.Spam.checkDash()
-  expect(false,"opponent dash stops before next batch")
-  check(env.D.lastSpamExit=="dash-separation","dash reason")
-  exchange()
-  g.client={Abilities={{DashRoot=own,MoveDir=vec(-1)}}}
-  env.Spam.checkDash()
-  expect(false,"local dash before velocity replication")
-  g.client=nil
-  exchange()
-  g.matchMiss(true,2,4)
-  expect(true,"old flight miss ignored")
-  g.matchMiss(true,2)
-  check(not env.Spam.opponentId and env.D.lastSpamExit=="confirmed-miss","BallMiss stops synchronously")
-  ap.missReceipt=nil
-  expect(false,"clearing receipt cannot restart same parry")
-  local lock = read(root.."modules/gameinfo.luau"):match("(function Spam.observeDefense.-)Runtime.track")
-  assert(load(lock,"spam lockout","t",env))()
-  exchange()
-  g.observedAbility=a
-  function a:IsAvailable() return self.Cooldown<=0 end
-  a.Cooldown,a.PendingPredictUntil=0.6,now+0.3
-  env.Spam.observeDefense(a)
-  env.Spam.checkLockout()
-  expect(true,"normal cooldown during defense window")
-  now=now+0.31
-  a.Cooldown,a.PendingPredictUntil=0,nil
-  env.Spam.checkLockout()
-  expect(true,"successful parry releases defense")
-  a.Cooldown,a.PendingPredictUntil=0.5,now+0.2
-  env.Spam.observeDefense(a)
-  now=now+0.21
-  a.PendingPredictUntil=nil
-  env.Spam.checkLockout()
-  check(env.D.lastSpamExit=="miss-lockout","expired window and cooldown without BallMiss")
-  expect(false,"no spam on surviving miss")
-  a.Cooldown=0
-  expect(false,"unlock cannot restart old parry")
-  exchange()
-  a.Cooldown,a.PendingPredictUntil=0.5,now+0.2
-  env.Spam.observeDefense(a)
-  now=now+0.21
-  a.PendingPredictUntil,a.PredictedResetUntil=nil,now+0.1
-  env.Spam.checkLockout()
-  expect(true,"predicted reset still being resolved")
-  a.Cooldown,a.PredictedResetUntil=0,nil
-  env.Spam.checkLockout()
-  -- The client subtracts dt in OnClientTick; os.clock can cross the deadline first.
-  for _,duration in ipairs({0.32,0.08}) do
-    a.Cooldown,a.PendingPredictUntil=duration,now+duration
-    env.Spam.observeDefense(a)
-    now=now+duration+0.001
-    a.Cooldown=0.006
-    env.Spam.checkLockout()
-    expect(false,"no unverified press: native tick still pending at clash deadline")
-  check(env.Spam.opponentId==2,"native tick still pending at clash deadline")
-    a.PendingPredictUntil=nil
-    env.Spam.checkLockout()
-    expect(false,"no unverified press: sub-frame residual is not a miss")
-  check(env.Spam.opponentId==2,"sub-frame residual is not a miss")
-    a.Cooldown=0
-    env.Spam.checkLockout()
-  end
-  local confirmSource=read(root.."modules/click_method.luau"):match("(function Game.parryConfirm.-)function Game.clashHit")
-  env.confirm=function() return true end
-  env.S.serverParryEvents,env.S.spamServerParryEvents,env.S.confirmations=0,0,0
-  assert(load(confirmSource,"parry-confirm","t",env))()
-  a.Cooldown,a.PendingPredictUntil=0.4,now+0.08
-  env.Spam.observeDefense(a)
-  g.parryConfirm()
-  now=now+0.09
-  a.PendingPredictUntil=nil
-  env.Spam.checkLockout()
-  expect(false,"positive lockout blocks presses even without an observed window")
-  a.Cooldown=0
-  exchange()
-  local buttonSource=read(root.."modules/click_method.luau"):match("(function Game.rp7Click.-)function Game.inputAttempt")
-  assert(load(buttonSource,"button","t",env))()
-  g.rp7BlockButtons=function() return {},nil end
-  g.rp7FireConnections=function() return true end
-  local function tick()
-    now=now+0.017
-    local ok,err=coroutine.resume(worker,0.017)
-    assert(ok,err)
-  end
-  local beforeToken=a.token
-  tick()
-  tick()
-  check(a.token~=beforeToken,"silent button event must not starve AS")
-  local function pressing(_,signal)
-    if signal=="MouseButton1Down" then a:Deflect() end
-    return true
-  end
-  g.rp7FireConnections=pressing
-  tick()
-  beforeToken=a.token
-  tick()
-  check(a.token~=beforeToken,"working button still drives AS")
-  g.rp7Click=function() return false end
   -- No overlap: 10 studs of free travel after both players' 9-stud ranges.
   world.GameBallTarget=3
   expect(false,"finish previous test pair")
@@ -1031,21 +702,16 @@ do
     f.latestParry={by=by,target=target,stamp=world.LastParryAt}
     if i==1 then f.previousParry={by=target,target=by,stamp=world.LastParryAt-0.05} end
     f.blockedFlight,ap.simpleLatched=s.flightId,incoming
-    if not incoming then g.parryConfirm() end
     local previous=a.token
     local ok,err=coroutine.resume(worker,0.01)
     assert(ok,err)
     if a.token==previous then continuous=false end
     a.Cooldown,a.PendingPredictUntil=0.08,now+0.08
-    env.Spam.observeDefense(a)
-    env.Spam.checkLockout()
   end
   check(continuous,"24 successive close returns across changing flights")
   a.Cooldown,a.PendingPredictUntil=0,nil
-  env.Spam.checkLockout()
   world.GameBallTarget=3
   expect(false,"end simulated rally")
-  -- Change state synchronously during a batch, before the next worker heartbeat.
   env.CONFIG.clickMethod="Nativo"
   local normalDeflect=a.Deflect
   local function interrupt(change,label)
@@ -1061,69 +727,28 @@ do
     check(n==1,label.." / "..n.." calls")
     a.Deflect=normalDeflect
   end
-  interrupt(function() camera.LookVector=vec(-1) end,"local turn blocks second request")
-  camera.LookVector=vec(1)
-  expect(false,"local turn latches same stamp")
-  interrupt(function() remote.LookVector=vec(1) end,"opponent turn blocks second request")
-  remote.LookVector=vec(-1)
-  interrupt(function() a.Cooldown=0.8 end,"unobserved lockout blocks second request")
-  world.LastParryAt,s.serverTime=now,now
-  expect(false,"new stamp cannot bypass active lockout")
-  a.Cooldown=0
   interrupt(function() world.GameBallTarget=3 end,"third player blocks second request")
-  interrupt(function() me.DarkSealed=true end,"Dark Seal blocks second request")
-  me.DarkSealed=false
-  interrupt(function() g.frozenUntil=function() return now+1 end end,"freeze blocks second request")
-  g.frozenUntil=no
-  interrupt(function() f.sample=nil end,"missing flight blocks second request")
-  f.sample=s
-  world.GameBallTarget=3
-  expect(false,"clear missing flight")
+  interrupt(function() ball=nil end,"ball removal blocks second request")
+  ball={}
+  interrupt(function() g.liveOpponent=no end,"dead opponent blocks second request")
+  g.liveOpponent=live
   interrupt(function() cap=1 end,"reserve checked for each request")
   cap=50
   world.GameBallTarget=3
-  expect(false,"close interrupted exchange")
-  interrupt(function() g.matchMiss(true,2) end,"BallMiss during batch")
-  ap.missReceipt=nil
+  expect(false,"clear active exchange")
   exchange()
   env.CONFIG.clickMethod="Button"
   local prev=a.token
-  g.rp7Click=function() camera.LookVector=vec(-1) return false end
+  g.rp7Click=function() ball=nil return false end
   now=now+0.02
   assert(coroutine.resume(worker,0.01))
-  check(prev==a.token,"button fallback checks camera again")
-  camera.LookVector=vec(1)
-  g.rp7Click=function() return false end
+  check(prev==a.token,"button fallback checks ball again")
+  ball={}
   env.CONFIG.clickMethod="Nativo"
-  exchange()
-  local oldAim=g.aim.FindClosestPlayerToCameraFromArray
-  g.aim.FindClosestPlayerToCameraFromArray=function(_,owner) return owner==me and them or me end
-  camera.LookVector=vec(-1)
-  expect(false,"sole remaining candidate behind camera is not a valid aim")
-  camera.LookVector=vec(1)
-  g.aim.FindClosestPlayerToCameraFromArray=oldAim
-  exchange()
-  a.PendingPredictUntil,a.Cooldown=now-0.001,0.6
-  env.Spam.defense=nil
-  expect(false,"expired native window cannot wait for next tick")
-  a.PendingPredictUntil,a.Cooldown=nil,0
-  local signals={}
-  env.Runtime.bind=function(key,obj,sig,fn) signals[key]=fn end
-  world.CurrentCamera.GetPropertyChangedSignal=function() return {} end
-  them.GetAttributeChangedSignal=function() return {} end
-  exchange()
-  camera.LookVector=vec(-1)
-  signals["as-view"]()
-  check(not env.Spam.opponentId and not env.D.spamming,"camera change ends spam without a heartbeat")
-  camera.LookVector=vec(1)
-  exchange()
-  remote.LookVector=vec(1)
-  signals["as-opponent-view"]()
-  check(not env.Spam.opponentId and not signals["as-view"],"remote change ends spam and removes listeners")
-  remote.LookVector=vec(-1)
   do
     now=now+1
     env.CONFIG.targetPredictionMaxAge=0.1
+    g.deflectWindow=function() return 0.4 end
     s.sampleInterval=0.02
     g.nativePressGate=no
     world.GameBallTarget,world.LastParryBy,world.LastParryTarget=2,1,2

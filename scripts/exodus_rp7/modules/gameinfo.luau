@@ -254,6 +254,7 @@ function Game.invalidateBall(reason, rearm)
   if mode == "match" then Runtime.cancel() end
 end
 function Game.rejectBall(reason, rearm)
+  if reason == "reset" and Spam.opponentId then Spam.stopExchange("reset") end
   S.rejectedPackets = S.rejectedPackets + 1
   D.lastPacketRejection = reason
   if reason ~= "order" and reason ~= "age" then Game.invalidateBall(reason, rearm) end
@@ -382,11 +383,6 @@ end
 function Game.matchMiss(nonfatal, lastDeflector, flightId)
   if running and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
     if Game.oldFlight(flightId) then return end
-    if Spam.opponentId then
-      local stamp = workspace:GetAttribute("LastParryAt")
-      if finite(stamp) and stamp > Spam.activeStamp then Spam.activeStamp = stamp end
-      Spam.stopExchange("confirmed-miss")
-    end
     local a = Game.blockAbility()
     AP.missReceipt = {
       ability = a,
@@ -557,40 +553,6 @@ function Game.rootVelocity()
 end
 Game.pressObservers = setmetatable({}, { __mode = "k" })
 Game.pressSerial = setmetatable({}, { __mode = "k" })
-function Spam.observeDefense(a)
-  if not Spam.opponentId or a ~= Game.observedAbility then return end
-  local deadline = a.PendingPredictUntil or a.PredictedResetUntil
-  if not finite(deadline) or deadline <= clock() then return end
-  local pending = Spam.defense
-  if pending and pending.deadline == deadline and pending.ability == a and pending.opponent == Spam.opponentId then return end
-  Spam.defense = { ability = a, deadline = deadline, character = player.Character, opponent = Spam.opponentId, stamp = Spam.activeStamp }
-end
-function Spam.checkLockout()
-  local pending = Spam.defense
-  if not pending then return end
-  local a = pending.ability
-  if not Spam.opponentId or pending.opponent ~= Spam.opponentId or a ~= Game.observedAbility or pending.character ~= player.Character or mode ~= "match" then
-    Spam.defense = nil
-    return
-  end
-  local stamp = workspace:GetAttribute("LastParryAt")
-  if finite(stamp) and stamp > pending.stamp and workspace:GetAttribute("LastParryBy") == uid then
-    Spam.defense = nil
-    return
-  end
-  local now = clock()
-  if finite(a.PredictedResetUntil) and now < a.PredictedResetUntil then return end
-  if a:IsAvailable(true) then
-    Spam.defense = nil
-    return
-  end
-  if now < pending.deadline or finite(a.PendingPredictUntil) then return end
-  if not finite(a.Cooldown) or a.Cooldown <= Game.frameBudget() then return end
-  Spam.defense = nil
-  if finite(stamp) then Spam.activeStamp = max(stamp, Spam.activeStamp) end
-  Spam.stopExchange("miss-lockout")
-end
-Runtime.track(Run.PostSimulation:Connect(Spam.checkLockout))
 function Game.bindPressObserver(a)
   if Game.pressObservers[a] or type(a.SendPress) ~= "function" then return end
   Runtime.hook(
@@ -610,7 +572,6 @@ function Game.bindPressObserver(a)
   local function finish(self, value, ...)
     if running then
       if value == 1 then
-        Spam.observeDefense(self)
         AP:observePress(self, clock())
       end
       if value == 1 and Spam.state.ability == self and Spam.state.busy then

@@ -329,7 +329,6 @@ function Game.deflect(a, origin, fierce)
   return true
 end
 function Game.parryConfirm()
-  Spam.defense = nil
   S.serverParryEvents = S.serverParryEvents + 1
   if Spam.state.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
   local a = Game.blockAbility()

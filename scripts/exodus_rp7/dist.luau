@@ -854,6 +854,7 @@ function Game.invalidateBall(reason, rearm)
   if mode == "match" then Runtime.cancel() end
 end
 function Game.rejectBall(reason, rearm)
+  if reason == "reset" and Spam.opponentId then Spam.stopExchange("reset") end
   S.rejectedPackets = S.rejectedPackets + 1
   D.lastPacketRejection = reason
   if reason ~= "order" and reason ~= "age" then Game.invalidateBall(reason, rearm) end
@@ -982,11 +983,6 @@ end
 function Game.matchMiss(nonfatal, lastDeflector, flightId)
   if running and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then
     if Game.oldFlight(flightId) then return end
-    if Spam.opponentId then
-      local stamp = workspace:GetAttribute("LastParryAt")
-      if finite(stamp) and stamp > Spam.activeStamp then Spam.activeStamp = stamp end
-      Spam.stopExchange("confirmed-miss")
-    end
     local a = Game.blockAbility()
     AP.missReceipt = {
       ability = a,
@@ -1157,40 +1153,6 @@ function Game.rootVelocity()
 end
 Game.pressObservers = setmetatable({}, { __mode = "k" })
 Game.pressSerial = setmetatable({}, { __mode = "k" })
-function Spam.observeDefense(a)
-  if not Spam.opponentId or a ~= Game.observedAbility then return end
-  local deadline = a.PendingPredictUntil or a.PredictedResetUntil
-  if not finite(deadline) or deadline <= clock() then return end
-  local pending = Spam.defense
-  if pending and pending.deadline == deadline and pending.ability == a and pending.opponent == Spam.opponentId then return end
-  Spam.defense = { ability = a, deadline = deadline, character = player.Character, opponent = Spam.opponentId, stamp = Spam.activeStamp }
-end
-function Spam.checkLockout()
-  local pending = Spam.defense
-  if not pending then return end
-  local a = pending.ability
-  if not Spam.opponentId or pending.opponent ~= Spam.opponentId or a ~= Game.observedAbility or pending.character ~= player.Character or mode ~= "match" then
-    Spam.defense = nil
-    return
-  end
-  local stamp = workspace:GetAttribute("LastParryAt")
-  if finite(stamp) and stamp > pending.stamp and workspace:GetAttribute("LastParryBy") == uid then
-    Spam.defense = nil
-    return
-  end
-  local now = clock()
-  if finite(a.PredictedResetUntil) and now < a.PredictedResetUntil then return end
-  if a:IsAvailable(true) then
-    Spam.defense = nil
-    return
-  end
-  if now < pending.deadline or finite(a.PendingPredictUntil) then return end
-  if not finite(a.Cooldown) or a.Cooldown <= Game.frameBudget() then return end
-  Spam.defense = nil
-  if finite(stamp) then Spam.activeStamp = max(stamp, Spam.activeStamp) end
-  Spam.stopExchange("miss-lockout")
-end
-Runtime.track(Run.PostSimulation:Connect(Spam.checkLockout))
 function Game.bindPressObserver(a)
   if Game.pressObservers[a] or type(a.SendPress) ~= "function" then return end
   Runtime.hook(
@@ -1210,7 +1172,6 @@ function Game.bindPressObserver(a)
   local function finish(self, value, ...)
     if running then
       if value == 1 then
-        Spam.observeDefense(self)
         AP:observePress(self, clock())
       end
       if value == 1 and Spam.state.ability == self and Spam.state.busy then
@@ -1579,7 +1540,6 @@ function Game.deflect(a, origin, fierce)
   return true
 end
 function Game.parryConfirm()
-  Spam.defense = nil
   S.serverParryEvents = S.serverParryEvents + 1
   if Spam.state.ability then S.spamServerParryEvents = S.spamServerParryEvents + 1 end
   local a = Game.blockAbility()
@@ -1822,6 +1782,8 @@ function Game.maintenance()
   end
 end
 function Game.resetMatch()
+  if Spam.opponentId then Spam.stopExchange("match-reset") end
+  Spam.stoppedAt = nil
   AP.clearWatch()
   AP.hint, AP.prepared = nil, nil
   AP.pull = nil
@@ -2568,125 +2530,15 @@ function Spam.activeAim(who, part, view, roster)
   if target and (target.Position - origin):Dot(view.LookVector) < 0 then return nil end
   return selected
 end
-function Spam.travelTime(distance, speed, accel, cap, closing)
-  if distance <= 0 then return 0 end
-  local rate = speed + closing
-  if accel <= 0 or speed >= cap then return distance / rate end
-  local ramp = (cap - speed) / accel
-  local covered = (rate + 0.5 * accel * ramp) * ramp
-  if distance > covered then return ramp + (distance - covered) / (cap + closing) end
-  return 2 * distance / (rate + sqrt(rate * rate + 2 * accel * distance))
-end
-function Spam.canHandOff(a, who, other, target, stamp)
-  local s = match.sample
-  if
-    not s
-    or s.targetId ~= target
-    or s.pendingFrom
-    or s.unaligned
-    or s.bounced
-    or not finite(stamp)
-    or stamp ~= Spam.activeStamp
-    or s.serverTime < stamp
-    or not finite(s.speed)
-    or s.speed <= 0
-    or not Game.targetConfirmed(match, target)
-  then
-    return nil
-  end
-  local delta = other.Position - root.Position
-  local span = delta.Magnitude
-  local own, theirs = Game.range(player, nil, a), Game.range(who)
-  local gap = span - own - theirs
-  if not finite(gap) then return nil end
-  if Game.deflectWindow(s.speed) <= 0 then return true end
-  if span <= 0 or ((s.position - root.Position).Magnitude <= own and (s.position - other.Position).Magnitude <= theirs) then return false end
-  local axis = delta.Unit
-  local offset = s.position - root.Position
-  local along = offset:Dot(axis)
-  if along < -own or along > span + theirs or (offset - axis * along).Magnitude > max(own, theirs) then return nil end
-  local net, step = Game.apPing or ping, Game.frameBudget()
-  local age = max(0, Game.server() - s.serverTime)
-  local accel = max(0, s.accel or 0)
-  local cap = max(s.speed, s.maxSpeed or Game.maxSpeed or s.speed)
-  if s.previousPosition and s.sampleInterval and s.sampleInterval > 0 then
-    local movement = (s.position - s.previousPosition):Dot(axis)
-    if (target == uid and movement > 0) or (target ~= uid and movement < 0) then return nil end
-  end
-  local pressSpeed = min(cap, s.speed + accel * (age + net))
-  local toward = max(0, root.AssemblyLinearVelocity:Dot(axis))
-  local outbound, backDistance, speed = 0, max(0, along - own), s.speed
-  if target ~= uid then
-    local approach = max(0, -other.AssemblyLinearVelocity:Dot(axis))
-    outbound = Spam.travelTime(span - theirs - along, speed, accel, cap, approach)
-    local turn = max(along, span - theirs - approach * outbound)
-    backDistance = max(0, min(span, turn) - own - toward * outbound)
-    local bonus = Game.game and Game.game.GetSpeedOnDeflect and Game.game:GetSpeedOnDeflect() or 0
-    local atTurn = min(cap, speed + accel * outbound)
-    cap = max(atTurn, Game.maxSpeed or s.maxSpeed or atTurn + bonus)
-    speed = min(cap, atTurn + max(0, bonus))
-  end
-  if outbound <= age + net then pressSpeed = min(cap, speed + accel * (age + net - outbound)) end
-  local back = Spam.travelTime(backDistance, speed, accel, cap, toward)
-  local early = outbound + back - age - net
-  if not finite(early) then return nil end
-  if early <= 0 then return false end
-  local transit = max(0, (s.receivedAtServer or s.serverTime) - s.serverTime)
-  local window = Game.deflectWindow(pressSpeed)
-  local limit = min(window, window * CONFIG.apWindowFactorMax)
-  if not finite(limit) or limit <= 0 then return nil end
-  if early <= limit then return false end
-  local projected = {
-    speed = speed,
-    serverTime = s.serverTime,
-    receivedAtServer = s.serverTime + transit,
-    sampleInterval = s.sampleInterval,
-  }
-  local full = AP.matchRadius(projected, axis * (own + backDistance), own + backDistance, own, Game.deflectWindow(speed), net, step)
-  if not finite(full) then return nil end
-  local toFull = Spam.travelTime(backDistance - (full - own), speed, accel, cap, toward)
-  local untilAP = outbound + toFull - age + transit
-  if early < window and untilAP <= jitter + step then return false end
-  D.spamFullRadius, D.spamUntilAP = full, untilAP * 1000
-  local available = max(0, age + net + limit - outbound)
-  local ramp = accel > 0 and min(available, (cap - speed) / accel) or 0
-  D.spamHandoffGap = backDistance
-  D.spamHandoffReach = (speed + toward) * available + accel * ramp * (available - ramp * 0.5)
-  D.spamOutboundMs, D.spamReturnMs = outbound * 1000, back * 1000
-  D.spamEarlyMs, D.spamLimitMs = early * 1000, limit * 1000
-  return true
-end
 function Spam.stopExchange(reason)
   local stamp = workspace:GetAttribute("LastParryAt")
   if finite(stamp) and (not Spam.activeStamp or stamp > Spam.activeStamp) then Spam.activeStamp = stamp end
   D.lastSpamExit, D.spamGateReason, D.spamming = reason, reason, false
-  if Spam.watched then
-    Runtime.bind("as-view", nil)
-    Runtime.bind("as-opponent-view", nil)
-    Spam.watched, Spam.watchedCamera = nil, nil
-  end
   Spam.stoppedAt, Spam.activeStamp, Spam.opponentId = Spam.activeStamp, nil, nil
-  Spam.defense = nil
+  Spam.exchangeBall = nil
   Spam.state.pendingButton = nil
   Spam.state.allowed = false
   return false, reason
-end
-function Spam.watchAim(who, other, camera)
-  if Spam.watched == who and Spam.watchedCamera == camera then return end
-  if not camera or not camera.GetPropertyChangedSignal then return end
-  Spam.watched, Spam.watchedCamera = who, camera
-  Runtime.bind("as-view", camera, camera:GetPropertyChangedSignal("CFrame"), function()
-    if not running or Spam.watchedCamera ~= camera or workspace.CurrentCamera ~= camera or not root then return end
-    local selected = Spam.activeAim(player, root, camera.CFrame, AP.roster())
-    if selected ~= Spam.watched and Spam.opponentId then Spam.stopExchange("local-aim") end
-  end)
-  if who.GetAttributeChangedSignal then
-    Runtime.bind("as-opponent-view", who, who:GetAttributeChangedSignal("CamCFrame"), function()
-      if not running or Spam.watched ~= who or not Spam.opponentId then return end
-      local view = Game.getData(who, "CamCFrame", nil)
-      if view and Spam.activeAim(who, other, view, AP.roster()) ~= player then Spam.stopExchange("remote-aim") end
-    end)
-  end
 end
 function Spam.locked(a)
   if not a or not finite(a.Cooldown) or a.Cooldown <= 0 then return false end
@@ -2696,49 +2548,26 @@ function Spam.locked(a)
   return true
 end
 function Spam.authorize(a)
-  local stamp = workspace:GetAttribute("LastParryAt")
   local id = Spam.opponentId
-  if Spam.locked(a) then
-    if id and a.Cooldown > Game.frameBudget() then return Spam.stopExchange("miss-lockout") end
-    return false, "cooldown"
-  end
   if not id then
+    if Spam.locked(a) then return false, "cooldown" end
+    local stamp = workspace:GetAttribute("LastParryAt")
     if finite(stamp) and Spam.stoppedAt and stamp <= Spam.stoppedAt then return false, "await-parry" end
     local allowed, reason = Spam.checkExchange(a, stamp)
     if allowed then
-      Spam.activeStamp = stamp
+      Spam.activeStamp, Spam.exchangeBall = stamp, Game.currentBall()
       Spam.opponentId = match.sample.targetId == uid and workspace:GetAttribute("LastParryBy") or match.sample.targetId
-      local who, other = Game.liveOpponent(Spam.opponentId)
-      Spam.watchAim(who, other, workspace.CurrentCamera)
     end
     return allowed, reason
   end
+  if not Spam.enabled or Spam.manualEnabled or not AP.enabled or mode ~= "match" then return Spam.stopExchange("disabled") end
+  if not root or not a or not a:IsOwnerAlive() then return Spam.stopExchange("inactive") end
+  if not Spam.exchangeBall or Game.currentBall() ~= Spam.exchangeBall then return Spam.stopExchange("ball-removed") end
   local target = workspace:GetAttribute("GameBallTarget")
-  local by = workspace:GetAttribute("LastParryBy")
-  local to = workspace:GetAttribute("LastParryTarget")
-  if not AP.enabled or mode ~= "match" or not root or not a or not a:IsOwnerAlive() or AP:missed(a) then return Spam.stopExchange("inactive") end
-  if target == 0 then return Spam.stopExchange("reset") end
+  if target == 0 or target == -1 or target == -99999 then return Spam.stopExchange("reset") end
   if finite(target) and target ~= uid and target ~= id then return Spam.stopExchange("third-target") end
-  if finite(stamp) and stamp > Spam.activeStamp then
-    if not ((by == uid and to == id) or (by == id and to == uid)) then return Spam.stopExchange("pair-changed") end
-    Spam.activeStamp = stamp
-  end
-  local who, other = Game.liveOpponent(id)
+  local _, other = Game.liveOpponent(id)
   if not other then return Spam.stopExchange("opponent") end
-  if player:GetAttribute("DarkSealed") == true or who:GetAttribute("DarkSealed") == true then return Spam.stopExchange("dark-seal") end
-  if Game.frozenUntil() then return Spam.stopExchange("illusion-frozen") end
-  local roster, camera = AP.roster(), workspace.CurrentCamera
-  Spam.watchAim(who, other, camera)
-  local view = camera and camera.CFrame
-  local remote = Game.getData(who, "CamCFrame", nil)
-  if not view or not remote then return false, "camera-unavailable" end
-  if Spam.activeAim(player, root, view, roster) ~= who then return Spam.stopExchange("local-aim") end
-  if Spam.activeAim(who, other, remote, roster) ~= player then return Spam.stopExchange("remote-aim") end
-  if to ~= target or not ((by == uid and to == id) or (by == id and to == uid)) then return false, "pair-unconfirmed" end
-  if Game.inputBusy or AP.pendingPull(clock()) then return false, "input-pending" end
-  local handoff = Spam.canHandOff(a, who, other, target, stamp)
-  if handoff == nil then return false, "flight-unconfirmed" end
-  if handoff then return Spam.stopExchange("ap-handoff") end
   return true, "exchange"
 end
 
@@ -2886,73 +2715,6 @@ end))
 for _, key in ipairs({ "Lives", "DeflectRange", "AutoParry", "IllusionFrozenUntil" }) do
   Runtime.track(player:GetAttributeChangedSignal(key):Connect(Game.queueEvaluation))
 end
-function Spam.dashMotion(part, localOwner)
-  local v = part.AssemblyLinearVelocity
-  if localOwner and Game.client and Game.client.Abilities then
-    for _, ability in pairs(Game.client.Abilities) do
-      if type(ability) == "table" and ability.DashRoot == part and vector(ability.MoveDir) then return ability.MoveDir * 120, 0.2 end
-    end
-  end
-  local speed = v.Magnitude
-  if speed >= 119 and speed <= 121 and (v.Y or 0) >= 0 then return v, 0.2 end
-  if part:GetAttribute("WindDashUntil") and speed >= 149 and speed <= 201 then return v, 0.8 end
-  return v, nil
-end
-function Spam.checkDash()
-  local id, s = Spam.opponentId, match.sample
-  if not id or not root or not s or s.speed <= 0 or s.pendingFrom or s.unaligned or s.bounced then return end
-  local who, other = Game.liveOpponent(id)
-  if not other then return end
-  local mine, t1 = Spam.dashMotion(root, true)
-  local theirs, t2 = Spam.dashMotion(other, false)
-  if not t1 and not t2 then
-    Spam.dashStart, Spam.dashOther = nil, nil
-    return
-  end
-  local now = clock()
-  if t1 then
-    Spam.dashStart = Spam.dashStart or now
-  else
-    Spam.dashStart = nil
-  end
-  if t2 then
-    Spam.dashOther = Spam.dashOther or now
-  else
-    Spam.dashOther = nil
-  end
-  local ownLeft = t1 and max(0, t1 - (now - Spam.dashStart)) or 0
-  local otherLeft = t2 and max(0, t2 - (now - Spam.dashOther)) or 0
-  local left = max(ownLeft, otherLeft)
-  if left <= 0 or s.serverTime < Spam.activeStamp or not Game.targetConfirmed(match, s.targetId) then return end
-  if s.targetId ~= id and s.targetId ~= uid then return end
-  local delta = other.Position - root.Position
-  local window = Game.deflectWindow(s.speed)
-  local dt = min(window, left)
-  local move = theirs * (t2 and min(dt, otherLeft) or dt) - mine * (t1 and min(dt, ownLeft) or dt)
-  if delta:Dot(move) < 0 or move.Magnitude == 0 then return end
-  local gap = (delta + move).Magnitude - Game.range(player) - Game.range(who)
-  if gap <= 0 then return end
-  local net, step = Game.apPing or ping, Game.frameBudget()
-  local budget = min(window, net * 2 + jitter + step + max(step, s.sampleInterval or 0))
-  local bonus = Game.game and Game.game.GetSpeedOnDeflect and Game.game:GetSpeedOnDeflect() or 0
-  local speed = s.speed + bonus + max(0, s.accel or 0) * (dt + budget)
-  if gap <= speed * budget then return end
-  if s.targetId == uid and (match.blockedFlight ~= s.flightId or not AP.simpleLatched) then
-    local lead = max(0, Game.server() - s.serverTime) + net + jitter + step
-    if (s.position - root.Position).Magnitude <= Game.range(player) + (speed + mine.Magnitude) * lead then return end
-  end
-  local stamp = workspace:GetAttribute("LastParryAt")
-  if not finite(stamp) or stamp > s.serverTime then return end
-  Spam.activeStamp = max(Spam.activeStamp, stamp)
-  Spam.stopExchange("dash-separation")
-end
-Runtime.track(Run.PostSimulation:Connect(function()
-  if running and Spam.opponentId then
-    Spam.checkDash()
-  else
-    Spam.dashStart, Spam.dashOther = nil, nil
-  end
-end))
 Runtime.track(Run.Heartbeat:Connect(function(dt)
   D.maxFrameMs = max(D.maxFrameMs or 0, dt * 1000)
   if dt >= 0.05 then S.frameStalls = (S.frameStalls or 0) + 1 end

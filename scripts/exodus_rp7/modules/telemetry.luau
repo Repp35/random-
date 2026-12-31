@@ -208,6 +208,8 @@ function Game.maintenance()
   end
 end
 function Game.resetMatch()
+  if Spam.opponentId then Spam.stopExchange("match-reset") end
+  Spam.stoppedAt = nil
   AP.clearWatch()
   AP.hint, AP.prepared = nil, nil
   AP.pull = nil
