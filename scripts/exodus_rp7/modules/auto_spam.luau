@@ -111,6 +111,7 @@ function Spam.checkExchange(a, stamp, hint)
   local roster, camera = AP.roster(), workspace.CurrentCamera
   if Spam.activeAim(player, root, camera and camera.CFrame, roster) ~= who then return false, "local-aim" end
   if Spam.activeAim(who, other, Game.getData(who, "CamCFrame", nil), roster) ~= player then return false, "remote-aim" end
+  if hint and Spam.windowRisk(a, who, other, s.targetId) then return false, "return-window" end
   if hint and Spam.dashRisk(a, who, other, s.targetId, true) then return false, "dash-return" end
   return true, incoming and "incoming" or "return"
 end
@@ -144,6 +145,59 @@ function Spam.dashVelocity(who, part)
   end
 end
 
+-- Travel to a radius with constant acceleration up to the replicated speed cap.
+function Spam.travel(distance, speed, accel, cap)
+  if distance <= 0 then return 0 end
+  if accel <= 0 or speed >= cap then return distance / speed end
+  local ramp = (cap - speed) / accel
+  local covered = (speed + cap) * 0.5 * ramp
+  if distance > covered then return ramp + (distance - covered) / cap end
+  return 2 * distance / (speed + sqrt(speed * speed + 2 * accel * distance))
+end
+
+function Spam.windowRisk(a, who, part, target)
+  local s = match.sample
+  if not s or s.targetId ~= target or s.pendingFrom or s.unaligned or s.bounced or s.contact
+    or not finite(s.speed) or s.speed <= 0 or not Game.targetConfirmed(match, target) then return false end
+  local speed, accel = s.speed, max(0, s.accel or 0)
+  local cap = max(speed, s.maxSpeed or Game.maxSpeed or speed)
+  local net = max(0, Game.apPing or ping)
+  local own = Game.range(player, nil, a)
+  local turn, outbound = s.position, 0
+  local full
+  if target ~= uid then
+    -- Same remote reach as BlockStart. DeflectRange already includes resilience.
+    full = Game.range(who) + speed * (Game.deflectWindow(speed, false, nil, who) * 0.8 + net)
+    local path = part.Position - s.position
+    local length = path.Magnitude
+    if length > full then
+      local distance = length - full
+      turn = s.position + path * (distance / length)
+      outbound = Spam.travel(distance, speed, accel, cap)
+    end
+    local bonus = Game.game and Game.game.GetSpeedOnDeflect and Game.game:GetSpeedOnDeflect() or 0
+    speed = min(max(cap, Game.maxSpeed or cap), speed + accel * outbound + max(0, bonus))
+    cap = max(speed, cap)
+  end
+  local back = Spam.travel((turn - root.Position).Magnitude - own, speed, accel, cap)
+  local age = max(0, Game.server() - s.serverTime)
+  local remaining = max(0, outbound + back - age - net)
+  local pressSpeed = min(cap, speed + accel * max(0, age + net - outbound))
+  local limit = Game.deflectWindow(pressSpeed) * 0.65
+  if not finite(remaining) or not finite(limit) or limit <= 0 then return false end
+  D.spamOpponentRadius, D.spamOutboundMs, D.spamReturnMs = full, outbound * 1000, back * 1000
+  D.spamRemainingMs, D.spamLimitMs = remaining * 1000, limit * 1000
+  return remaining + 1e-7 >= limit
+end
+
+function Spam.packetGate(s)
+  local id = Spam.opponentId
+  if not id or match.sample ~= s or not root or (s.targetId ~= id and s.targetId ~= uid) then return end
+  local who, part = Game.liveOpponent(id)
+  local a = Game.blockAbility()
+  if part and a and Spam.windowRisk(a, who, part, s.targetId) then Spam.stopExchange("return-window") end
+end
+
 function Spam.dashRisk(a, who, part, target, preview)
   local mine, theirs = Spam.dashVelocity(player, root), Spam.dashVelocity(who, part)
   local now = clock()
@@ -165,14 +219,14 @@ function Spam.dashRisk(a, who, part, target, preview)
   local own, other = Game.range(player, nil, a), Game.range(who)
   local gap = span - own - other
   if gap <= 0 then return false end
-  local net, step = Game.apPing or ping, Game.frameBudget()
+  local net = Game.apPing or ping
   local age = max(0, Game.server() - s.serverTime)
   local bonus = Game.game and Game.game.GetSpeedOnDeflect and Game.game:GetSpeedOnDeflect() or 0
   local cap = max(s.speed, s.maxSpeed or Game.maxSpeed or math.huge)
   local acceleration = max(0, s.accel or 0)
   local speed = min(cap, s.speed + max(0, bonus) + acceleration * (max(t1, t2) + age + net))
   local window = min(Game.deflectWindow(speed), Game.deflectWindow(speed, false, nil, who))
-  local budget = min(window, net + jitter + step + window * CONFIG.apWindowFactorMax * CONFIG.apPrecision / 100)
+  local budget = min(window, net + jitter + Game.frameBudget() + window * CONFIG.apWindowFactorMax * CONFIG.apPrecision / 100)
   -- Estimate the moving contact point, then the next return after separation.
   local incoming = target == uid
   local receiver = incoming and root.Position or part.Position
@@ -217,6 +271,7 @@ function Spam.checkActive(a)
     if selected and selected ~= who then return Spam.stopExchange("local-aim") end
     Spam.redirectId = nil
   end
+  if Spam.windowRisk(a, who, other, target) then return Spam.stopExchange("return-window") end
   if Spam.dashRisk(a, who, other, target) then return Spam.stopExchange("dash-return") end
   Spam.checkedTarget, Spam.checked = target, true
   Spam.dashWho, Spam.dashPart = who, other

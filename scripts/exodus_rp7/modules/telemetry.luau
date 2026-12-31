@@ -89,7 +89,10 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     native.bufferSnapshot = true
     decoded.flightId, decoded.nativeSeq, decoded.returnTime, decoded.returning = flightId, decoded.seq, 0, false
     decoded.nativeFlight = native
-    if Game.acceptMatch(decoded, "decoded-buffer") then Runtime.ballChanged(decoded) end
+    if Game.acceptMatch(decoded, "decoded-buffer") then
+      if Spam.opponentId then Spam.packetGate(decoded) end
+      Runtime.ballChanged(decoded)
+    end
     return
   end
   if not running then return end
@@ -143,7 +146,10 @@ function Game.readFlight(seq, stamp, position, target, highlight, flight, posses
     bounced = bounced == true,
     nativeFlight = native,
   }
-  if Game.acceptMatch(s, "BallSyncData") then Runtime.ballChanged(s) end
+  if Game.acceptMatch(s, "BallSyncData") then
+    if Spam.opponentId then Spam.packetGate(s) end
+    Runtime.ballChanged(s)
+  end
 end
 Game.bindReaders = function()
   if not Game.rep then return end

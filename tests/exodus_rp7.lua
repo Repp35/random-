@@ -622,6 +622,51 @@ do
     expect(true,"unchanged shared-contact entry")
   end
   exchange()
+  do
+    local spam=env.Spam
+    local saved=g.game
+    g.game=nil
+    s.speed,s.accel,s.serverTime,s.position=100,0,now,vec(0)
+    local function risk() return spam.windowRisk(a,them,other,s.targetId) end
+    other.Position=vec(65.99)
+    check(not risk(),"outbound just below 65 percent")
+    other.Position=vec(66)
+    check(risk(),"outbound exactly 65 percent")
+    check(math.abs(env.D.spamOpponentRadius-46)<1e-6,"remote range + 0.8 window + ping")
+    check(math.abs(env.D.spamOutboundMs-200)<1e-6 and math.abs(env.D.spamReturnMs-110)<1e-6,"round trip at radius boundary")
+    other.Position=vec(66.01)
+    check(risk(),"outbound just above 65 percent")
+    s.serverTime=now-0.01
+    check(not risk(),"packet age compensated once")
+    s.serverTime=now
+    g.range=function(who) return who==them and 10 or 9 end
+    check(not risk(),"opponent resilience moves turn closer")
+    g.range=function() return 9 end
+    g.game={GetSpeedOnDeflect=function() return 30 end}
+    check(not risk(),"return bonus shortens the return only")
+    g.game=nil
+    s.position=vec(30)
+    check(not risk() and env.D.spamOutboundMs==0,"no repeated outbound leg inside remote radius")
+    world.GameBallTarget,s.targetId=1,1
+    s.position=vec(39.99)
+    check(not risk(),"incoming just below threshold")
+    s.position=vec(40)
+    check(risk(),"incoming boundary without outbound leg")
+    s.position=vec(40.01)
+    check(risk(),"incoming above threshold")
+    s.accel=100
+    check(not risk(),"acceleration keeps fast incoming return")
+    check(math.abs(spam.travel(25,10,10,20)-1.5)<1e-6,"acceleration capped mid-flight")
+    s.accel=0
+    s.pendingFrom=2
+    spam.packetGate(s)
+    check(spam.opponentId==2,"pending redirect cannot stop spam")
+    s.pendingFrom=nil
+    spam.packetGate(s)
+    check(not spam.opponentId and env.D.lastSpamExit=="return-window","packet stops before heartbeat")
+    g.game=saved
+  end
+  exchange()
   other.AssemblyLinearVelocity=vec(120)
   expect(false,"remote dash creates unsafe slow return")
   check(env.D.lastSpamExit=="dash-return","dash reason")
