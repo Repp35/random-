@@ -228,7 +228,7 @@ function AP.pause(status, at)
   Runtime.cancel()
   if at then Runtime.schedule(at) end
 end
-function AP.matchRadius(s, offset, distance, radius, window, net, frameTime)
+function AP.matchRadius(s, offset, distance, radius, window, net, frameTime, age, confirmedReturn)
   local closing = s.speed
   if s.previousPosition and distance > 0 then
     local delta = s.position - s.previousPosition
@@ -240,7 +240,10 @@ function AP.matchRadius(s, offset, distance, radius, window, net, frameTime)
   local transit = clamp(s.receivedAtServer - s.serverTime, 0, net + step)
   local interval = min(s.sampleInterval or step, 0.05)
   local ceiling = window * CONFIG.apWindowFactorMax * (CONFIG.apPrecision / 100)
-  local lead = net + min(ceiling, transit + interval + step)
+  -- Bound extrapolation between packets. Only a verified return earns an extra frame.
+  local elapsed = clamp(age or 0, 0, min(interval + step, 0.05))
+  local bonus = confirmedReturn and min(step, interval) or 0
+  local lead = net + min(ceiling, transit + interval + step + elapsed + bonus)
   return radius + closing * lead, lead, closing
 end
 function AP.evaluate()
@@ -357,7 +360,7 @@ function AP.evaluate()
     marginTime = window * CONFIG.apWindowFactorMax * (CONFIG.apPrecision / 100) + max(0, ping)
     fullRadius, closing = radius + max(0, s.speed) * marginTime, s.speed
   else
-    fullRadius, marginTime, closing = AP.matchRadius(s, offset, distance, radius, window, Game.apPing or ping, Game.frameBudget())
+    fullRadius, marginTime, closing = AP.matchRadius(s, offset, distance, radius, window, Game.apPing or ping, Game.frameBudget(), now - s.receivedAt, AP.prepared ~= nil)
     if not finite(fullRadius) then
       AP.pause("movimento invalido")
       return

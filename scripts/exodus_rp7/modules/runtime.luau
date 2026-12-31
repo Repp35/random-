@@ -103,9 +103,10 @@ Runtime.track(workspace:GetAttributeChangedSignal("MatchStatus"):Connect(functio
   Runtime.queue()
   task.defer(Runtime.applyUpdate)
 end))
-for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget", "GameBallFlight" }) do
+for _, key in ipairs({ "LastParryAt", "LastParryBy", "LastParryTarget" }) do
   Runtime.track(workspace:GetAttributeChangedSignal(key):Connect(Game.returnSignal))
 end
+Runtime.track(workspace:GetAttributeChangedSignal("GameBallFlight"):Connect(function() Game.returnSignal(true) end))
 Runtime.track(workspace:GetAttributeChangedSignal("RankedServer"):Connect(Game.queueEvaluation))
 Runtime.track(workspace:GetAttributeChangedSignal("GameBallTarget"):Connect(function()
   if running and workspace:GetAttribute("MatchStatus") == (Game.enum and Game.enum.InGame or 6) then Game.observeMatch() end

@@ -231,6 +231,15 @@ do
   check(measure(vec(45, 0)) == radius, "cap measured speed")
   check(measure(nil) == radius, "first packet does not wait for history")
   check(measure(vec(32, 0), 0.1) < radius, "short window cap")
+  s.previousPosition = vec(32, 0)
+  local function delayed(age, verified)
+    return ap.matchRadius(s, s.position, 30, 9, 0.6, 0.03, 0.01, age, verified)
+  end
+  check(math.abs(delayed(0.01) - 19) < 1e-6, "account for packet residence")
+  check(math.abs(delayed(0.01, true) - 20) < 1e-6, "verified return adds one frame")
+  check(delayed(1) == delayed(0.03), "bounded packet residence")
+  s.previousPosition = vec(28, 0)
+  check(delayed(0.01, true) == 9, "no outbound bonus")
   config.apPrecision = 10
   check(measure(vec(32, 0)) < radius, "slider limits lead")
   check(gameInfo.filterPing(0.03) == 0.03 and gameInfo.filterPing(0.4) == 0.03, "single ping spike")
@@ -358,7 +367,7 @@ do
       elseif k == "A" then world.LastParryAt = 9.97
       elseif k == "B" then world.LastParryBy = 8
       else world.LastParryTarget = 7 end
-      gameInfo.returnSignal()
+      gameInfo.returnSignal(k == "F")
       if bufferFirst and k == "T" then ap.evaluate() end
       if not bufferFirst or i == 6 then
         assert(presses == (i == 6 and 1 or 0), prefix .. " step " .. i)
@@ -400,15 +409,43 @@ do
     ap.evaluate()
     check(presses == 0, "no speculative press: " .. failure)
   end
+  local delayedFlight = resetCase()
+  world.GameBallTarget = 7
+  assert(packet(1, 9.94, 7))
+  delayedFlight.sample.flightId = 42
+  gameInfo.returnSignal(true)
+  check(presses == 0, "unmatched flight stays blocked")
+  world.GameBallFlight = 42
+  gameInfo.returnSignal(true)
+  check(presses == 1, "flight signal wakes aligned target immediately")
   local function prepare()
-    resetCase()
+    local feed = resetCase()
     assert(packet(1, 9.94, 8))
     ap.watch = { id = 8, flight = 41, part = { Parent = true, Position = vec(7) }, who = { GetAttribute = noop } }
     gameInfo.getData = function() return { kind = "CFrame", Position = vec(7), LookVector = vec(-1) } end
     gameInfo.aim = { FindClosestPlayerToCameraFromArray = function() return player end }
     gameInfo.rp7BlockButtons = function() return {} end
     ap.blockHint({ Name = "BlockStart" })
+    return feed
   end
+  local current = prepare()
+  ap.hint, ap.watch.armed = nil, false
+  ap.watch.animator = { Parent = true }
+  ap.watch.part.Position = vec(200)
+  local track = { Name = "BlockStart", IsPlaying = true }
+  ap.blockHint(track)
+  check(not ap.hint and ap.watch.track == track, "retain early block")
+  ap.watch.part.Position = vec(7)
+  assert(packet(2, 9.96, 8))
+  ap.watchOpponent(ap.watch.checked)
+  check(not ap.hint, "same snapshot skips retry")
+  track.IsPlaying = false
+  ap.watchOpponent(current.sample)
+  check(not ap.hint and not ap.watch.track, "cancelled block discarded")
+  track.IsPlaying = true
+  ap.watch.track = track
+  ap.watchOpponent(current.sample)
+  check(ap.hint and presses == 0, "retry active block on next packet")
   prepare()
   markers()
   world.LastParryTarget, world.GameBallTarget = 12, 12

@@ -22,6 +22,7 @@ function AP.readBlock(track)
   if name ~= "BlockStart" and name ~= "BlockLoop" and name ~= "Parry" then return end
   if not Game.fresh(s, clock(), Game.server()) or not watch.part.Parent then return end
   if track.IsPlaying == false then return end
+  watch.track, watch.checked = track, s
   local who, pos = watch.who, watch.part.Position
   local window = Game.deflectWindow(s.speed, false, nil, who)
   local reach = Game.range(who) + s.speed * (window * 0.8 + (Game.apPing or ping))
@@ -32,7 +33,7 @@ function AP.readBlock(track)
   local team = who:GetAttribute("PlayerTeam")
   local candidate = Game.aim:FindClosestPlayerToCameraFromArray(who, origin, camera.LookVector, AP.roster(), team ~= nil)
   if not candidate then return end
-  watch.armed = true
+  watch.armed, watch.track = true, nil
   D.predictedTarget, D.predictionEvidence = candidate.UserId, name
   D.predictionStatus, D.predictionResolution, D.predictionError = "camera", nil, nil
   S.predictionCalls = (S.predictionCalls or 0) + 1
@@ -82,10 +83,14 @@ function AP.watchOpponent(s)
     return
   end
   local watch = AP.watch
-  if watch and watch.id == s.targetId and watch.flight == s.flightId and watch.part.Parent and watch.animator.Parent then return end
+  if watch and watch.id == s.targetId and watch.flight == s.flightId and watch.part.Parent and watch.animator.Parent then
+    -- BlockStart can precede entry into range or camera replication.
+    if watch.track and watch.checked ~= s then
+      if watch.track.IsPlaying then AP.blockHint(watch.track) else watch.track = nil end
+    end
+    return
+  end
   AP.clearWatch()
-  local reach = CONFIG.maxRadius + s.speed * (0.1 + (Game.apPing or ping))
-  if (s.position - root.Position).Magnitude > reach then return end
   local who, part = Game.liveOpponent(s.targetId)
   if not who or not Game.opponentInfo then return end
   local animator = Game.opponentInfo.humanoid:FindFirstChildOfClass("Animator")
@@ -167,8 +172,15 @@ function Game.resolveReturn(now)
   D.matchStateSource, D.flightId = "confirmed-hit", flight
   S.confirmedHits = (S.confirmedHits or 0) + 1
 end
-function Game.returnSignal()
+function Game.returnSignal(flightChanged)
   local s = match.sample
+  if running and mode == "match" and AP.enabled and not AP.simpleLatched
+    and s and s.targetId == uid and not s.pendingFrom and not s.contact
+    and s.flightId == workspace:GetAttribute("GameBallFlight")
+    and workspace:GetAttribute("GameBallTarget") == uid and flightChanged == true then
+    Runtime.wake()
+    return
+  end
   local by = s and (s.pendingFrom or (match.hit and match.hit.by))
   if
     by
